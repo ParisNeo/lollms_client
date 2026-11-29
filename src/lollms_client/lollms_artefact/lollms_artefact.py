@@ -505,6 +505,41 @@ class ArtefactManager:
             ASCIIColors.warning(f"[ArtefactManager] Stale .versions/ purge skipped: {purge_ex}")
 
     @staticmethod
+    def _normalize_artefact_title(raw_title: str) -> str:
+        """Normalize an artefact title to a canonical workspace-relative path.
+
+        Guards against the "flat vs nested twin" corruption: the same logical
+        file emitted under `foo.py`, `./foo.py`, `/foo.py`, or `src//foo.py`
+        must resolve to a single identical title so it maps to a single
+        on-disk artefact. Legitimate sub-paths (`src/utils/foo.py`) are
+        preserved — only accidental edges are trimmed:
+
+          - backslashes normalized to `/`
+          - repeated `//` collapsed to `/`
+          - leading `./` and `/` stripped
+          - trailing `/` stripped
+          - `.` segments dropped
+          - `..` segments rejected (path-traversal escape attempt)
+        """
+        if not isinstance(raw_title, str):
+            return raw_title
+        t = raw_title.replace("\\", "/")
+        t = re.sub(r"/{2,}", "/", t)
+        while t.startswith("./"):
+            t = t[2:]
+        t = t.lstrip("/")
+        t = t.rstrip("/")
+        if not t:
+            return raw_title
+        parts = [p for p in t.split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            raise PermissionError(
+                f"Artefact title '{raw_title}' contains '..' (path traversal). "
+                f"Titles must be workspace-relative and cannot escape it."
+            )
+        return "/".join(parts)
+
+    @staticmethod
     def _sanitize_path_segments(path_str: str) -> str:
         import unicodedata
         if not path_str:
@@ -675,6 +710,15 @@ class ArtefactManager:
             cache = getattr(self, "_bulk_raw_cache", None)
             if cache is not None:
                 return cache
+        else:
+            # Cache is only valid while bulk mode is active. If a previous run
+            # (or a different test) left ``_bulk_sync_active=True`` but crashed
+            # before clearing it, a stale ``_bulk_raw_cache`` would be served to
+            # every subsequent caller — including normal ``add()``/``update()``
+            # paths — producing phantom versions and lost content. Drop it the
+            # first time we read outside bulk mode so the DB is authoritative.
+            if getattr(self, "_bulk_raw_cache", None) is not None:
+                object.__setattr__(self, "_bulk_raw_cache", None)
 
         metadata = self._discussion.metadata or {}
         raw = metadata.get("_artefacts", [])
@@ -1037,281 +1081,6 @@ class ArtefactManager:
 
         return ""
 
-    def add(
-        self,
-        title:             str,
-        artefact_type:     str = ArtefactType.DOCUMENT,
-        content:           str = "",
-        images:            Optional[List[str]] = None,
-        image_media_types: Optional[List[str]] = None,
-        audios:            Optional[List[str]] = None,
-        videos:            Optional[List[str]] = None,
-        zip_content:       Optional[str] = None,
-        language:          Optional[str] = None,
-        url:               Optional[str] = None,
-        tags:              Optional[List[str]] = None,
-        version:           int = 1,
-        active:            Optional[bool] = None,
-        visibility:        Optional[str] = None,
-        commit_message:    Optional[str] = None,
-        version_tags:      Optional[List[str]] = None,
-        physical_data:     Optional[bytes] = None,
-        logical_content:   Optional[str] = None,
-        create_new_version: bool = True,
-        skip_disk_sync:    bool = False,
-        **extra_data
-    ) -> Dict[str, Any]:
-        title = self._sanitize_path_segments(title)
-
-        # ── RUNTIME-ARTEFACT REJECTION (belt-and-suspenders) ──
-        # The discussion's own SQLite database (and its WAL sidecars) plus the
-        # internal `.artefacts_metadata` bookkeeping folder are runtime state,
-        # never user artefacts. Reject them here so NO registration path (disk
-        # sync, import, external tool) can pollute the artefact list or context.
-        _RUNTIME_TITLES = {
-            "discussion.db", "discussion.db-shm", "discussion.db-wal",
-            "discussion.db-journal", ".artefacts_metadata",
-        }
-        _t_name = Path(title).name
-        if _t_name in _RUNTIME_TITLES:
-            return {
-                "id": str(uuid.uuid4()),
-                "title": title,
-                "type": artefact_type,
-                "version": version,
-                "content": "",
-                "visibility": ArtefactVisibility.HIDDEN,
-                "status": ArtefactStatus.STABLE,
-                "active": False,
-                "skipped_runtime_file": True,
-            }
-
-        raw_physical_path = extra_data.pop("physical_path", None)
-        if raw_physical_path:
-            physical_path = self._sanitize_path_segments(raw_physical_path)
-        else:
-            physical_path = title
-
-        provided_file_ext = extra_data.pop("file_ext", None)
-        p_name = Path(physical_path).name
-        is_dotfile = p_name.startswith(".")
-        is_known_extensionless = p_name.lower() in _KNOWN_EXTENSIONLESS_FILES
-        has_suffix = bool(Path(physical_path).suffix)
-
-        if provided_file_ext is not None:
-            file_ext = provided_file_ext
-            extra_data["file_ext"] = file_ext
-        else:
-            if artefact_type == ArtefactType.SCRATCHPAD:
-                file_ext = ""
-                extra_data["file_ext"] = file_ext
-            elif artefact_type in (ArtefactType.SKILL, ArtefactType.NOTE):
-                file_ext = ".md"
-                extra_data["file_ext"] = file_ext
-            elif artefact_type == ArtefactType.DOCUMENT and not has_suffix and not is_dotfile and not is_known_extensionless:
-                file_ext = ".md"
-                extra_data["file_ext"] = file_ext
-            elif artefact_type == ArtefactType.FILE:
-                # FILE artefacts preserve the on-disk extension verbatim — this is
-                # the path used for as-is binaries (SQLite DBs, images, documents).
-                file_ext = Path(physical_path).suffix.lower() if Path(physical_path).suffix else ""
-                extra_data["file_ext"] = file_ext
-            else:
-                file_ext = ""
-
-        file_ext_clean = (file_ext or "").lower()
-        if file_ext_clean == ".sql" or title.lower().endswith(".sql"):
-            artefact_type = ArtefactType.CODE
-            language = "sql"
-        elif file_ext_clean in (".py", ".js", ".ts", ".html", ".css", ".sh", ".bash", ".asc", ".cir", ".net", ".op") or any(title.lower().endswith(ext) for ext in (".py", ".js", ".ts", ".html", ".css", ".sh", ".bash", ".asc", ".cir", ".net", ".op")):
-            artefact_type = ArtefactType.CODE
-            if not language:
-                language = file_ext_clean.replace(".", "")
-
-        if artefact_type not in ArtefactType.ALL:
-            raise ValueError(f"Unknown artefact type '{artefact_type}'.")
-        artefacts = self._get_all_raw()
-
-        disable_versioning = not self._is_versioning_enabled()
-
-        if disable_versioning:
-            existing_art = None
-            for a in artefacts:
-                if a.get('title') == title:
-                    existing_art = a
-                    break
-
-            if existing_art:
-                # ── NO-OP FAST-PATH (agentic mode) ──
-                # `add()` runs once per file during a workspace sync. For an
-                # already-registered, UNCHANGED file the legacy path still
-                # re-serialized the entire `_artefacts` array (O(N) DB commit)
-                # AND rewrote the same bytes to disk. That is the dominant cost
-                # on large trees. We compute the target state first, and skip
-                # both the commit and the disk write when nothing meaningful
-                # changed. Only `updated_at` would have differed — and that is a
-                # bookkeeping churn, not a real mutation.
-                target_type           = artefact_type
-                target_content        = ""
-                target_content_source = "disk"
-                target_physical_path  = physical_path
-                target_language       = language if language is not None else existing_art.get('language')
-                target_images         = images if images is not None else existing_art.get('images', [])
-                target_mtypes         = image_media_types if image_media_types is not None else existing_art.get('image_media_types', [])
-                target_file_ext       = file_ext if file_ext is not None else existing_art.get('file_ext')
-
-                if _is_ignored_path(physical_path or title):
-                    target_visibility = ArtefactVisibility.HIDDEN
-                    target_active     = False
-                elif visibility:
-                    target_visibility = visibility
-                    target_active     = (visibility == ArtefactVisibility.FULL)
-                elif active is not None:
-                    target_active     = active
-                    target_visibility = ArtefactVisibility.FULL if active else ArtefactVisibility.HIDDEN
-                else:
-                    target_visibility = existing_art.get('visibility')
-                    target_active     = existing_art.get('active', False)
-
-                changed = (
-                    existing_art.get('content_source')       != target_content_source
-                    or existing_art.get('content')           != target_content
-                    or existing_art.get('type')              != target_type
-                    or existing_art.get('physical_path')     != target_physical_path
-                    or existing_art.get('language')          != target_language
-                    or existing_art.get('images')            != target_images
-                    or existing_art.get('image_media_types') != target_mtypes
-                    or existing_art.get('file_ext')          != target_file_ext
-                    or existing_art.get('visibility')        != target_visibility
-                    or existing_art.get('active')            != target_active
-                    or any(existing_art.get(k) != v for k, v in extra_data.items())
-                )
-
-                if changed:
-                    existing_art['content_source']    = target_content_source
-                    existing_art['content']           = target_content
-                    existing_art['type']              = target_type
-                    existing_art['physical_path']     = target_physical_path
-                    existing_art['language']          = target_language
-                    existing_art['images']            = target_images
-                    existing_art['image_media_types'] = target_mtypes
-                    existing_art['file_ext']          = target_file_ext
-                    existing_art['visibility']        = target_visibility
-                    existing_art['active']            = target_active
-                    existing_art['updated_at']        = datetime.utcnow().isoformat()
-                    for k, v in extra_data.items():
-                        existing_art[k] = v
-                    self._save_all(artefacts)
-
-                version = existing_art.get('version', 1)
-
-                # Disk write is only needed when something actually changed, OR
-                # the caller handed us explicit byte payload (they want the file
-                # written regardless of metadata state).
-                if (changed or physical_data is not None) and existing_art.get("visibility") != ArtefactVisibility.HIDDEN:
-                    self._sync_to_disk_workspace(
-                        title, content, version, artefact_type, language, file_ext,
-                        physical_data=physical_data, physical_path=physical_path,
-                        logical_content=logical_content,
-                        expected_file_size=extra_data.get("file_size"),
-                        expected_file_mtime=extra_data.get("file_mtime"),
-                    )
-
-                return_artefact = existing_art.copy()
-                return_artefact["physical_data"] = physical_data
-                return return_artefact
-
-        artefacts = [a for a in artefacts if not (a.get('title') == title and a.get('version') == version)]
-        for a in artefacts:
-            if a.get('title') == title:
-                a['active'] = False
-                a['visibility'] = ArtefactVisibility.HIDDEN
-
-        resolved_visibility = visibility
-        if _is_ignored_path(physical_path or title):
-            resolved_visibility = ArtefactVisibility.HIDDEN
-        elif not resolved_visibility:
-            if active is not None:
-                resolved_visibility = ArtefactVisibility.FULL if active else ArtefactVisibility.HIDDEN
-            elif artefact_type == ArtefactType.IMAGE:
-                # Image artefacts default to SINGLE_ROUND: the LLM sees the
-                # image in the next turn, then the payload is freed. Explicit
-                # visibility="full" still requests a permanent load.
-                resolved_visibility = ArtefactVisibility.SINGLE_ROUND
-            else:
-                resolved_visibility = ArtefactVisibility.TREE_UNLOCKABLE
-
-        resolved_status = extra_data.pop("status", ArtefactStatus.STABLE)
-
-        imgs  = images or []
-        mtypes = image_media_types or []
-        if len(mtypes) < len(imgs):
-            mtypes = mtypes + ["image/jpeg"] * (len(imgs) - len(mtypes))
-
-        now = datetime.utcnow().isoformat()
-        # Token counting is TELEMETRY, never a hard requirement: an artefact
-        # must be storable even when the client exists but no LLM binding is
-        # active (e.g. an offline host doing disk sync, a mock client in tests).
-        # count_tokens() raises RuntimeError("LLM binding not initialized.") in
-        # that state, so we fall back to the chars/4 heuristic.
-        token_count = len(content) // 4
-        try:
-            if self._discussion and getattr(self._discussion, "lollmsClient", None):
-                token_count = self._discussion.lollmsClient.count_tokens(content)
-        except Exception:
-            token_count = len(content) // 4
-        
-        content_source = "disk" if disable_versioning else "db"
-        db_content = content
-
-        new_artefact: Dict[str, Any] = {
-            "id":               str(uuid.uuid4()),
-            "title":            title,
-            "type":             artefact_type,
-            "physical_path":    physical_path,
-            "version":          version,
-            "content":          db_content,
-            "content_source":   content_source,
-            "token_count":      token_count,
-            "images":           imgs,
-            "image_media_types": mtypes,
-            "audios":           audios or [],
-            "videos":           videos or [],
-            "zip":              zip_content,
-            "language":         language,
-            "url":              url,
-            "tags":             tags or [],
-            "visibility":       resolved_visibility,
-            "status":           resolved_status,
-            "active":           (resolved_visibility in (ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND)),
-            "created_at":       now,
-            "updated_at":       now,
-            "commit_message":   commit_message,
-            "version_tags":     version_tags or [],
-            "logical_content":  logical_content,
-            **extra_data,
-        }
-
-        return_artefact = new_artefact.copy()
-        return_artefact["physical_data"] = physical_data
-        return_artefact["content"] = content
-
-        if "physical_data" in new_artefact:
-            new_artefact.pop("physical_data", None)
-
-        artefacts.append(new_artefact)
-        self._save_all(artefacts)
-
-        if resolved_visibility != ArtefactVisibility.HIDDEN and not skip_disk_sync:
-            self._sync_to_disk_workspace(
-                title, content, version, artefact_type, language, file_ext,
-                physical_data=physical_data, physical_path=physical_path,
-                logical_content=logical_content,
-                expected_file_size=extra_data.get("file_size"),
-                expected_file_mtime=extra_data.get("file_mtime"),
-            )
-        return return_artefact 
-    
     def get(self, title: Optional[str] = None, version: Optional[int] = None, physical_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if title is not None and physical_path is not None:
             raise ValueError("Parameters 'title' and 'physical_path' are mutually exclusive. Provide only one.")
@@ -1350,6 +1119,105 @@ class ArtefactManager:
 
     def get_by_id(self, artefact_id: str) -> Optional[Dict[str, Any]]:
         return next((a for a in self._get_all_raw() if a.get('id') == artefact_id), None)
+
+    def add(
+        self,
+        title: str,
+        artefact_type: str = ArtefactType.DOCUMENT,
+        content: str = "",
+        images: Optional[List[str]] = None,
+        image_media_types: Optional[List[str]] = None,
+        audios: Optional[List[str]] = None,
+        videos: Optional[List[str]] = None,
+        zip_content: Optional[str] = None,
+        language: Optional[str] = None,
+        url: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+        version: int = 1,
+        active: bool = True,
+        file_ext: Optional[str] = None,
+        physical_data: Optional[bytes] = None,
+        logical_content: Optional[str] = None,
+        visibility: Optional[str] = None,
+        status: str = ArtefactStatus.STABLE,
+        commit_message: Optional[str] = None,
+        version_tags: Optional[List[str]] = None,
+        ephemeral: bool = False,
+        physical_path: Optional[str] = None,
+        expected_file_size: Optional[int] = None,
+        expected_file_mtime: Optional[float] = None,
+        **extra_data,
+    ) -> Dict[str, Any]:
+        """Register a new version of an artefact."""
+        title = self._normalize_artefact_title(title)
+
+        artefacts = self._get_all_raw()
+        now = datetime.utcnow().isoformat()
+
+        # Auto-bump version if this title already exists and caller left default
+        existing_versions = [a.get('version', 1) for a in artefacts if a.get('title') == title]
+        if existing_versions and version == 1 and not ephemeral:
+            version = max(existing_versions) + 1
+
+        art_id = str(uuid.uuid4())
+        record: Dict[str, Any] = {
+            "id":                art_id,
+            "type":              artefact_type,
+            "title":             title,
+            "content":           content if content is not None else "",
+            "images":            images or [],
+            "image_media_types": image_media_types or [],
+            "audios":            audios or [],
+            "videos":            videos or [],
+            "zip":               zip_content,
+            "language":          language,
+            "url":               url,
+            "tags":              tags or [],
+            "visibility":        visibility or ArtefactVisibility.FULL,
+            "status":            status,
+            "active":            active,
+            "version":           version,
+            "content_source":    "db",
+            "created_at":        now,
+            "updated_at":        now,
+            "commit_message":    commit_message,
+            "version_tags":      version_tags or [],
+            "logical_content":   logical_content,
+            "physical_path":     physical_path or title,
+        }
+        if file_ext is not None:
+            record["file_ext"] = file_ext
+        else:
+            suffix = Path(record["physical_path"]).suffix
+            record["file_ext"] = suffix.lower() if suffix else ""
+
+        # Supersede prior active versions of the same title
+        if active:
+            for a in artefacts:
+                if a.get('title') == title:
+                    a['active'] = False
+
+        if extra_data:
+            record.update(extra_data)
+
+        artefacts.append(record)
+        self._save_all(artefacts)
+
+        # Persist to disk (agentic mode skips .versions/ snapshots by design)
+        self._sync_to_disk_workspace(
+            title         = title,
+            content       = content or "",
+            version       = version,
+            atype         = artefact_type,
+            language      = language,
+            file_ext      = record.get("file_ext"),
+            physical_data = physical_data,
+            logical_content = logical_content,
+            physical_path = record["physical_path"],
+            expected_file_size  = expected_file_size,
+            expected_file_mtime = expected_file_mtime,
+        )
+        return record
 
     def list(self, artefact_type: Optional[str] = None, active_only: bool = False, tags: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         result = self._get_all_raw()
@@ -1413,145 +1281,86 @@ class ArtefactManager:
 
     def update(
         self,
-        title:             str,
-        new_content:       Optional[str] = None,
-        new_type:          Optional[str] = None,
-        new_images:        Optional[List[str]] = None,
-        new_image_media_types: Optional[List[str]] = None,
-        new_tags:          Optional[List[str]] = None,
-        language:          Optional[str] = None,
-        url:               Optional[str] = None,
-        new_title:         Optional[str] = None,
-        bump_version:      bool = True,
-        active:            Optional[bool] = None,
-        visibility:        Optional[str] = None,
-        commit_message:    Optional[str] = None,
-        version_tags:      Optional[List[str]] = None,
-        version:           Optional[int] = None,
-        **extra_data
-    ) -> Optional[Dict[str, Any]]:
-        resolved_title = title
+        title: str,
+        new_content: Optional[str] = None,
+        new_images: Optional[List[str]] = None,
+        new_title: Optional[str] = None,
+        new_type: Optional[str] = None,
+        language: Optional[str] = None,
+        bump_version: bool = True,
+        active: Optional[bool] = None,
+        physical_data: Optional[bytes] = None,
+        logical_content: Optional[str] = None,
+        commit_message: Optional[str] = None,
+        version_tags: Optional[List[str]] = None,
+        ephemeral: bool = False,
+        status: Optional[str] = None,
+        visibility: Optional[str] = None,
+        **extra_data,
+    ) -> Dict[str, Any]:
+        """Update an existing artefact (creating a new version by default)."""
+        title = self._normalize_artefact_title(title)
+
         latest = self.get(title)
-        if latest is None:
-            all_titles = [a.get("title", "") for a in self._get_all_raw()]
-            matched = _find_best_title_match(title, all_titles)
-            if matched is not None:
-                ASCIIColors.warning(
-                    f"[ArtefactManager] Title '{title}' did not match exactly; "
-                    f"resolving to existing artefact '{matched}'."
-                )
-                resolved_title = matched
-                latest = self.get(matched)
         if latest is None:
             raise ValueError(f"Cannot update non-existent artefact '{title}'.")
 
-        new_type = new_type or extra_data.pop("artefact_type", None)
-        if version is not None:
-            new_version = version
-        else:
-            new_version = (latest.get('version', 1) + 1) if bump_version else latest.get('version', 1)
+        target_title = self._normalize_artefact_title(new_title) if new_title else title
+        atype        = new_type or latest.get("type", ArtefactType.DOCUMENT)
+        content      = new_content if new_content is not None else latest.get("content", "")
+        images       = new_images if new_images is not None else latest.get("images", [])
+        media_types  = latest.get("image_media_types", [])
+        version      = (int(latest.get("version", 1)) + 1) if bump_version else int(latest.get("version", 1))
 
-        resolved_visibility = visibility or latest.get("visibility")
-        if not resolved_visibility:
-            resolved_visibility = ArtefactVisibility.FULL if active else (latest.get("visibility") or ArtefactVisibility.FULL)
-        if active is not None:
-            resolved_visibility = ArtefactVisibility.FULL if active else ArtefactVisibility.HIDDEN
-
-        target_title = self._sanitize_path_segments(new_title) if new_title else resolved_title
-        target_physical_path = extra_data.pop("physical_path", None) or target_title
-
-        internal_keys = {
-            "id", "title", "type", "version", "content", "images", "image_media_types",
-            "audios", "videos", "zip", "language", "url", "tags", "active", "visibility",
-            "created_at", "updated_at", "artefact_type", "commit_message", "version_tags",
-            "physical_path", "token_count", "logical_content", "physical_data"
-        }
-        merged_extra = {k: v for k, v in latest.items() if k not in internal_keys}
-        merged_extra.update(extra_data)
-
-        if new_title and new_title != resolved_title:
+        if ephemeral:
+            # In-place rewrite: mutate the latest record without a new version.
             artefacts = self._get_all_raw()
             for a in artefacts:
-                if a.get('title') == resolved_title:
-                    a['active'] = False
+                if a.get('id') == latest.get('id'):
+                    a['content'] = content
+                    if new_images is not None:
+                        a['images'] = images
+                    if logical_content is not None:
+                        a['logical_content'] = logical_content
+                    a['updated_at'] = datetime.utcnow().isoformat()
+                    if status is not None:
+                        a['status'] = status
             self._save_all(artefacts)
-            try:
-                old_filename = self._get_filename_with_ext(title, latest.get('type'), latest.get('language'), latest.get('file_ext'))
-                old_path = self._resolve_confined_path(old_filename)
-                if old_path.exists():
-                    old_path.unlink()
-            except Exception as e:
-                trace_exception(e)
+            updated = self.get(title)
+            if updated is not None:
+                self._sync_to_disk_workspace(
+                    title=title, content=content, version=int(updated.get("version", 1)),
+                    atype=atype, language=language or latest.get("language"),
+                    file_ext=latest.get("file_ext"), physical_data=physical_data,
+                    logical_content=logical_content,
+                    physical_path=latest.get("physical_path", title),
+                )
+            return updated  # type: ignore[return-value]
 
-        use_content = new_content if new_content is not None else latest.get('content', '')
-        if new_title and new_title != resolved_title:
-            use_content = use_content.replace(f'id="{resolved_title}{_IMAGE_ID_SEP}', f'id="{new_title}{_IMAGE_ID_SEP}').replace(f"id='{resolved_title}{_IMAGE_ID_SEP}", f"id='{new_title}{_IMAGE_ID_SEP}'")
-            
-
-        use_images = new_images if new_images is not None else latest.get('images', [])
-        use_mtypes = new_image_media_types if new_image_media_types is not None else latest.get('image_media_types', [])
-
-        logical_content = merged_extra.pop("logical_content", latest.get("logical_content"))
-        physical_data = merged_extra.pop("physical_data", latest.get("physical_data"))
-
-        # As-is binary files (SQLite DBs, images, documents) must never be
-        # rewritten with schema text. When no explicit `physical_data` is
-        # supplied for an existing FILE artefact whose on-disk twin is binary,
-        # rehydrate the raw bytes from disk and keep them intact.
-        if physical_data is None and latest.get("type") == ArtefactType.FILE:
-            file_ext = latest.get("file_ext", "")
-            _BINARY_EXTS = {".db", ".sqlite", ".sqlite3", ".xlsx", ".xls", ".docx", ".pptx",
-                            ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg",
-                            ".zip", ".tar", ".gz", ".7z"}
-            _artifact_file_ext = (latest.get("file_ext") or "").lower()
-            _artifact_title_ext = Path(latest.get("title", "")).suffix.lower()
-            _is_binary = _artifact_file_ext in _BINARY_EXTS or _artifact_title_ext in _BINARY_EXTS
-
-            if _is_binary and new_content is not None and isinstance(new_content, str):
-                # For binary FILE artefacts, new_content is a descriptor — mirror into logical_content,
-                # do not attempt to write it as the physical payload.
-                logical_content = new_content
-                use_content = new_content
-
-            if _is_binary and physical_data is None:
-                try:
-                    if getattr(self._discussion, "workspace_data_path", None):
-                        ws_data_dir = Path(self._discussion.workspace_data_path)
-                    else:
-                        base_ws = Path(self._discussion.workspace_path) if self._discussion.workspace_path else Path("./data_workspace")
-                        ws_data_dir = base_ws / self._discussion.id / "workspace_data"
-
-                    phys_path = latest.get("physical_path") or latest.get("title", "")
-                    clean_path = self._sanitize_path_segments(phys_path.replace("workspace/", "").replace("data_workspace/", ""))
-                    filename = self._get_filename_with_ext(clean_path, latest.get("type"), latest.get("language"), file_ext)
-                    active_physical_path = ws_data_dir / filename
-                    if active_physical_path.exists():
-                        physical_data = active_physical_path.read_bytes()
-                except Exception as e:
-                    ASCIIColors.warning(f"[ArtefactManager] Failed to rehydrate physical bytes for FILE artefact: {e}")
-
-        result = self.add(
+        return self.add(
             title             = target_title,
-            artefact_type     = new_type if new_type is not None else latest.get('type', ArtefactType.DOCUMENT),
-            content           = use_content,
-            images            = use_images,
-            image_media_types = use_mtypes,
-            audios            = latest.get('audios', []),
-            videos            = latest.get('videos', []),
-            zip_content       = latest.get('zip'),
-            language          = language if language is not None else latest.get('language'),
-            url               = url if url is not None else latest.get('url'),
-            tags              = new_tags if new_tags is not None else latest.get('tags', []),
-            version           = new_version,
-            visibility        = resolved_visibility,
-            commit_message    = commit_message if commit_message is not None else latest.get('commit_message'),
-            physical_path     = target_physical_path,
-            version_tags      = version_tags if version_tags is not None else latest.get('version_tags', []),
-            logical_content   = logical_content,
+            artefact_type     = atype,
+            content           = content,
+            images            = images,
+            image_media_types = media_types,
+            audios            = latest.get("audios", []),
+            videos            = latest.get("videos", []),
+            zip_content       = latest.get("zip"),
+            language          = language or latest.get("language"),
+            url               = latest.get("url"),
+            tags              = latest.get("tags", []),
+            version           = version,
+            active            = active if active is not None else latest.get("active", True),
+            file_ext          = latest.get("file_ext"),
             physical_data     = physical_data,
-            **merged_extra,
+            logical_content   = logical_content if logical_content is not None else latest.get("logical_content"),
+            visibility        = visibility or latest.get("visibility"),
+            status            = status or latest.get("status", ArtefactStatus.STABLE),
+            commit_message    = commit_message,
+            version_tags      = version_tags,
+            physical_path     = latest.get("physical_path", title),
+            **extra_data,
         )
-        return result
 
     def revert(self, title: str, target_version: Union[int, str]) -> Dict[str, Any]:
         latest = self.get(title)
@@ -1592,7 +1401,7 @@ class ArtefactManager:
             tags              = target.get('tags', []),
             version           = new_version,
             active            = True,
-            **extra_keys,
+            **extra_keys
         )
 
     def rename(self, old_title: str, new_title: str, new_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2772,6 +2581,8 @@ class ArtefactManager:
                 "partial": False,
                 "reprompt": None,
                 "error": "Malformed aider patch: no valid <<<<<<< SEARCH … >>>>>>> REPLACE block found.",
+                "summary": "Aider patch failed: no valid SEARCH/REPLACE block found.",
+                "user_message": "⚠️ Patch rejected: the block did not contain a valid `<<<<<<< SEARCH … ======= … >>>>>>> REPLACE` structure.",
             }
 
         segments: List[Tuple[str, str]] = [
@@ -3018,6 +2829,34 @@ class ArtefactManager:
         if failed_hunks:
             reprompt = ArtefactManager._build_reprompt(failed_hunks, len(segments))
 
+        # Human-readable diagnostic summary surfaced to the UI/LLM.
+        total_hunks = len(segments)
+        if applied_count == 0 and not failed_hunks:
+            summary = "Aider patch: nothing to apply (empty patch)."
+            user_message = "No changes were requested by the patch."
+        elif all_failed:
+            summary = f"Aider patch FAILED: 0/{total_hunks} hunks applied."
+            user_message = (
+                f"⚠️ Patch rejected: none of the {total_hunks} hunk(s) matched the current file. "
+                "The SEARCH blocks did not correspond to the on-disk content."
+            )
+        elif partial:
+            summary = (
+                f"Aider patch PARTIAL: {applied_count}/{total_hunks} hunks applied, "
+                f"{len(failed_hunks)} failed."
+            )
+            reasons = "; ".join(
+                f"hunk #{h.get('index')}: {h.get('reason', 'unknown')}"
+                for h in failed_hunks if h.get("index", -1) >= 0
+            ) or "see reprompt"
+            user_message = (
+                f"⚠️ Partial patch: {applied_count}/{total_hunks} hunk(s) applied. "
+                f"Failed: {reasons}. A corrective prompt has been prepared."
+            )
+        else:
+            summary = f"Aider patch OK: {applied_count}/{total_hunks} hunks applied."
+            user_message = f"✅ Patch applied: {applied_count}/{total_hunks} hunk(s) merged successfully."
+
         result_dict: Dict[str, Any] = {
             "success": applied_count > 0,
             "content": result,
@@ -3025,6 +2864,8 @@ class ArtefactManager:
             "failed_hunks": failed_hunks,
             "partial": partial,
             "reprompt": reprompt,
+            "summary": summary,
+            "user_message": user_message,
         }
         if all_failed:
             result_dict["error"] = "All patch hunks failed to apply."
@@ -3303,8 +3144,9 @@ class ArtefactManager:
         replacements:  Optional[Dict[str, str]] = None,
         event_callback: Optional[Any] = None,
         already_processed_artifacts: Optional[List[str]] = None,
-    ) -> Tuple[str, List[Dict[str, Any]]]:
+    ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
         affected: List[Dict] = []
+        diagnostics: List[Dict[str, Any]] = []
         cleaned  = text
 
         artefact_pattern = re.compile(
@@ -3509,6 +3351,12 @@ class ArtefactManager:
                             **attrs
                         )
                         if patch_result.get("reprompt"):
+                            diagnostics.append({
+                                "level": "warning",
+                                "title": resolved_title,
+                                "summary": patch_result.get("summary"),
+                                "user_message": patch_result.get("user_message"),
+                            })
                             ASCIIColors.warning(
                                 f"[ArtefactManager] Partial patch on '{resolved_title}': "
                                 f"{patch_result['applied_hunks']} applied, "
@@ -3527,6 +3375,12 @@ class ArtefactManager:
                                     pass
                     else:
                         result_artefact = None
+                        diagnostics.append({
+                            "level": "error",
+                            "title": resolved_title,
+                            "summary": patch_result.get("summary"),
+                            "user_message": patch_result.get("user_message"),
+                        })
                         error_msg = (
                             f"[SYSTEM ERROR: SEARCH/REPLACE patch failed for '{resolved_title}'. "
                             f"Error: {patch_result.get('error', 'no hunks matched')}. "
@@ -3541,6 +3395,15 @@ class ArtefactManager:
                             except Exception:
                                 pass
                 elif result_artefact is None:
+                    diagnostics.append({
+                        "level": "error",
+                        "title": resolved_title,
+                        "summary": f"Patch target '{resolved_title}' does not exist.",
+                        "user_message": (
+                            f"⚠️ Patch rejected: `{resolved_title}` does not exist. "
+                            "To create a new file, output the full content without SEARCH/REPLACE markers."
+                        ),
+                    })
                     error_msg = f"[SYSTEM ERROR: Cannot apply SEARCH/REPLACE patch: file '{resolved_title}' does not exist. To create a new file, output the full content without SEARCH/REPLACE markers.]"
                     cleaned = cleaned.replace(match.group(0), error_msg)
                     if event_callback:
@@ -3636,7 +3499,7 @@ class ArtefactManager:
             return ''
 
         cleaned = revert_pattern.sub(handle_revert, cleaned)
-        return cleaned.strip(), affected
+        return cleaned.strip(), affected, diagnostics
 
     def _residual_artefact_scrub(self, text: str) -> str:
         """Remove any residual/truncated artefact tag fragments from surface text.

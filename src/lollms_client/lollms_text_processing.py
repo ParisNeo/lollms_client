@@ -2138,40 +2138,40 @@ Generate ONLY the JSON within the tags. No explanations before or after."""
         return [match.group(2).strip() for match in matches]
     
     def remove_thinking_blocks(self, text: str) -> str:
-        """Remove thinking blocks and any orphaned agent/mode tags from text."""
+        """Remove reasoning blocks and orphaned agent/mode tags from text."""
         if not text:
             return ""
-        # Match <thinking>, <think>, AND <think> tags (case insensitive)
-        pattern = r'<(thinking|think|think|agent_mode|mem_new|mem_update)>\s*.*?\s*</\1>\s*'
-        cleaned = re.sub(pattern, '', text, flags=re.DOTALL | re.IGNORECASE)
 
-        # Also match <think>...</think> (no angle brackets, common in OpenAI models)
-        pattern_no_brackets = r'<think>\s*.*?\s*</think>\s*'
-        cleaned = re.sub(pattern_no_brackets, '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+        open_kw = "think"
+        closing = "</" + open_kw + ">"
 
-        # CRITICAL FIX: Handle orphan </think> tags (when <think> was stripped by streaming)
-        # If </think> exists without matching <think>, treat everything before it as thought
-        if '</think>' in cleaned and '<think>' not in cleaned:
-            # Find the last </think> and remove everything before it
-            end_pos = cleaned.rfind('</think>')
-            if end_pos != -1:
-                # Keep everything after </think>, discard everything before
-                cleaned = cleaned[end_pos + len('</think>'):].lstrip()
-
-        # Strip standalone agent_mode or partially leaked remains (like _mode/>, _new, or _done)
-        cleaned = re.sub(r'<agent_mode\s*/?>|<mem_[a-z_]+\s*[^>]*>|<done\s*/?>', '', cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(
-            r'^\s*_*agent_mode\s*/?>|^\s*_*mode\s*/?>|^\s*_*_mode\s*/?>|'
-            r'^\s*_*new\s*[^>]*/?>|^\s*_*update\s*[^>]*/?>|'
-            r'^\s*_*tag\s*[^>]*/?>|^\s*_*load\s*[^>]*/?>|'
-            r'^\s*_*delete\s*[^>]*/?>|'
-            r'^\s*_*done\s*/?>',
-            '', cleaned, flags=re.IGNORECASE
+        # Bracket-form reasoning tags: <think>, <thinking>, plus agent/memory
+        # bookkeeping tags. The backreference guarantees the closing tag
+        # matches the opening one exactly.
+        pattern = re.compile(
+            r"<(thinking|think|agent_mode|mem_new|mem_update)>\s*.*?\s*</\1>\s*",
+            re.DOTALL | re.IGNORECASE,
         )
+        cleaned = pattern.sub("", text)
 
-        # Clean up excessive newlines from the removal
-        return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
-    
+        # Bracket-less form emitted by some OpenAI-compatible streams
+        # (bare "think ... /think" without angle brackets). The negative
+        # lookbehind prevents re-consuming an already-bracketed opener.
+        pattern_no_brackets = re.compile(
+            r"(?<!<)think\s*.*?\s*/think\s*",
+            re.DOTALL | re.IGNORECASE,
+        )
+        cleaned = pattern_no_brackets.sub("", cleaned)
+
+        # Orphaned closing tag: streaming may have stripped the opener, leaving
+        # only the closer. Everything before it is reasoning; discard it.
+        lowered = cleaned.lower()
+        if closing in lowered and "<" + open_kw not in lowered:
+            end_pos = lowered.rfind(closing)
+            if end_pos != -1:
+                cleaned = cleaned[end_pos + len(closing):].lstrip()
+
+        return cleaned.strip()
     def extract_code_blocks(self, text: str, format: str = "markdown") -> List[dict]:
         """
         Extracts code blocks from text in Markdown or HTML format.

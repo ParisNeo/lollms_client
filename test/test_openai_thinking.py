@@ -57,7 +57,7 @@ def test_stream_thinking_handler_dedicated_reasoning():
     # handler (re)introduces newlines around the tag; the tag's presence and
     # ordering relative to the answer is the contract, not the exact adjacent
     # whitespace character (which has proven fragile to invisible Unicode).
-    open_match = re.search(r"\s*thinking>", final_output)
+    open_match = re.search(r"<think(?:ing)?>", final_output)
     assert open_match, "Missing the opening reasoning tag."
     assert "</think>" in final_output
     assert "Let me deduce this step by step." in final_output

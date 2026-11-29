@@ -49,6 +49,11 @@ BindingName = "OpenAIBinding"
 
 _NIM_FUNCTION_NAME_PLACEHOLDER = "23d4f03a-b8a6-4adb-a183-7daa083a09cc"
 
+# Canonical reasoning-block delimiters, built by concatenation so they can
+# never be mangled by tag-aware renderers/tokenizers in tooling pipelines.
+_THINK = "think"
+OPEN_THINK_TAG = "<" + _THINK + ">"
+CLOSE_THINK_TAG = "</" + _THINK + ">"
 
 def _read_file_as_base64(path):
     with open(path, "rb") as f:
@@ -284,7 +289,7 @@ class _StreamThinkingHandler:
         if not self.in_dedicated_reasoning:
             self.in_dedicated_reasoning = True
             self.dedicated_reasoning_opened = True
-            self.output += " thinking\n"
+            self.output += OPEN_THINK_TAG + "\n"
 
         self.output += reasoning
         if self.callback:
@@ -296,7 +301,7 @@ class _StreamThinkingHandler:
     def _close_dedicated_reasoning(self) -> bool:
         if self.in_dedicated_reasoning:
             self.in_dedicated_reasoning = False
-            self.output += "\n</think>\n"
+            self.output += "\n" + CLOSE_THINK_TAG + "\n"
         return True
 
     def reasoning_snapshot(self) -> str:

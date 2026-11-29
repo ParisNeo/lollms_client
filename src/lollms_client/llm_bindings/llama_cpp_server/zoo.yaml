@@ -1,0 +1,92 @@
+
+# llama.cpp Server — Model Zoo
+#
+# Curated catalog of GGUF model families known to work with the llama_cpp_server
+# binding. Loaded lazily via lollms_client.llm_bindings.llama_cpp_server.get_zoo().
+#
+# Schema per model entry:
+#   name         : canonical id used as reference key
+#   repo         : Hugging Face repository id (org/name)
+#   description  : short human-readable blurb
+#   context_size : max context the model supports (tokens)
+#   tags         : free-form tags for filtering
+#   project_files: non-weight project files in the repo (tokenizer, mmproj, etc.)
+#   variants     : downloadable quant artifacts
+#       - file      : exact filename in the repo
+#       - quant     : quantization label (e.g. Q4_K_M, IQ1_S)
+#       - size_gb   : approximate on-disk size in gigabytes
+#       - notes     : optional
+
+models:
+  unsloth/Inkling-2-Mini-GGUF:
+    name: Inkling-2-Mini
+    repo: unsloth/Inkling-2-Mini-GGUF
+    description: >-
+      Unsloth quantized build of Inkling-2-Mini. Ships a wide range of GGUF
+      quantizations (UD dynamic + IQ/IQ_K formats) along with the supporting
+      project files needed by llama.cpp (tokenizer template, mmproj for
+      multimodal variants, and model metadata).
+    context_size: 131072
+    tags:
+      - unsloth
+      - gguf
+      - llama.cpp
+      - mini
+    project_files:
+      - .gitattributes
+      - README.md
+      - imatrix_unsloth.gguf_file
+      - unsloth_alternates.json
+    variants:
+      # ── UD (Unsloth Dynamic) quants ─────────────────────────────────────
+      - file: Inkling-2-Mini-UD-IQ1_M.gguf
+        quant: UD-IQ1_M
+        size_gb: 8.02
+      - file: Inkling-2-Mini-UD-IQ1_S.gguf
+        quant: UD-IQ1_S
+        size_gb: 7.76
+      - file: Inkling-2-Mini-UD-IQ2_XXS.gguf
+        quant: UD-IQ2_XXS
+        size_gb: 8.49
+      - file: Inkling-2-Mini-UD-IQ3_XXS.gguf
+        quant: UD-IQ3_XXS
+        size_gb: 11.7
+      - file: Inkling-2-Mini-UD-IQ4_XS.gguf
+        quant: UD-IQ4_XS
+        size_gb: 15.7
+      # ── Q2_K / Q3_K / Q4_K / Q8_0 K-quants ──────────────────────────────
+      - file: Inkling-2-Mini-UD-Q2_K_XL.gguf
+        quant: Q2_K_XL
+        size_gb: 9.14
+      - file: Inkling-2-Mini-UD-Q3_K_XL.gguf
+        quant: Q3_K_XL
+        size_gb: 13.6
+      - file: Inkling-2-Mini-UD-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 16.6
+      - file: Inkling-2-Mini-UD-Q4_K_XL.gguf
+        quant: Q4_K_XL
+        size_gb: 17.6
+      - file: Inkling-2-Mini-UD-Q8_K_XL.gguf
+        quant: Q8_K_XL
+        size_gb: 22.9
+      # ── Distilled / DSpark project weights ──────────────────────────────
+      - file: dspark-Inkling-2-Mini-Q8_0.gguf
+        quant: DSPARK-Q8_0
+        size_gb: 0.504
+        notes: dspark distilled head (current)
+      - file: dspark-Inkling-2-Mini-Q8_0_Old.gguf
+        quant: DSPARK-Q8_0_OLD
+        size_gb: 0.402
+        notes: dspark distilled head (legacy)
+    # ── Multimodal projector files (for vision variants) ──────────────────
+    mmproj_files:
+      - file: mmproj-BF16.gguf
+        size_gb: 0.642
+        notes: clip vision projector (bf16)
+      - file: mmproj-F16.gguf
+        size_gb: 0.639
+        notes: clip vision projector (f16)
+      - file: mmproj-F32.gguf
+        size_gb: 1.27
+        notes: clip vision projector (f32)

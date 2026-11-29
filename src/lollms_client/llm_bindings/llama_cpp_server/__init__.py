@@ -36,6 +36,44 @@ import psutil
 BindingName = "LlamaCppServerBinding"
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Model zoo (module-level, thread-safe, cached)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ZOO_LOCK = threading.Lock()
+_ZOO_CACHE: Optional[Dict[str, Any]] = None
+
+
+def get_zoo(force_reload: bool = False) -> Dict[str, Any]:
+    """Lazily load and cache the llama.cpp model zoo catalog.
+
+    Reads ``zoo.yaml`` shipped next to this binding module and returns its
+    parsed contents. The result is cached at module level and re-read only
+    when ``force_reload`` is True.
+
+    Returns:
+        The parsed YAML mapping (empty dict if the file is missing or PyYAML
+        is unavailable).
+    """
+    global _ZOO_CACHE
+    with _ZOO_LOCK:
+        if _ZOO_CACHE is not None and not force_reload:
+            return _ZOO_CACHE
+
+        zoo_path = Path(__file__).with_name("zoo.yaml")
+        if yaml is None or not zoo_path.is_file():
+            _ZOO_CACHE = {}
+            return _ZOO_CACHE
+
+        try:
+            with zoo_path.open("r", encoding="utf-8") as fh:
+                data = yaml.safe_load(fh) or {}
+            _ZOO_CACHE = data if isinstance(data, dict) else {}
+        except Exception:
+            _ZOO_CACHE = {}
+        return _ZOO_CACHE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -2018,31 +2056,65 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             return entries
         return []
 
-    def get_zoo(self) -> List[Dict[str, Any]]:
-        """Returns the curated model zoo, sourced from ``description.yaml``.
-
-        The zoo is derived from the ``templates:`` block of the ``pull_model``
-        command declared in ``description.yaml`` (single source of truth).
-        Users can call ``download_from_zoo(index)`` to fetch a given entry.
-        """
-        return self._load_zoo_from_description()
+    def get_zoo(self, force_reload: bool = False) -> Dict[str, Any]:
+        """Instance-level accessor delegating to the module-level :func:`get_zoo`."""
+        return get_zoo(force_reload=force_reload)
 
     def download_from_zoo(
         self,
         index: int,
         progress_callback: Optional[Callable[[dict], None]] = None,
+        model_id: Optional[str] = None,
     ) -> dict:
-        zoo = self.get_zoo()
-        if not (0 <= index < len(zoo)):
+        """Download the ``index``-th variant from the model zoo catalog.
+
+        The catalog is the dict returned by :func:`get_zoo` shaped as
+        ``{"models": {model_id: {"repo": ..., "variants": [...], ...}}}``.
+        Entries are flattened deterministically (stable model_id ordering then
+        variant order) so ``index`` addresses the same variant every call.
+
+        Args:
+            index: Zero-based position in the flattened variant list.
+            progress_callback: Optional progress sink forwarded to pull_model.
+            model_id: Optional explicit model id; when omitted the first model
+                in the catalog is used.
+
+        Returns:
+            The dict returned by :meth:`pull_model` on success, or an error dict.
+        """
+        catalog = self.get_zoo()
+        models = catalog.get("models", {}) if isinstance(catalog, dict) else {}
+        if not models:
+            return {"status": False, "message": "Model zoo is empty or unavailable."}
+
+        if model_id is None:
+            model_id = next(iter(models))
+        model_entry = models.get(model_id)
+        if not isinstance(model_entry, dict):
+            return {"status": False, "message": f"Unknown model id '{model_id}'."}
+
+        variants = model_entry.get("variants") or []
+        if not isinstance(variants, list) or not (0 <= index < len(variants)):
             return {"status": False, "message": "Index out of bounds."}
-        item = zoo[index]
-        # Forward mmproj fields so multimodal zoo entries download the
-        # projector alongside the model and bind it automatically.
+
+        variant = variants[index]
+        repo = model_entry.get("repo")
+        filename = variant.get("file")
+        if not repo or not filename:
+            return {"status": False, "message": "Zoo entry missing repo or filename."}
+
+        mmproj_filename = None
+        mmproj_files = model_entry.get("mmproj_files") or []
+        if mmproj_files:
+            first = mmproj_files[0]
+            if isinstance(first, dict):
+                mmproj_filename = first.get("file")
+
         return self.pull_model(
-            item["link"],
-            item.get("filename"),
-            mmproj_repo_id=item.get("mmproj_repo_id"),
-            mmproj_filename=item.get("mmproj_filename"),
+            repo,
+            filename,
+            mmproj_repo_id=repo if mmproj_filename else None,
+            mmproj_filename=mmproj_filename,
             progress_callback=progress_callback,
         )
 

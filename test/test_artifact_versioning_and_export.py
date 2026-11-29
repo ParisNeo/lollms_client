@@ -38,6 +38,12 @@ class TestArtifactVersioningAndExport(unittest.TestCase):
             autosave=True,
             workspace_path=self.tmp_workspace
         )
+        # These tests exercise the .versions/ snapshot engine (v1→v2→v3 history,
+        # archive export/import, multi-version bundles). A custom workspace_path
+        # auto-enables agentic mode, which disables versioning and pins updates
+        # to the existing version — the opposite of what these tests assert.
+        # Force managed (versioning-enabled) mode for this versioning suite.
+        object.__setattr__(self.discussion, "disable_artefact_versioning", False)
 
     def tearDown(self):
         self.discussion.close()

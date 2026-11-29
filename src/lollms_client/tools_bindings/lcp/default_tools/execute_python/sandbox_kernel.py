@@ -2270,10 +2270,28 @@ def _resolve_within(root: Path, target: Any, allow_trusted_read: bool = False) -
             for consent_write_root_str in _SANDBOX_EXTRA_WRITE_ROOTS:
                 if _is_within_root(resolved, Path(consent_write_root_str)):
                     return resolved
-            raise
+            # Every accepted root has been checked and NOTHING matched — this
+            # path is a sandbox escape attempt. Raise the canonical error
+            # DIRECTLY. The earlier `raise` here was bare, meaning it tried to
+            # re-raise an exception that did not exist (the try-block above did
+            # not fail; the code merely reached its end-of-block), which Python
+            # reports as `RuntimeError: No active exception to reraise`. That
+            # swallowed the diagnostic entirely and produced a garbage error
+            # for every legitimate sandbox rejection.
+            raise SandboxPermissionError(
+                f"🛑 BLOCKED BY SANDBOX: path '{target}' resolves outside the "
+                f"workspace and every trusted/consented root was checked."
+            )
+    except SandboxPermissionError:
+        # Our own canonical sandbox error is re-raised unchanged. Without this
+        # branch the `except (ValueError, OSError)` below would catch it (since
+        # SandboxPermissionError subclasses PermissionError -> OSError) and
+        # re-wrap it, chaining a meaningless "from exc" and losing the precise
+        # diagnostic we just raised.
+        raise
     except (ValueError, OSError) as exc:
         raise SandboxPermissionError(
-            f"🛑 BLOCKED BY SANDBOX: path '{target}' resolves outside the workspace."
+            f"🛑 BLOCKED BY SANDBOX: path '{target}' is forbidden in the sandbox."
         ) from exc
 
 

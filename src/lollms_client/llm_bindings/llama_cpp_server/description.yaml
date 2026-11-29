@@ -99,7 +99,7 @@ model_profiles_input_parameters:
     type: int
     description: "Per-model context window size (tokens). Larger contexts consume more VRAM."
     mandatory: false
-    default: 4096
+    default: 16384
   - name: n_gpu_layers
     type: int
     description: "Transformer layers offloaded to GPU for this model (-1 = all, 0 = CPU only)."

@@ -2460,6 +2460,11 @@ def _is_null_tool_binding(binding: Any) -> bool:
         return True
     if isinstance(binding, _NullToolBinding):
         return True
+    # Raw string sentinels: "", "null", "NULL", " none ", etc. are accepted as
+    # explicit opt-outs, so callers can pass a plain string in place of the
+    # sentinel object without triggering the tool-merge error path.
+    if isinstance(binding, str):
+        return binding.strip().lower() in _NULL_TOOL_BINDING_NAMES
     name = getattr(binding, "binding_name", None)
     if name is None:
         return False
@@ -3385,6 +3390,15 @@ class LollmsPersonality:
     @tools.setter
     def tools(self, value: Optional[Any]) -> None:
         self._init_tools(value)
+
+    def attach_tool_binding(self, binding: Optional[Any]) -> None:
+        """Attach (or replace) the personality's tool binding.
+
+        A thin, explicit setter over ``_init_tools`` so callers can swap a
+        binding at runtime without going through the ``tools`` property. Pass
+        ``None`` (or any null sentinel) to detach back to ``_NULL_TOOL_BINDING``.
+        """
+        self._init_tools(binding)
 
     def _notify_staging_paths(self) -> None:
         """Push declared staging folders to the mounted toolset_staging surface.

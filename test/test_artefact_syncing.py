@@ -57,7 +57,9 @@ class TestArtefactSyncing(unittest.TestCase):
         new_file = self.ws_data_dir / "new_script.py"
         new_file.write_text("print('hello world')", encoding="utf-8")
 
-        report = self.discussion.sync_workspace_to_artefacts()
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         self.assertEqual(report["new_artefacts"], 1)
         self.assertEqual(report["updated_artefacts"], 0)
@@ -78,7 +80,9 @@ class TestArtefactSyncing(unittest.TestCase):
         binary_file = self.ws_data_dir / "database.sqlite"
         binary_file.write_bytes(b"SQLite format 3\x00\x00\x00\x00")
 
-        report = self.discussion.sync_workspace_to_artefacts()
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         self.assertEqual(report["new_artefacts"], 1)
         art = self.discussion.artefacts.get("database.sqlite")
@@ -91,12 +95,16 @@ class TestArtefactSyncing(unittest.TestCase):
         """Disk is source of truth: deleting a file removes its DB record."""
         text_file = self.ws_data_dir / "temp_note.txt"
         text_file.write_text("temporary", encoding="utf-8")
-        self.discussion.sync_workspace_to_artefacts()
+        self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
         self.assertIsNotNone(self.discussion.artefacts.get("temp_note.txt"))
 
         text_file.unlink()
 
-        report = self.discussion.sync_workspace_to_artefacts()
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
         self.assertGreaterEqual(report["deleted_artefacts"], 1,
                                 "Deleting a disk file must purge its DB record.")
         self.assertIsNone(self.discussion.artefacts.get("temp_note.txt"))
@@ -173,7 +181,9 @@ class TestArtefactSyncing(unittest.TestCase):
         original_content = '{"key": "value"}'
         text_file.write_text(original_content, encoding="utf-8")
 
-        self.discussion.sync_workspace_to_artefacts()
+        self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         art = self.discussion.artefacts.get("config.json")
         self.assertEqual(art["content"], original_content)
@@ -181,7 +191,9 @@ class TestArtefactSyncing(unittest.TestCase):
         modified_content = '{"key": "new_value", "updated": true}'
         text_file.write_text(modified_content, encoding="utf-8")
 
-        report = self.discussion.sync_workspace_to_artefacts()
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         self.assertEqual(report["updated_artefacts"], 1)
         updated_art = self.discussion.artefacts.get("config.json")
@@ -192,8 +204,12 @@ class TestArtefactSyncing(unittest.TestCase):
         text_file = self.ws_data_dir / "stable.txt"
         text_file.write_text("stable content", encoding="utf-8")
 
-        self.discussion.sync_workspace_to_artefacts()
-        report = self.discussion.sync_workspace_to_artefacts()
+        self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         self.assertEqual(report["new_artefacts"], 0)
         self.assertEqual(report["updated_artefacts"], 0)
@@ -226,7 +242,9 @@ class TestArtefactSyncing(unittest.TestCase):
         component_file = subfolder / "Button.tsx"
         component_file.write_text("export const Button = () => null;", encoding="utf-8")
 
-        report = self.discussion.sync_workspace_to_artefacts()
+        report = self.discussion.sync_workspace_to_artefacts(
+            enumerate_workspace=True, metadata_only=False
+        )
 
         self.assertEqual(report["new_artefacts"], 1)
         arts = self.discussion.artefacts.list()

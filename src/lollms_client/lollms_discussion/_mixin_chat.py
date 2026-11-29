@@ -20,7 +20,7 @@ import time
 import traceback
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Callable, Union, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, Callable, TYPE_CHECKING
 from types import SimpleNamespace
 
 if TYPE_CHECKING:
@@ -29,10 +29,9 @@ from datetime import datetime
 from ascii_colors import ASCIIColors, trace_exception
 from lollms_client.lollms_types import MSG_TYPE, EventMode, ToolContext
 from ._message import LollmsMessage
-from lollms_client.lollms_artefact import ArtefactType, make_image_id, ArtefactVisibility, ArtefactStatus
+from lollms_client.lollms_artefact import ArtefactType, make_image_id, ArtefactVisibility
 from lollms_client.lollms_memory import FailureMemory
 from lollms_client.lollms_chat_core import _is_tool_binding
-from lollms_client.lollms_artefact import ArtefactVisibility, ArtefactType
 from lollms_client.llm_bindings._tool_loop import _MAX_TOOL_ROUNDS_CEILING
 from ._context_sanitizer import scrub_processing_and_status_blocks
 
@@ -107,7 +106,6 @@ def _dbg(msg: str) -> None:
         ASCIIColors.info(msg)
 
 from lollms_client.lollms_chat_core import (
-    sanitize_unicode as _sanitize_unicode,
     sanitize_host_paths as _sanitize_host_paths,
     is_large_base64 as _is_large_base64,
     repair_llm_json as _repair_llm_json,
@@ -204,16 +202,6 @@ _SECONDARY_TAG_MAP = {
     "<toolset":       ("toolset_start",       MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</toolset>"),
     "<lollms_inline": ("inline_widget_start", MSG_TYPE.MSG_TYPE_WIDGET_CHUNK,   MSG_TYPE.MSG_TYPE_WIDGET_DONE,       "</lollms_inline>"),
     "<lollms_form":   ("form_start",          MSG_TYPE.MSG_TYPE_FORM_READY,     MSG_TYPE.MSG_TYPE_FORM_READY,        "</lollms_form>"),
-    "<generate_video": ("video_start",        MSG_TYPE.MSG_TYPE_ARTEFACT_CHUNK, MSG_TYPE.MSG_TYPE_ARTEFACT_DONE,    "</generate_video>"),
-    "<edit_video":     ("video_start",        MSG_TYPE.MSG_TYPE_ARTEFACT_CHUNK, MSG_TYPE.MSG_TYPE_ARTEFACT_DONE,    "</edit_video>"),
-    "<generate_music": ("music_start",        MSG_TYPE.MSG_TYPE_ARTEFACT_CHUNK, MSG_TYPE.MSG_TYPE_ARTEFACT_DONE,    "</generate_music>"),
-    "<edit_music":     ("music_start",        MSG_TYPE.MSG_TYPE_ARTEFACT_CHUNK, MSG_TYPE.MSG_TYPE_ARTEFACT_DONE,    "</edit_music>"),
-    "<synthesize_speech": ("speech_start",    MSG_TYPE.MSG_TYPE_ARTEFACT_CHUNK, MSG_TYPE.MSG_TYPE_ARTEFACT_DONE,    "</synthesize_speech>"),
-    "<generate_video": ("video_generation_start", MSG_TYPE.MSG_TYPE_INFO, MSG_TYPE.MSG_TYPE_INFO,                "</generate_video>"),
-    "<edit_video":    ("video_editing_start", MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</edit_video>"),
-    "<generate_music": ("music_generation_start", MSG_TYPE.MSG_TYPE_INFO,       MSG_TYPE.MSG_TYPE_INFO,              "</generate_music>"),
-    "<edit_music":    ("music_editing_start", MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</edit_music>"),
-    "<synthesize_speech": ("speech_synthesis_start", MSG_TYPE.MSG_TYPE_INFO,    MSG_TYPE.MSG_TYPE_INFO,              "</synthesize_speech>"),
     "<mem_new":       ("memory_new",          MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</mem_new>"),
     "<mem_update":    ("memory_update",       MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</mem_update>"),
     "<think>":        ("thought_start",       MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK,  MSG_TYPE.MSG_TYPE_INFO,              "</think>"),
@@ -238,7 +226,7 @@ _NO_PROCESSING_BLOCK_TAGS = {
 }
 
 
-def _cb(callback: Optional[Callable], text: str, msg_type: MSG_TYPE, meta: Optional[Dict] = None) -> bool:
+def _cb(callback: Optional[Callable], text: str, msg_type: MSG_TYPE, meta: Optional[dict] = None) -> bool:
     if callback is None:
         return True
     try:
@@ -252,7 +240,7 @@ def _cb(callback: Optional[Callable], text: str, msg_type: MSG_TYPE, meta: Optio
 _BASE64_RE = re.compile(r'^[A-Za-z0-9+/=\s]{500,}$')
 
 
-def _resolve_tool_workspace_root(discussion) -> "Path":
+def _resolve_tool_workspace_root(discussion) -> Path:
     if getattr(discussion, "workspace_data_path", None):
         return Path(discussion.workspace_data_path).resolve()
     base_ws = Path(discussion.workspace_path) if getattr(discussion, "workspace_path", None) else Path("./data_workspace")
@@ -313,7 +301,7 @@ def _vision_capability_diagnostics(client: Any, context_label: str) -> None:
         ASCIIColors.info(diag_line)
 
 
-def _hash_workspace_file_refs(discussion, params: Dict[str, Any]) -> Dict[str, str]:
+def _hash_workspace_file_refs(discussion, params: dict[str, Any]) -> dict[str, str]:
     """
     Builds a context fingerprint from tool parameters that reference existing
     workspace files. A tool call is only a repetition when the workspace state
@@ -332,7 +320,7 @@ def _hash_workspace_file_refs(discussion, params: Dict[str, Any]) -> Dict[str, s
             cleaned = cleaned[len(disc_id) + 1:]
         return cleaned
 
-    def _resolve_candidate(value: str) -> Optional[Path]:
+    def _resolve_candidate(value: str) -> Path | None:
         sanitized = _sanitize_candidate(value)
         candidates = []
         raw_path = Path(value)
@@ -352,7 +340,7 @@ def _hash_workspace_file_refs(discussion, params: Dict[str, Any]) -> Dict[str, s
                 continue
         return None
 
-    hashes: Dict[str, str] = {}
+    hashes: dict[str, str] = {}
     for key, value in params.items():
         items = value if isinstance(value, list) else [value]
         found = []
@@ -1323,6 +1311,14 @@ class _StreamState:
         # Distinguishes a failed SEARCH/REPLACE patch (which should allow a correction round)
         # from a true duplicate artifact (which should hard-break the loop).
         self._last_dispatch_failed = False
+        # Canonical error flag read by ``was_last_dispatch_failed()``. Declared
+        # alongside ``_last_dispatch_failed`` because both attributes are written
+        # by distinct call sites (see the truncation interceptor, which writes
+        # ``_last_dispatch_failed``) but must be observed through a single public
+        # query. Keeping them in sync at init guarantees ``was_last_dispatch_failed``
+        # never depends on an attribute that may not exist yet.
+        self._last_dispatch_had_error = False
+        self._last_dispatch_user_message = ""
         self._last_failure_kind: Optional[str] = None
 
         # ── DONE TAG DETECTION ──
@@ -3143,7 +3139,47 @@ class _StreamState:
             if is_patch and not is_new:
                 existing = self.discussion.artefacts.get(title)
                 try:
-                    patched = self.discussion.artefacts.apply_aider_patch(existing["content"], body)
+                    _patch_result = self.discussion.artefacts.apply_aider_patch_ex(
+                        existing["content"], body
+                    )
+                    if not _patch_result.get("success", False):
+                        _user_msg = _patch_result.get("user_message") or (
+                            "Patch could not be applied: every SEARCH/REPLACE hunk failed to match "
+                            "the current file content."
+                        )
+                        ASCIIColors.warning(f"[StreamState] Artifact patch failed for '{title}': {_user_msg}")
+                        self._last_dispatch_failed = True
+                        self._last_failure_kind = "patch_mismatch"
+                        if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                            proc_close = (
+                                f"* ❌ Patch to '{title}' could not be applied.\n"
+                                f"{_user_msg}\n"
+                                f"<!-- status:failure -->\n</processing>\n"
+                            )
+                            self.ai_message.content += proc_close
+                            _cb(self.callback, proc_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            self._processing_block_open = False
+                        return True
+                    patched = _patch_result.get("content", existing["content"])
+                    _partial_msg = _patch_result.get("user_message")
+                    _applied = _patch_result.get("applied_hunks", 0)
+                    _failed = _patch_result.get("failed_hunks", 0)
+                    if _failed:
+                        # Partial application: the file WAS updated, but some hunks
+                        # did not match. Surface this to the user so silent partial
+                        # patches don't masquerade as complete successes.
+                        self._last_dispatch_failed = True
+                        self._last_failure_kind = "patch_partial"
+                        if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                            warn_close = (
+                                f"* ⚠️ Partial patch on '{title}': {_applied} hunk(s) applied, "
+                                f"{_failed} hunk(s) FAILED to match.\n"
+                                f"{_partial_msg or ''}\n"
+                                f"<!-- status:failure -->\n</processing>\n"
+                            )
+                            self.ai_message.content += warn_close
+                            _cb(self.callback, warn_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            self._processing_block_open = False
                     art = self.discussion.artefacts.update(
                         title=title, new_content=patched, language=lang, bump_version=True, active=self.auto_activate,
                         ephemeral=is_ephemeral
@@ -3151,6 +3187,7 @@ class _StreamState:
                 except Exception as patch_err:
                     ASCIIColors.error(f"[StreamState] Artifact patch failed: {patch_err}")
                     self._last_dispatch_failed = True
+                    self._last_failure_kind = "patch_error"
                     if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                         proc_open = f'\n<processing type="artefact" title="{title}" language="{lang or ""}">\n'
                         proc_body = f'* ❌ Failed to apply patch to artifact: {patch_err}\n'
@@ -3168,8 +3205,34 @@ class _StreamState:
                         self.ai_message.content = self.ai_message.content.replace(full_match_text, "")
                     return True
 
-                if art:
+                is_unchanged = bool(isinstance(art, dict) and art.get("_unchanged"))
+                if art and not is_unchanged:
                     self.affected_artefacts.append(art)
+                if art and is_unchanged:
+                    try:
+                        _register_completed_action({
+                            "kind": "artifact",
+                            "op": "unchanged (identical content — DO NOT re-emit this file)",
+                            "title": title,
+                            "round": round_count,
+                        })
+                    except Exception:
+                        pass
+                    try:
+                        _log = getattr(self.discussion, '_turn_actions_log', None)
+                        if _log is None:
+                            _log = getattr(self, '_turn_actions_log', None)
+                        if _log is not None:
+                            _log.append({
+                                "kind": "artifact",
+                                "action": "artifact_unchanged",
+                                "title": title,
+                                "artifact_type": atype,
+                                "op": "unchanged (identical content - do not re-emit)",
+                                "round": round_count,
+                            })
+                    except Exception:
+                        pass
 
                 try:
                     _versions_root_patched = Path(
@@ -3199,6 +3262,55 @@ class _StreamState:
                     })
                 return True
             else:
+                # ── EMPTY-BODY GUARD ──────────────────────────────────────
+                # A model can emit a well-formed but EMPTY artifact tag
+                # (e.g. streaming split / truncation / its own mistake):
+                #   <artefact title="x.html"></artefact>
+                # Without this guard, update(new_content="") BLANKS the
+                # existing on-disk file, yet returns a truthy dict so the
+                # round is counted as productive → the model sees a blank
+                # file next turn, apologises, emits another empty tag →
+                # blank-file cascade (the exact loop reported in the UI).
+                #
+                # Rule: never apply an empty body as a write. Preserve the
+                # existing file, record the dispatch as FAILED (so the
+                # correction/retry path is informed), and inject a
+                # corrective notice instead of a silent blank.
+                _empty_body = not (body and body.strip())
+                if _empty_body:
+                    _existing = None
+                    try:
+                        _existing = self.discussion.artefacts.get(title)
+                    except Exception:
+                        _existing = None
+                    _label = "created" if _existing is None else "replaced"
+                    _kind = "empty_patch_body" if is_patch else "empty_body"
+                    self._record_dispatch_error(
+                        f"{_kind}: <artefact title=\"{title}\"> had no content; "
+                        f"refusing to {_label} the file with a blank body."
+                    )
+                    self._last_failure_kind = _kind
+                    _notice = (
+                        f"[SYSTEM ERROR: artifact '{title}' was emitted with an "
+                        f"EMPTY body. The file was NOT written/modified (its "
+                        f"previous content is preserved). You MUST re-emit the "
+                        f"FULL file content inside the artifact tag — do not send "
+                        f"an empty tag.]"
+                    )
+                    try:
+                        if full_match_text:
+                            self.ai_message.content = self.ai_message.content.replace(
+                                full_match_text, _notice
+                            )
+                    except Exception:
+                        pass
+                    if self.event_mode.has_callbacks:
+                        try:
+                            _cb(self.callback, _notice, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        except Exception:
+                            pass
+                    return True
+
                 if is_new:
                     art = self.discussion.artefacts.add(
                         title=title, artefact_type=atype, content=body, language=lang, active=self.auto_activate,
@@ -3210,43 +3322,65 @@ class _StreamState:
                         ephemeral=is_ephemeral
                     )
 
-            if art:
+            is_unchanged = bool(isinstance(art, dict) and art.get("_unchanged"))
+            if art and not is_unchanged:
                 self.affected_artefacts.append(art)
 
-                # ── 📊 LOG ARTIFACT CREATION ACTION ──
-                # Log this action in the turn progress tracker. Action-window
-                # recollection registration is performed by the chat loop at
-                # the dispatch-hydration site, which owns round_count.
-                if hasattr(self.discussion, '_turn_actions_log'):
-                    self.discussion._turn_actions_log.append({
-                        "action": "artifact_created",
+            if art:
+                # ── ✅ NO-OP DETECTION (breaks re-emission loops) ──
+                # `ArtefactManager.update()` returns {"_unchanged": True} when the
+                # incoming body is identical to the current content. Logging that as
+                # a fresh "artifact_created" misleads the model into believing its
+                # write did not take effect, so it re-emits the same tag forever.
+                # Instead we record a durable "already current" action that the
+                # turn progress tracker surfaces every subsequent round.
+
+                # ── 📊 LOG ARTIFACT ACTION (created/updated vs. unchanged) ──
+                # NOTE: the durable turn-action log lives on the LollmsDiscussion
+                # (initialized in _mixin_core.py). Entries MUST use the canonical
+                # keys consumed by the empty-round guard in chat():
+                #   {"kind": <action>, "round": <int>, ...}
+                # Using "type"/"_current_round" here made every unchanged-artifact
+                # re-emit invisible to _round_had_artifact_action, so legitimate
+                # artifact rounds were misclassified as empty rounds.
+                _log = getattr(self.discussion, '_turn_actions_log', None)
+                if _log is None:
+                    _log = getattr(self, '_turn_actions_log', None)
+                if _log is not None:
+                    # Durable 1-based round the consumer compares against. Do NOT
+                    # use the streaming-time _current_round (may be stale/absent).
+                    _round_for_log = getattr(self, '_current_round', 1)
+                    _log.append({
+                        "kind": "artifact",
+                        "action": "artifact_unchanged" if is_unchanged else "artifact_created",
                         "title": title,
-                        "type": atype,
-                        "round": getattr(self.discussion, '_current_round', 0)
+                        "artifact_type": atype,
+                        "round": _round_for_log,
                     })
 
             # ── 🛑 CRITICAL FIX: IMMEDIATE PHYSICAL MATERIALIZATION ──
             # The physical twin MUST exist on disk the instant the artifact is created.
             # Defense-in-depth: ensure the versioned storage directory exists before
             # the write, preventing FileNotFoundError on first-time nested paths.
-            try:
-                _versions_root = Path(
-                    getattr(self.discussion, "workspace_path", "") or "."
-                ) / ".versions" / str(getattr(self.discussion, "id", ""))
-                if not _versions_root.exists():
-                    _versions_root.mkdir(parents=True, exist_ok=True)
-                self.discussion.artefacts._sync_to_disk_workspace(
-                    title=art.get("title", title),
-                    content=art.get("content", body),
-                    version=art.get("version", 1),
-                    atype=atype,
-                    language=lang
-                )
-            except Exception as sync_ex:
-                ASCIIColors.warning(
-                    "[StreamState] Failed to immediately materialize artifact "
-                    f"'{title}' to disk: {_sanitize_host_paths(str(sync_ex))}"
-                )
+            if not is_unchanged:
+                try:
+                    _versions_root = Path(
+                        getattr(self.discussion, "workspace_path", "") or "."
+                    ) / ".versions" / str(getattr(self.discussion, "id", ""))
+                    if not _versions_root.exists():
+                        _versions_root.mkdir(parents=True, exist_ok=True)
+                    self.discussion.artefacts._sync_to_disk_workspace(
+                        title=art.get("title", title),
+                        content=art.get("content", body),
+                        version=art.get("version", 1),
+                        atype=atype,
+                        language=lang
+                    )
+                except Exception as sync_ex:
+                    ASCIIColors.warning(
+                        "[StreamState] Failed to immediately materialize artifact "
+                        f"'{title}' to disk: {_sanitize_host_paths(str(sync_ex))}"
+                    )
 
             # Fire an event update to the UI so it cleanly rebuilds and replaces the code block
             meta_info = _extract_artefact_meta(body, lang, atype)
@@ -4351,16 +4485,61 @@ class _StreamState:
         return True
 
     def was_action_dispatched(self) -> bool:
-        """Returns True if a functional tag was fully dispatched during this generation turn."""
-        return self._action_dispatched
+        """Returns True if a functional tag was fully dispatched during this generation turn.
+
+        A stale ``_last_dispatch_had_error`` flag (set by an earlier transient
+        failure and never cleared until the next generation's ``reset()``) must
+        NOT make a round that actually dispatched an action look unproductive —
+        doing so drove the caller's retry path to re-ask for work already done,
+        yielding repeated full-rewrite rounds. A successful dispatch clears the
+        stale error.
+        """
+        if not self._action_dispatched:
+            return False
+        if getattr(self, "_last_dispatch_had_error", False):
+            self._last_dispatch_had_error = False
+            self._last_dispatch_user_message = ""
+        # Keep the sibling flag symmetric: it is written by several code paths
+        # (e.g. the truncated-artifact interceptor) that predate the
+        # canonical ``_last_dispatch_had_error`` attribute. Clearing it here
+        # prevents a stale failure from leaking into the next one-action-per-turn
+        # decision.
+        if getattr(self, "_last_dispatch_failed", False):
+            self._last_dispatch_failed = False
+            self._last_failure_kind = None
+        return True
 
     def was_done_detected(self) -> bool:
         """Returns True if the LLM emitted the <done/> termination tag."""
         return self._done_detected
 
     def was_last_dispatch_failed(self) -> bool:
-        """Returns True if the last dispatched artifact tag failed (e.g., SEARCH/REPLACE mismatch)."""
-        return self._last_dispatch_failed
+        """Returns True if the last dispatched artifact tag failed.
+
+        Answers True when EITHER of the two flags is set:
+          - ``_last_dispatch_had_error`` (canonical, set by ``_record_dispatch_error``).
+          - ``_last_dispatch_failed`` (legacy sibling, set by the truncated-artifact
+            interceptor and other non-``<artifact>`` failure paths).
+
+        The two flags exist because the codebase evolved two independent failure
+        detectors (patch mismatch vs. truncation/refusal). Unifying the read here
+        - rather than rewriting all 16+ writers - keeps every existing detector
+        honored by the single public query the LOOP consumes.
+        """
+        return bool(
+            getattr(self, "_last_dispatch_had_error", False)
+            or getattr(self, "_last_dispatch_failed", False)
+        )
+
+    def _record_dispatch_error(self, message: str) -> None:
+        """Mark the last dispatch as failed and stash a user-facing diagnostic message.
+
+        Sets BOTH failure flags so that callers reading ``was_last_dispatch_failed()``
+        and callers reading the individual attributes observe the same state.
+        """
+        self._last_dispatch_had_error = True
+        self._last_dispatch_failed = True
+        self._last_dispatch_user_message = message or "Artefact operation failed."
 
     def was_tool_refusal_detected(self) -> bool:
         """Returns True if a <tool> dispatch was refused for a tool-less agent tier."""
@@ -11511,8 +11690,13 @@ class ChatMixin:
         # This prevents infinite loops where the LLM forgets it already performed an action.
         turn_actions_log = []
 
-        # Make it accessible to _StreamState via the discussion object
+        # Make it accessible to _StreamState via the discussion object.
+        # Alias immediately so producer sites never depend on the lazy loop-head
+        # alias: both self and self.discussion reference the SAME list the
+        # consumer (_round_had_artifact_action) reads.
         object.__setattr__(self, '_turn_actions_log', turn_actions_log)
+        if getattr(self, 'discussion', None) is not None:
+            object.__setattr__(self.discussion, '_turn_actions_log', turn_actions_log)
 
         # ── 🔍 MEMORY SEARCH DEDUPLICATION TRACKER ──
         # Tracks executed memory searches to prevent duplicate searches with the same query
@@ -11965,8 +12149,16 @@ class ChatMixin:
             else:
                 round_temperature = temperature
 
-            # Make round count accessible to _StreamState for logging
+            # Make round count + action log accessible to _StreamState for logging.
+            # Producer sites inside _StreamState read them off `self.discussion`, and
+            # the repetition guard consumes `self._turn_actions_log`; both must see the
+            # same round value and the same list object.
             object.__setattr__(self, '_current_round', round_count)
+            _disc = getattr(self, 'discussion', None)
+            if _disc is not None:
+                object.__setattr__(_disc, '_current_round', round_count)
+                if getattr(_disc, '_turn_actions_log', None) is not getattr(self, '_turn_actions_log', None):
+                    object.__setattr__(_disc, '_turn_actions_log', getattr(self, '_turn_actions_log', []))
 
             # Guarantee a clean, un-canceled state before launching each independent generation round
             if self.lollmsClient and getattr(self.lollmsClient, "llm", None):
@@ -12010,6 +12202,13 @@ class ChatMixin:
                     elif action_type == "artifact_created":
                         title = action.get("title", "unknown")
                         progress_summary += f"{idx}. Artifact Created (Round {action_round}): {title}\n"
+                    elif action_type == "artifact_unchanged":
+                        title = action.get("title", "unknown")
+                        progress_summary += (
+                            f"{idx}. Artifact Already Current (Round {action_round}): {title} — "
+                            "re-emitted with identical content; the write was a no-op because "
+                            "the file already holds this exact content. Do NOT emit this artifact again.\n"
+                        )
                     else:
                         progress_summary += f"{idx}. {action_type} (Round {action_round})\n"
 
@@ -13607,6 +13806,52 @@ class ChatMixin:
                             "Keep the prompt focused on the CONTENT edit; the dimensions belong in the "
                             "attributes, never in the prompt text.]"
                         )
+                    elif getattr(ss, "_last_failure_kind", None) in ("empty_patch_body", "empty_body"):
+                        _is_patch_empty = getattr(ss, "_last_failure_kind", None) == "empty_patch_body"
+                        ASCIIColors.warning(
+                            f"[ChatMixin] {'Patch' if _is_patch_empty else 'Artifact'} tag emitted with an EMPTY body. "
+                            f"Injecting empty-body correction."
+                        )
+                        if _is_patch_empty:
+                            correction_body = (
+                                "[SYSTEM: Your last <artifact> SEARCH/REPLACE patch had an EMPTY body — "
+                                "the tag closed without any `<<<<<<< SEARCH … ======= … >>>>>>> REPLACE` block inside it. "
+                                "Nothing was applied, so the file is UNCHANGED. "
+                                "Re-emit the tag with a complete patch block: the SEARCH text must be copied "
+                                "EXACTLY from the file's current content (see 'Fully Loaded File Contents [C]'), "
+                                "followed by `=======` and the REPLACE text. Do not emit an empty tag again.]"
+                            )
+                        else:
+                            correction_body = (
+                                "[SYSTEM: Your last <artifact> tag was REJECTED because its body was EMPTY "
+                                "(or whitespace-only). An empty body would overwrite the file with nothing, so it "
+                                "was blocked and the existing file is UNCHANGED. "
+                                "Re-emit the tag with the ACTUAL file content between the opening and closing tags. "
+                                "If you intended to modify the file, emit a SEARCH/REPLACE patch instead of an empty tag.]"
+                            )
+                    elif getattr(ss, "_last_failure_kind", None) in ("empty_patch_body", "empty_body"):
+                        _is_patch_empty = getattr(ss, "_last_failure_kind", None) == "empty_patch_body"
+                        ASCIIColors.warning(
+                            f"[ChatMixin] {'Patch' if _is_patch_empty else 'Artifact'} tag emitted with an EMPTY body. "
+                            f"Injecting empty-body correction."
+                        )
+                        if _is_patch_empty:
+                            correction_body = (
+                                "[SYSTEM: Your last <artifact> SEARCH/REPLACE patch had an EMPTY body — "
+                                "the tag closed without any `<<<<<<< SEARCH … ======= … >>>>>>> REPLACE` block inside it. "
+                                "Nothing was applied, so the file is UNCHANGED. "
+                                "Re-emit the tag with a complete patch block: the SEARCH text must be copied "
+                                "EXACTLY from the file's current content (see 'Fully Loaded File Contents [C]'), "
+                                "followed by `=======` and the REPLACE text. Do not emit an empty tag again.]"
+                            )
+                        else:
+                            correction_body = (
+                                "[SYSTEM: Your last <artifact> tag was REJECTED because its body was EMPTY "
+                                "(or whitespace-only). An empty body would overwrite the file with nothing, so it "
+                                "was blocked and the existing file is UNCHANGED. "
+                                "Re-emit the tag with the ACTUAL file content between the opening and closing tags. "
+                                "If you intended to modify the file, emit a SEARCH/REPLACE patch instead of an empty tag.]"
+                            )
                     elif getattr(ss, "_last_failure_kind", None) == "scratchpad_duplicate":
                         ASCIIColors.warning("[ChatMixin] Identical consecutive scratchpad write blocked. Injecting variation correction.")
                         correction_body = (

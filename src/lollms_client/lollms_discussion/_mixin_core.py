@@ -1172,6 +1172,15 @@ class CoreMixin:
         #     preserving the historical filesystem-as-source-of-truth behaviour.
         # An explicit ``True``/``False`` is always respected verbatim.
         if enumerate_workspace is None:
+            # ``None`` = "auto": agentic workspaces default to heal-only (no
+            # disk walk) so a blind enumeration over a potentially enormous
+            # external tree at sync time cannot hang the session. The
+            # construction-time auto-sync in __init__ passes ``True``
+            # explicitly (bounded by the agentic file cap), and any caller that
+            # genuinely needs a one-shot enumeration must also pass ``True``.
+            # A managed (library default) workspace defaults to full
+            # enumeration, preserving the historical disk-as-source-of-truth
+            # behaviour.
             enumerate_workspace = not agentic_mode
 
         # ── ENUMERATION POLICY ────────────────────────────────────────────────
@@ -1182,10 +1191,10 @@ class CoreMixin:
         #     the workspace is agentic — that gate lives in ArtefactManager and
         #     is never overridden by this method.
         #   • Enumeration (registering files as artefacts so the LLM can SEE
-        #     them) is still performed on an EXPLICIT sync request. The
-        #     construction-time auto-sync is guarded at its call site and never
-        #     reaches here in agentic mode, so huge user trees are not scanned
-        #     implicitly at session creation.
+        #     them) is only performed when the caller explicitly requests it
+        #     (``enumerate_workspace=True``). The construction-time auto-sync is
+        #     guarded at its call site and never reaches here implicitly, so
+        #     huge user trees are not scanned at session creation.
         #
         # A bounded file budget prevents an explicit sync on a pathological
         # workspace from hanging the UI.
