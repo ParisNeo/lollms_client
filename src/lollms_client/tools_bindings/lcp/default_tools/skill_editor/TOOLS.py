@@ -661,29 +661,6 @@ def _parse_frontmatter(source: str) -> Tuple[Optional[Dict[str, Any]], Optional[
     return fm, None
 
 
-# ── Skill self-protection (author opt-out) ──
-# A skill opts out of agent-driven edits by declaring EITHER:
-#   * in its frontmatter:  SKILL_LIBRARY_READONLY: true
-#   * in its body:         SKILL_LIBRARY_READONLY = True
-# The detection is a plain regex over both regions; a false is the default.
-_READONLY_FM_RE = re.compile(
-    r"^SKILL_LIBRARY_READONLY\s*:\s*(?:true|yes|on|1)\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_READONLY_BODY_RE = re.compile(
-    r"^\s*SKILL_LIBRARY_READONLY\s*=\s*(?:True|1|'true'|\"true\"|'True'|\"True\")\s*$",
-    re.MULTILINE,
-)
-
-
-declared: List[str] = []
-raw_tools = fm.get("tools")
-if isinstance(raw_tools, list):
-    declared = [str(x).strip() for x in raw_tools if x]
-elif isinstance(raw_tools, str):
-    declared = [t.strip() for t in re.split(r"[,\s]+", raw_tools) if t.strip()]
-return True, "", declared
-
 # ---------------------------------------------------------------------------
 # Skill self-protection (author opt-out)
 # ---------------------------------------------------------------------------
@@ -718,58 +695,58 @@ re.IGNORECASE | re.MULTILINE,
 
 
 def _is_skill_protected(skill_folder: Union[str, Path]) -> bool:
-"""Return True when a skill's SKILL.md declares itself read-only.
+    """Return True when a skill's SKILL.md declares itself read-only.
 
-Detects BOTH the canonical SkillsManager contract (``modifiable: false``,
-absent-flag => read-only at the manager layer) and the explicit toolset-
-style opt-out (``SKILL_LIBRARY_READONLY``). skill_editor writes to disk
-directly, bypassing the manager's own gate, so this check is the ONLY
-thing standing between the agent and an edit to a read-only skill.
+    Detects BOTH the canonical SkillsManager contract (``modifiable: false``,
+    absent-flag => read-only at the manager layer) and the explicit toolset-
+    style opt-out (``SKILL_LIBRARY_READONLY``). skill_editor writes to disk
+    directly, bypassing the manager's own gate, so this check is the ONLY
+    thing standing between the agent and an edit to a read-only skill.
 
-This is an author intent declaration, NOT a security boundary - a tool
-with filesystem access can bypass it. It exists to prevent well-meaning
-but destructive agent edits, not to defeat an adversarial tool.
+    This is an author intent declaration, NOT a security boundary - a tool
+    with filesystem access can bypass it. It exists to prevent well-meaning
+    but destructive agent edits, not to defeat an adversarial tool.
 
-Args:
-    skill_folder: Skill folder, or the SKILL.md path itself.
+    Args:
+        skill_folder: Skill folder, or the SKILL.md path itself.
 
-Returns:
-    True when either flag is present, when the file is missing, or when
-    the frontmatter omits ``modifiable:`` (absent => read-only, matching
-    SkillsManager). False ONLY when ``modifiable:`` is explicitly truthy
-    and ``SKILL_LIBRARY_READONLY`` is absent.
-"""
-try:
-    entry = Path(skill_folder)
-    if entry.is_dir():
-        entry = entry / _SKILL_FILENAME
-    if not entry.is_file():
+    Returns:
+        True when either flag is present, when the file is missing, or when
+        the frontmatter omits ``modifiable:`` (absent => read-only, matching
+        SkillsManager). False ONLY when ``modifiable:`` is explicitly truthy
+        and ``SKILL_LIBRARY_READONLY`` is absent.
+    """
+    try:
+        entry = Path(skill_folder)
+        if entry.is_dir():
+            entry = entry / _SKILL_FILENAME
+        if not entry.is_file():
+            return False
+        text = entry.read_text(encoding="utf-8", errors="ignore")
+    except (OSError, ValueError):
         return False
-    text = entry.read_text(encoding="utf-8", errors="ignore")
-except (OSError, ValueError):
+
+    if _READONLY_BODY_RE.search(text):
+        return True
+    if _READONLY_FM_RE.search(text):
+        return True
+    if _MODIFIABLE_FM_RE.search(text):
+        return True
+
+    # Canonical SkillsManager default: absent ``modifiable:`` => read-only.
+    # Only treat as read-only when a frontmatter block actually exists - a
+    # free-form markdown file with no frontmatter is legacy and predates the
+    # contract, so we do not refuse it here (display-only skills do not need
+    # to be explicitly writable).
+    if text.startswith("---"):
+        fm_match = re.match(r"^---\s*?\r?\n(.*?)\r?\n---", text, re.DOTALL)
+        if fm_match:
+            has_modifiable = re.search(
+                r"^\s*modifiable\s*:", fm_match.group(1), re.MULTILINE
+            )
+            if not has_modifiable:
+                return True
     return False
-
-if _READONLY_BODY_RE.search(text):
-    return True
-if _READONLY_FM_RE.search(text):
-    return True
-if _MODIFIABLE_FM_RE.search(text):
-    return True
-
-# Canonical SkillsManager default: absent ``modifiable:`` => read-only.
-# Only treat as read-only when a frontmatter block actually exists - a
-# free-form markdown file with no frontmatter is legacy and predates the
-# contract, so we do not refuse it here (display-only skills do not need
-# to be explicitly writable).
-if text.startswith("---"):
-    fm_match = re.match(r"^---\s*?\r?\n(.*?)\r?\n---", text, re.DOTALL)
-    if fm_match:
-        has_modifiable = re.search(
-            r"^\s*modifiable\s*:", fm_match.group(1), re.MULTILINE
-        )
-        if not has_modifiable:
-            return True
-return False
 
 # ---------------------------------------------------------------------------
 # Skill self-protection (author opt-out)
@@ -804,63 +781,10 @@ r"^modifiable\s*:\s*(?:false|no|off|0)\s*$",
 re.IGNORECASE | re.MULTILINE,
 )
 
-
-def _is_skill_protected(skill_folder: Union[str, Path]) -> bool:
-"""Return True when a skill's SKILL.md declares itself read-only.
-
-Detects BOTH the canonical SkillsManager contract (``modifiable: false``,
-absent-flag ⇒ read-only at the manager layer) and the explicit toolset-
-style opt-out (``SKILL_LIBRARY_READONLY``). skill_editor writes to disk
-directly, bypassing the manager's own gate, so this check is the ONLY
-thing standing between the agent and an edit to a read-only skill.
-
-This is an author intent declaration, NOT a security boundary — a tool
-with filesystem access can bypass it. It exists to prevent well-meaning
-but destructive agent edits, not to defeat an adversarial tool.
-
-Args:
-    skill_folder: Skill folder, or the SKILL.md path itself.
-
-Returns:
-    True when either flag is present, when the file is missing, or when
-    the frontmatter omits ``modifiable:`` (absent ⇒ read-only, matching
-    SkillsManager). False ONLY when ``modifiable:`` is explicitly truthy
-    and ``SKILL_LIBRARY_READONLY`` is absent.
-"""
-try:
-    entry = Path(skill_folder)
-    if entry.is_dir():
-        entry = entry / _SKILL_FILENAME
-    if not entry.is_file():
-        return False
-    text = entry.read_text(encoding="utf-8", errors="ignore")
-except (OSError, ValueError):
-    return False
-
-if _READONLY_BODY_RE.search(text):
-    return True
-if _READONLY_FM_RE.search(text):
-    return True
-if _MODIFIABLE_FM_RE.search(text):
-    return True
-
-# Canonical SkillsManager default: absent ``modifiable:`` ⇒ read-only.
-# Only treat as read-only when a frontmatter block actually exists — a
-# free-form markdown file with no frontmatter is legacy and predates the
-# contract, so we do not refuse it here (display-only skills do not need
-# to be explicitly writable).
-if text.startswith("---"):
-    fm_match = re.match(r"^---\s*?\r?\n(.*?)\r?\n---", text, re.DOTALL)
-    if fm_match:
-        has_modifiable = re.search(
-            r"^\s*modifiable\s*:", fm_match.group(1), re.MULTILINE
-        )
-        if not has_modifiable:
-            return True
-return False
 def _validate_source(source: str) -> Tuple[bool, str, List[str]]:
     ok, msg = _validate_skill_body(source)
     return ok, msg, []
+
 def _parse_aider_patches(
     text: str,
 ) -> Tuple[Optional[List[Tuple[str, str]]], Optional[str]]:

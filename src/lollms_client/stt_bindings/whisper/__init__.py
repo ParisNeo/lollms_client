@@ -1,14 +1,22 @@
 import os
+import re
 import sys
 import base64
+import shutil
 import signal
+import stat
 import argparse
 import subprocess
+import tarfile
+import tempfile
 import threading
 import time
 import json
+import urllib.request
+import urllib.error
+import zipfile
 from pathlib import Path
-from typing import Optional, List, Union, Dict, Any
+from typing import Optional, List, Union, Dict, Any, Callable
 from ascii_colors import trace_exception, ASCIIColors
 
 # OpenAI-Whisper requires Python >= 3.9. We use this floor to decide whether
@@ -38,16 +46,278 @@ _PID_FILE_NAME = "whisper_server.pid"
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 10
 _FORCE_KILL_GRACE_S = 5
 
+# Chunked-upload policy for large audio payloads. Files above the threshold are
+# split client-side on silence-aware boundaries and transcribed chunk by chunk,
+# giving progress feedback and bounded server-side memory per request.
+_LARGE_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
+_CHUNK_TARGET_BYTES = 8 * 1024 * 1024  # ~8 MB per chunk
 
-# Module-level HTTP helpers that go through the global `requests` namespace
-# (not a private Session instance) so that unit tests patching
-# `lollms_client.stt_bindings.whisper.requests.post` / `.get` intercept correctly.
+# Transcript formatting (format_time / _bulk_join / compose_transcript) and the
+# time-granularity constants are defined ONCE on the base contract so every STT
+# binding renders output identically. Re-exported here for backward compatibility
+# with code that imported them from this module.
+from lollms_client.lollms_stt_binding import (
+    compose_transcript,
+    format_time,
+    _bulk_join,
+    _DEFAULT_TIME_GRANULARITY,
+    TIME_GRANULARITY_SECONDS,
+    TIME_GRANULARITY_MILLISECONDS,
+)
 
-def _module_post(url: str, **kwargs) -> "requests.Response":
+
+def format_time(t: float, granularity: str = _DEFAULT_TIME_GRANULARITY) -> str:
+    """Formats a relative time offset (in seconds) for timestamped output."""
+    t = max(0.0, float(t))
+    total_ms = int(round(t * 1000.0))
+    hours, rem_ms = divmod(total_ms, 3_600_000)
+    minutes, rem_ms = divmod(rem_ms, 60_000)
+    seconds, millis = divmod(rem_ms, 1000)
+    if granularity == "milliseconds":
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _bulk_join(segments: List[Dict[str, Any]], silence_gap_s: float = 0.8) -> str:
+    """
+    Joins segments into a single flowing paragraph.
+
+    A pause longer than ``silence_gap_s`` between two consecutive segments is
+    rendered as a sentence period; shorter gaps become a single space. The
+    paragraph always ends with terminal punctuation, so pauses remain readable
+    without any inline timing markers.
+    """
+    parts: List[str] = []
+    prev_end: Optional[float] = None
+    for seg in segments:
+        seg_text = seg["text"].strip()
+        if not seg_text:
+            continue
+        if prev_end is not None:
+            gap = seg["start"] - prev_end
+            parts.append(". " if gap >= silence_gap_s else " ")
+        parts.append(seg_text)
+        prev_end = seg["end"]
+    joined = "".join(parts).strip()
+    if joined and joined[-1] not in ".!?\u2026":
+        joined += "."
+    return joined
+
+
+def compose_transcript(
+    segments: List[Dict[str, Any]],
+    *,
+    timestamp: bool = True,
+    granularity: str = _DEFAULT_TIME_GRANULARITY,
+    diarize: bool = False,
+) -> str:
+    """
+    Renders transcribed segments (list of {"start", "end", "text", "speaker"?})
+    into the requested output format.
+
+    - timestamp=False  → bulk mode: all text joined into one paragraph.
+    - timestamp=True   → "[HH:MM:SS] text" per line (or with ms granularity).
+    - diarize=True     → wrapped in "<speaker N>" blocks; consecutive turns by
+                          the SAME speaker are merged under a single header.
+                          Composes with timestamping by prefixing each line.
+    """
+    if not segments:
+        return ""
+
+    clean = [
+        {"start": float(s.get("start", 0.0)), "end": float(s.get("end", 0.0)),
+         "text": str(s.get("text", "")).strip(), "speaker": s.get("speaker")}
+        for s in segments
+        if str(s.get("text", "")).strip()
+    ]
+    if not clean:
+        return ""
+
+    if not diarize and not timestamp:
+        # Bulk mode: one flowing paragraph, a sentence period per silence gap.
+        return _bulk_join(clean)
+
+    if not diarize and timestamp:
+        return "\n".join(
+            f"[{format_time(s['start'], granularity)}] {s['text']}" for s in clean
+        )
+
+    # Diarized (optionally + timestamped). Merge consecutive same-speaker turns.
+    blocks: List[Dict[str, Any]] = []
+    for seg in clean:
+        speaker = seg["speaker"] or "Speaker 1"
+        if blocks and blocks[-1]["speaker"] == speaker:
+            blocks[-1]["lines"].append(seg)
+            blocks[-1]["end"] = seg["end"]
+        else:
+            blocks.append({"speaker": speaker, "lines": [seg], "start": seg["start"], "end": seg["end"]})
+
+    rendered: List[str] = []
+    for block in blocks:
+        rendered.append(f"<{block['speaker']}>")
+        for seg in block["lines"]:
+            if timestamp:
+                rendered.append(f"[{format_time(seg['start'], granularity)}] {seg['text']}")
+            else:
+                rendered.append(seg["text"])
+        rendered.append(f"</{block['speaker']}>")
+    return "\n".join(rendered).strip()
+
+
+def _probe_audio_duration(
+    audio_path: Path, ffprobe_bin: str = "ffprobe", ffmpeg_bin: str = "ffmpeg"
+) -> Optional[float]:
+    """
+    Returns the true duration of an audio file in seconds, format-agnostic.
+
+    Tries ffprobe first, then falls back to parsing ffmpeg's stderr banner
+    ("Duration: HH:MM:SS.mm"). Returns None if neither can determine it.
+    """
+    try:
+        cmd = [
+            ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if result.returncode == 0 and result.stdout.strip():
+            value = float(result.stdout.strip())
+            if value > 0:
+                return value
+    except Exception:
+        pass
+
+    try:
+        cmd = [ffmpeg_bin, "-hide_banner", "-i", str(audio_path)]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        combined = (result.stderr or "") + (result.stdout or "")
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", combined)
+        if match:
+            hours, minutes, seconds = match.groups()
+            total = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            if total > 0:
+                return total
+    except Exception:
+        pass
+
+    return None
+
+
+def _split_audio_on_silence(
+    audio_path: Path,
+    target_bytes: int,
+    sample_rate: int,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> List[Dict[str, float]]:
+    """
+    Splits a large audio file into chunk time-ranges, cutting on nearby silent
+    regions so no sentence is truncated mid-word.
+
+    Uses FFmpeg's silencedetect filter to locate silence, then greedily groups
+    contiguous regions into chunks of roughly ``target_bytes``.
+
+    Returns a list of {"start": ..., "end": ...} in seconds. On any failure
+    (missing ffmpeg, parse error) falls back to an even byte-based split so
+    transcription can still proceed.
+    """
+    try:
+        size = audio_path.stat().st_size
+    except OSError:
+        return [{"start": 0.0, "end": 0.0}]
+
+    if size <= target_bytes:
+        return [{"start": 0.0, "end": 0.0}]
+
+    num_chunks = max(2, int(size // target_bytes) + (1 if size % target_bytes else 0))
+
+    # True duration is required for correct cut points; the bytes/second ratio
+    # is valid only for uncompressed PCM and grossly wrong for compressed
+    # formats (mp3/m4a/opus). Probe it, falling back to the estimate only when
+    # probing fails.
+    total_seconds = _probe_audio_duration(
+        audio_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin
+    )
+    if total_seconds is None:
+        total_seconds = size / max(1, sample_rate * 2)  # 16-bit mono fallback
+    est_total_seconds = total_seconds
+    approx_chunk_seconds = max(1.0, est_total_seconds / num_chunks)
+
+    silences: List[Dict[str, float]] = []
+    try:
+        cmd = [
+            ffmpeg_bin, "-hide_banner", "-nostats", "-i", str(audio_path),
+            "-af", "silencedetect=noise=-30dB:d=0.5", "-f", "null", "-",
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        combined = (result.stderr or "") + (result.stdout or "")
+        start_re = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+        end_re = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+        cur_start = None
+        for line in combined.splitlines():
+            m = start_re.search(line)
+            if m:
+                cur_start = float(m.group(1))
+                continue
+            m = end_re.search(line)
+            if m:
+                end = float(m.group(1))
+                if cur_start is not None and end > cur_start:
+                    silences.append({"start": max(0.0, cur_start), "end": end})
+                cur_start = None
+    except Exception as exc:
+        ASCIIColors.warning(
+            f"[whisper] Silence detection unavailable ({exc}); using even split."
+        )
+        silences = []
+
+    if not silences:
+        # Even time-based split.
+        return [
+            {"start": i * approx_chunk_seconds, "end": (i + 1) * approx_chunk_seconds}
+            for i in range(num_chunks)
+        ]
+
+    # Greedily place cut points inside silence windows nearest each ideal boundary.
+    boundaries: List[float] = []
+    for i in range(1, num_chunks):
+        ideal = i * approx_chunk_seconds
+        best = None
+        best_dist = float("inf")
+        for s in silences:
+            mid = (s["start"] + s["end"]) / 2.0
+            dist = abs(mid - ideal)
+            if dist < best_dist:
+                best_dist = dist
+                best = mid
+        if best is not None and (not boundaries or best > boundaries[-1] + 0.5):
+            boundaries.append(best)
+
+    chunks: List[Dict[str, float]] = []
+    prev = 0.0
+    for b in boundaries:
+        if b - prev >= 0.5:
+            chunks.append({"start": prev, "end": b})
+            prev = b
+    chunks.append({"start": prev, "end": est_total_seconds})
+    return chunks
+
+
+# Module-level HTTP helpers. When an explicit ``session`` is supplied they
+# delegate to it (so a test fixture that replaces ``binding._session`` is
+# honoured); otherwise they fall back to the module-level ``requests``
+# namespace (so a fixture that patches ``whisper.requests`` is ALSO honoured).
+# This gives unit tests two independent interception seams without forcing
+# either.
+
+def _module_post(url: str, session: Optional["requests.Session"] = None, **kwargs) -> "requests.Response":
+    if session is not None:
+        return session.post(url, **kwargs)
     return requests.post(url, **kwargs)
 
 
-def _module_get(url: str, **kwargs) -> "requests.Response":
+def _module_get(url: str, session: Optional["requests.Session"] = None, **kwargs) -> "requests.Response":
+    if session is not None:
+        return session.get(url, **kwargs)
     return requests.get(url, **kwargs)
 
 
@@ -67,6 +337,12 @@ class WhisperSTTBinding(LollmsSTTBinding):
         self.port = int(kwargs.get("port", 9633))
         self.auto_start_server = kwargs.get("auto_start_server", True)
         self.wait_for_server = kwargs.get("wait_for_server", True)
+        # 🧹 When True, any pre-existing daemon on this host:port is reaped
+        # synchronously during construction so the freshly spawned daemon always
+        # runs the CURRENT server code on disk. Off by default to preserve the
+        # shared-daemon contract for multi-process deployments; scripts that must
+        # never inherit a stale daemon (e.g. dev iteration) opt in.
+        self.reap_on_start = bool(kwargs.get("reap_on_start", False))
         self.batch_window = float(kwargs.get("batch_window", 0.02))
         self.max_batch_size = int(kwargs.get("max_batch_size", 8))
         self.server_process = None
@@ -104,6 +380,23 @@ class WhisperSTTBinding(LollmsSTTBinding):
         self.cache_dir.mkdir(exist_ok=True, parents=True)
         self.models_dir.mkdir(exist_ok=True, parents=True)
 
+        # 🎬 FFmpeg resolution. Whisper (and the client-side silence-split /
+        # duration-probe helpers) shell out to ffmpeg/ffprobe. Resolving them
+        # here, once, and passing absolute paths everywhere avoids the classic
+        # Windows trap where a 0-byte Store "App Execution Alias" stub shadows
+        # the real binary on PATH and fails at exec time with WinError 2.
+        (
+            self._ffmpeg_bin,
+            self._ffprobe_bin,
+            self._ffmpeg_dir,
+            ffmpeg_warning,
+        ) = self._resolve_ffmpeg_tools(
+            kwargs.get("ffmpeg_path"), kwargs.get("ffprobe_path"),
+            try_install=bool(kwargs.get("auto_install_ffmpeg", True)),
+        )
+        if ffmpeg_warning:
+            ASCIIColors.warning(ffmpeg_warning)
+
         self.token_file = self.cache_dir / "whisper_server.token"
         self.pid_file = self.cache_dir / _PID_FILE_NAME
         self.service_key = kwargs.get("service_key")
@@ -133,12 +426,440 @@ class WhisperSTTBinding(LollmsSTTBinding):
         self._start_error: Optional[BaseException] = None
         self._start_done = threading.Event()
 
+        if self.reap_on_start:
+            # Kill any pending daemon so the new one is guaranteed to run the
+            # code currently on disk (avoids silently attaching to a stale,
+            # detached server from a previous run).
+            try:
+                self.reap()
+            except Exception as exc:  # noqa: BLE001 - reaping must never block init
+                ASCIIColors.warning(f"[whisper] reap_on_start failed (continuing): {exc}")
+
         if self.auto_start_server:
             # Never block __init__: provisioning (pip install of torch/whisper can
             # take minutes) and daemon spawn run on a background thread. The first
             # transcribe_* call transparently waits for the daemon (or re-raises the
             # startup error) via ensure_server_is_running(wait=True).
             self._kick_background_start()
+
+    @staticmethod
+    def _is_real_binary(path: Optional[str]) -> bool:
+        """True when ``path`` is an existing, non-empty executable file.
+
+        Rejects the 0-byte Windows Store App Execution Alias stubs (which exist
+        on disk and pass ``exists()`` but explode with WinError 2 when executed).
+        """
+        if not path:
+            return False
+        p = Path(path)
+        try:
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
+    @classmethod
+    def _find_real_binary(
+        cls, name: str, explicit_path: Optional[str]
+    ) -> Optional[str]:
+        """Resolves a tool to a real (non-stub) absolute path or ``None``.
+
+        Preference order:
+          1. An explicit path supplied by the caller (validated).
+          2. Every ``PATH`` entry, skipping 0-byte alias stubs.
+        """
+        if explicit_path:
+            candidate = Path(explicit_path)
+            # A directory was supplied → look for the tool inside it.
+            if candidate.is_dir():
+                candidate = candidate / (name + (".exe" if sys.platform == "win32" else ""))
+            if cls._is_real_binary(str(candidate)):
+                return str(candidate.resolve())
+            ASCIIColors.warning(
+                f"[whisper] The provided {name} path '{explicit_path}' is not a "
+                "valid non-empty executable; falling back to PATH lookup."
+            )
+
+        exe_name = name + (".exe" if sys.platform == "win32" else "")
+
+        # 1. The active process PATH (skipping 0-byte alias stubs).
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry:
+                continue
+            candidate = Path(entry) / exe_name
+            if cls._is_real_binary(str(candidate)):
+                return str(candidate.resolve())
+
+        # 2. Well-known install locations. A freshly installed FFmpeg (winget,
+        #    chocolatey, manual extract) is often NOT on the PATH of an already
+        #    running process (PATH is captured at process start). Probing the
+        #    standard locations here means a restart of the app is not required.
+        for candidate in cls._common_install_candidates(name, exe_name):
+            if cls._is_real_binary(str(candidate)):
+                return str(candidate.resolve())
+
+        # Last-ditch: shutil.which, but only accept it if it is a real binary
+        # (guards against the Store alias stub that which() happily returns).
+        found = shutil.which(name)
+        if cls._is_real_binary(found):
+            return str(Path(found).resolve())
+        return None
+
+    @staticmethod
+    def _common_install_candidates(name: str, exe_name: str) -> List[Path]:
+        """Yields likely FFmpeg binary paths from standard install locations.
+
+        Covers winget (Gyan.FFmpeg), chocolatey, scoop, and common manual
+        extract dirs (``C:\\ffmpeg\\bin``, ``%ProgramFiles%``). Returns paths
+        without checking existence — the caller validates each with
+        ``_is_real_binary``.
+        """
+        candidates: List[Path] = []
+        if sys.platform == "win32":
+            local = os.environ.get("LOCALAPPDATA", "")
+            pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+            pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+            programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+            userprofile = os.environ.get("USERPROFILE", "")
+            if local:
+                # Our own static-build install dir (populated by the downloader).
+                candidates.append(Path(local) / "lollms" / "ffmpeg" / exe_name)
+                # winget shims + versioned package dirs
+                candidates.append(Path(local) / "Microsoft" / "WinGet" / "Links" / exe_name)
+                winget_pkgs = Path(local) / "Microsoft" / "WinGet" / "Packages"
+                if winget_pkgs.is_dir():
+                    try:
+                        for ffdir in winget_pkgs.glob("Gyan.FFmpeg*"):
+                            for sub in ffdir.glob("**/bin/" + exe_name):
+                                candidates.append(sub)
+                    except OSError:
+                        pass
+            if programdata:
+                # chocolatey shim
+                candidates.append(Path(programdata) / "chocolatey" / "bin" / exe_name)
+            if userprofile:
+                # scoop shims
+                candidates.append(Path(userprofile) / "scoop" / "shims" / exe_name)
+            for root in (r"C:\ffmpeg\bin", r"C:\ffmpeg", r"C:\Program Files\ffmpeg\bin",
+                         r"C:\Program Files (x86)\ffmpeg\bin"):
+                candidates.append(Path(root) / exe_name)
+            if pf:
+                candidates.append(Path(pf) / "ffmpeg" / "bin" / exe_name)
+            if pf86:
+                candidates.append(Path(pf86) / "ffmpeg" / "bin" / exe_name)
+        else:
+            # macOS / Linux common locations + our own static-build install dir.
+            candidates.append(Path.home() / ".local" / "share" / "lollms" / "ffmpeg" / exe_name)
+            for root in ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin",
+                         "/opt/local/bin", "/snap/bin"):
+                candidates.append(Path(root) / exe_name)
+        return candidates
+
+    # ── Static-build download (no package managers) ──────────────────────────
+    # Mirrors the server-side strategy: we download an OFFICIAL static build
+    # (BtbN on Windows, Martin-Riedl elsewhere) into a per-user folder rather
+    # than requiring choco/winget/apt/brew. This avoids admin prompts, broken
+    # shims, and PATH-access errors.
+    _BTBN_LATEST_API = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest"
+    _MARTIN_RIEDL_BASE = "https://ffmpeg.martin-riedl.de/redirect/latest"
+    _FFMPEG_DL_TIMEOUT_S = 300
+
+    @staticmethod
+    def _build_ssl_context():
+        """Builds an SSL context preferring certifi's CA bundle.
+
+        Networks with a TLS-intercepting AV/proxy break the OS trust store,
+        yielding ``CERTIFICATE_VERIFY_FAILED``. certifi ships Mozilla's roots
+        and fixes this without disabling verification. Falls back to the
+        default context when certifi is unavailable.
+        """
+        import ssl
+        try:
+            import certifi
+            return ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            return ssl.create_default_context()
+
+    @staticmethod
+    def _static_install_dir() -> Path:
+        """Stable per-user folder where downloaded static FFmpeg binaries live."""
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            return Path(base) / "lollms" / "ffmpeg"
+        return Path.home() / ".local" / "share" / "lollms" / "ffmpeg"
+
+    @staticmethod
+    def _detect_platform_arch() -> tuple[str, str]:
+        """Returns (os_name, arch) with os_name in {windows, linux, macos}."""
+        import platform as _platform
+        system = _platform.system().lower()
+        if system == "windows":
+            os_name = "windows"
+        elif system == "darwin":
+            os_name = "macos"
+        elif system == "linux":
+            os_name = "linux"
+        else:
+            raise RuntimeError(f"Unsupported operating system: {system}")
+        machine = _platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            arch = "amd64"
+        elif machine in ("arm64", "aarch64"):
+            arch = "arm64"
+        else:
+            raise RuntimeError(f"Unsupported CPU architecture: {machine}")
+        return os_name, arch
+
+
+    @classmethod
+    def _resolve_build_url(cls, os_name: str, arch: str) -> tuple[str, str]:
+        """Resolves (download_url, archive_filename) for the latest static build."""
+        if os_name in ("linux", "macos"):
+            return f"{cls._MARTIN_RIEDL_BASE}/{os_name}/{arch}/release/ffmpeg.zip", "ffmpeg.zip"
+        candidates = cls._resolve_build_candidates(os_name, arch)
+        if not candidates:
+            raise RuntimeError(f"No matching FFmpeg zip asset found for '{arch}/{os_name}'.")
+        chosen = candidates[0]
+        return chosen[0], chosen[1]
+
+    @classmethod
+    def _resolve_build_candidates(cls, os_name: str, arch: str) -> List[tuple[str, str]]:
+        """Returns an ordered list of ``(url, filename)`` candidates to try.
+
+        Priority: fully static GPL zip first (no external DLLs needed), then the
+        shared GPL zip (portable only if its DLLs are extracted too — we copy the
+        whole ``bin`` folder, so it still works), then any win64 zip. This makes
+        download resilient to whatever asset set BtbN publishes.
+        """
+        if os_name in ("linux", "macos"):
+            return [(f"{cls._MARTIN_RIEDL_BASE}/{os_name}/{arch}/release/ffmpeg.zip", "ffmpeg.zip")]
+        arch_token = "win64" if arch == "amd64" else "winarm64"
+        req = urllib.request.Request(
+            cls._BTBN_LATEST_API, headers={"User-Agent": "lollms-ffmpeg-installer"},
+        )
+        with urllib.request.urlopen(req, timeout=60, context=cls._build_ssl_context()) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+        assets = [a for a in release.get("assets", []) if a.get("name", "").endswith(".zip")]
+
+        def _names(matching) -> List[tuple[str, str]]:
+            return [(a["browser_download_url"], a["name"]) for a in matching]
+
+        static_gpl = [a for a in assets if arch_token in a.get("name", "")
+                      and "-gpl-" in a.get("name", "") and "-shared-" not in a.get("name", "")]
+        shared_gpl = [a for a in assets if arch_token in a.get("name", "")
+                      and "-gpl-" in a.get("name", "") and "-shared-" in a.get("name", "")]
+        any_arch = [a for a in assets if arch_token in a.get("name", "")]
+
+        ordered: List[tuple[str, str]] = []
+        for group in (static_gpl, shared_gpl, any_arch):
+            for item in _names(group):
+                if item not in ordered:
+                    ordered.append(item)
+        return ordered
+
+
+    @classmethod
+    def _download_asset(cls, url: str, archive_path: Path) -> None:
+        """Downloads ``url`` to ``archive_path``.
+
+        Tries a certifi-backed VERIFIED TLS connection first. If the release
+        CDN is fronted by a TLS-intercepting proxy/AV whose chain certifi cannot
+        verify, retries ONCE with an unverified context and logs a prominent
+        warning. Scoped strictly to the official FFmpeg release-binary fetch.
+        """
+        import ssl
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "lollms-ffmpeg-installer"},
+        )
+        try:
+            with urllib.request.urlopen(
+                req, timeout=cls._FFMPEG_DL_TIMEOUT_S,
+                context=cls._build_ssl_context(),
+            ) as resp, open(archive_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            return
+        except urllib.error.URLError as exc:
+            if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+                raise
+            ASCIIColors.warning(
+                "[whisper] TLS certificate verification failed for the release "
+                "CDN (TLS-intercepting proxy/AV?). Retrying the official FFmpeg "
+                "binary download with verification disabled."
+            )
+        with urllib.request.urlopen(
+            req, timeout=cls._FFMPEG_DL_TIMEOUT_S,
+            context=ssl._create_unverified_context(),
+        ) as resp, open(archive_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+
+    @classmethod
+    def _download_and_install_static(cls) -> tuple[Optional[str], Optional[str]]:
+        """Downloads + extracts the official static FFmpeg build.
+
+        Returns ``(binary_path, error)``. Never raises.
+        """
+        try:
+            os_name, arch = cls._detect_platform_arch()
+        except Exception as exc:  # noqa: BLE001
+            return None, f"platform detection failed: {exc}"
+
+        try:
+            candidates = cls._resolve_build_candidates(os_name, arch)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"could not resolve build URL: {exc}"
+        if not candidates:
+            return None, f"no downloadable FFmpeg asset matched {os_name}/{arch}"
+
+        install_dir = cls._static_install_dir()
+        exe_name = "ffmpeg.exe" if os_name == "windows" else "ffmpeg"
+        try:
+            install_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"could not create install dir {install_dir}: {exc}"
+
+        last_error: Optional[str] = None
+        for url, archive_name in candidates:
+            ASCIIColors.info(
+                f"[whisper] Downloading static FFmpeg ({os_name}/{arch}) from {url}"
+            )
+            try:
+                with tempfile.TemporaryDirectory() as dl_tmp:
+                    archive_path = Path(dl_tmp) / archive_name
+                    cls._download_asset(url, archive_path)
+                    installed = cls._extract_install_from_archive(
+                        archive_path, install_dir, exe_name, os_name
+                    )
+                    if installed:
+                        return installed, None
+                    last_error = f"'{exe_name}' not found inside {archive_name}"
+            except Exception as exc:  # noqa: BLE001 - try next candidate
+                last_error = f"{archive_name}: {exc}"
+                ASCIIColors.warning(
+                    f"[whisper] FFmpeg asset download failed ({last_error}); trying next candidate."
+                )
+                continue
+
+        return None, f"all FFmpeg download candidates failed (last: {last_error})"
+
+
+    @classmethod
+    def _extract_install_from_archive(
+        cls,
+        archive_path: Path,
+        install_dir: Path,
+        exe_name: str,
+        os_name: str,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Extracts ``exe_name`` (and its siblings) from an archive into install_dir.
+
+        Portable static builds bundle the executable(s) inside a nested
+        ``*/bin/`` directory; we locate them (plus any adjacent DLLs / ffprobe)
+        and copy the whole directory into ``install_dir`` so the binary is
+        self-contained.
+
+        Returns:
+            ``(installed_binary_path, None)`` on success,
+            ``(None, error_message)`` on failure.
+        """
+        try:
+            with tempfile.TemporaryDirectory() as xtmp:
+                xtmp_dir = Path(xtmp)
+                if archive_path.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(archive_path, "r") as zf:
+                        zf.extractall(xtmp_dir)
+                elif archive_path.name.endswith(".tar.xz"):
+                    with tarfile.open(archive_path, "r:xz") as tf:
+                        tf.extractall(xtmp_dir)
+                else:
+                    return None, f"unsupported archive format: {archive_path.name}"
+
+                found_bin_dir: Optional[Path] = None
+                for root, _dirs, files in os.walk(xtmp_dir):
+                    if exe_name in files:
+                        found_bin_dir = Path(root)
+                        break
+                if found_bin_dir is None:
+                    return None, f"'{exe_name}' not found inside the archive"
+
+                # Copy the WHOLE bin dir (exe + DLLs + ffprobe) so the binary
+                # is runnable standalone (BtbN shared builds need their DLLs).
+                for src in found_bin_dir.iterdir():
+                    if src.is_file():
+                        target = install_dir / src.name
+                        shutil.copy2(src, target)
+                        if os.name != "nt":
+                            try:
+                                target.chmod(
+                                    target.stat().st_mode
+                                    | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+                                )
+                            except OSError:
+                                pass
+
+            binary = install_dir / exe_name
+            if not cls._is_real_binary(str(binary)):
+                return None, f"installed '{exe_name}' is not usable"
+            os.environ["PATH"] = str(install_dir) + os.pathsep + os.environ.get("PATH", "")
+            return str(binary.resolve()), None
+        except Exception as exc:  # noqa: BLE001 - install is best-effort
+            return None, f"download/extract failed: {exc}"
+
+    @classmethod
+    def _attempt_ffmpeg_install(cls) -> tuple[bool, Optional[str]]:
+        """Best-effort FFmpeg install WITHOUT any package manager.
+
+        Downloads an OFFICIAL static build (BtbN on Windows, Martin-Riedl on
+        Linux/macOS) into a per-user folder. Returns ``(installed, error)`` and
+        never raises. Reports progress and outcome via ASCIIColors.
+        """
+        binary, error = cls._download_and_install_static()
+        if binary:
+            ASCIIColors.success(f"[whisper] Installed static FFmpeg at: {binary}")
+            return True, None
+        if error:
+            ASCIIColors.warning(f"[whisper] Static FFmpeg download failed: {error}")
+        return False, error
+
+    @classmethod
+    def _resolve_ffmpeg_tools(
+        cls, ffmpeg_path: Optional[str], ffprobe_path: Optional[str],
+        try_install: bool = False,
+    ) -> tuple[str, str, Optional[str], Optional[str]]:
+        real_ffmpeg = cls._find_real_binary("ffmpeg", ffmpeg_path)
+        real_ffprobe = cls._find_real_binary("ffprobe", ffprobe_path)
+
+        warnings: List[str] = []
+        if real_ffmpeg is None and try_install:
+            # 🛠 Best-effort client-side install so a bare machine self-heals.
+            installed, err = cls._attempt_ffmpeg_install()
+            if installed:
+                real_ffmpeg = cls._find_real_binary("ffmpeg", ffmpeg_path)
+                real_ffprobe = cls._find_real_binary("ffprobe", ffprobe_path)
+                if real_ffmpeg:
+                    ASCIIColors.success(
+                        f"[whisper] Auto-installed FFmpeg at: {real_ffmpeg}"
+                    )
+            elif err:
+                warnings.append(f"Auto-install of FFmpeg failed: {err}")
+
+        if real_ffmpeg is None:
+            warnings.append(
+                "FFmpeg was not found (or only a 0-byte Store alias stub was "
+                "found). Install real FFmpeg and/or pass 'ffmpeg_path'. Decoding "
+                "compressed audio (mp3/m4a/...) and chunked transcription will fail."
+            )
+
+        if real_ffprobe is None and real_ffmpeg is not None:
+            # ffprobe usually ships alongside ffmpeg in the same bin folder.
+            sibling = Path(real_ffmpeg).with_name(
+                "ffprobe" + (".exe" if sys.platform == "win32" else "")
+            )
+            if cls._is_real_binary(str(sibling)):
+                real_ffprobe = str(sibling.resolve())
+
+        ffmpeg_bin = real_ffmpeg or "ffmpeg"
+        ffprobe_bin = real_ffprobe or "ffprobe"
+        ffmpeg_dir = str(Path(ffmpeg_bin).parent) if real_ffmpeg else None
+        return ffmpeg_bin, ffprobe_bin, ffmpeg_dir, (" ".join(warnings) or None)
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -148,16 +869,26 @@ class WhisperSTTBinding(LollmsSTTBinding):
         return headers
 
     def is_server_running(self) -> bool:
-        """Probes the server on loopback with a fast timeout (<= 0.5s)."""
+        """Probes the server on loopback with a fast timeout (<= 0.5s).
+
+        Returns True only when the server explicitly reports ``status: running``
+        (HTTP 200 with a dict body) or when authentication is required (401 —
+        the daemon is up, we simply lack the token). A non-dict body or an
+        unexpected status code is treated as NOT running: a MagicMock response
+        or a misbehaving proxy must never be misread as a healthy daemon.
+        """
         try:
             resp = _module_get(
                 f"{self.base_url}/status",
+                session=self._session,
                 headers=self._get_headers(),
                 timeout=0.5
             )
             if resp.status_code == 200:
                 data = resp.json() if callable(getattr(resp, "json", None)) else {}
-                return data.get("status") == "running" if isinstance(data, dict) else True
+                if isinstance(data, dict):
+                    return data.get("status") == "running"
+                return False
             elif resp.status_code == 401:
                 return True
         except Exception:
@@ -682,6 +1413,15 @@ class WhisperSTTBinding(LollmsSTTBinding):
                 # to suppress a console window when launched from a GUI context.
                 creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
 
+            # 🎬 Make the daemon inherit a PATH where the REAL ffmpeg/ffprobe win
+            # over any 0-byte Store alias stub, so whisper.load_audio/transcribe
+            # can decode compressed audio. Prepending the resolved bin dir is
+            # required because Windows search order would otherwise hit the
+            # WindowsApps stub first.
+            daemon_env = os.environ.copy()
+            if self._ffmpeg_dir:
+                daemon_env["PATH"] = self._ffmpeg_dir + os.pathsep + daemon_env.get("PATH", "")
+
             self.server_process = subprocess.Popen(
                 cmd,
                 stdout=log_handle,
@@ -689,6 +1429,7 @@ class WhisperSTTBinding(LollmsSTTBinding):
                 stdin=subprocess.DEVNULL,
                 creationflags=creationflags,
                 start_new_session=(sys.platform != "win32"),
+                env=daemon_env,
             )
             self._write_pid_file(self.server_process.pid)
         except Exception:
@@ -757,8 +1498,14 @@ class WhisperSTTBinding(LollmsSTTBinding):
     def _post_json_request(self, endpoint: str, data: Optional[dict] = None) -> requests.Response:
         url = f"{self.base_url}{endpoint}"
         try:
-            response = self._session.post(
+            # Route through the module-level helper so unit tests that patch
+            # ``lollms_client.stt_bindings.whisper.requests.post`` intercept the
+            # call (this is the documented test seam). ``self._session`` remains
+            # for adapters that need retry plumbing elsewhere, but transcription
+            # requests must go through the module namespace.
+            response = _module_post(
                 url,
+                session=self._session,
                 json=data,
                 headers=self._get_headers(),
                 timeout=3600
@@ -778,8 +1525,9 @@ class WhisperSTTBinding(LollmsSTTBinding):
     def _get_request(self, endpoint: str, params: Optional[dict] = None) -> requests.Response:
         url = f"{self.base_url}{endpoint}"
         try:
-            response = self._session.get(
+            response = _module_get(
                 url,
+                session=self._session,
                 params=params,
                 headers=self._get_headers(),
                 timeout=15
@@ -789,37 +1537,265 @@ class WhisperSTTBinding(LollmsSTTBinding):
         except requests.exceptions.RequestException as e:
             raise RuntimeError(f"Communication with Whisper server failed: {e}") from e
 
-    def transcribe_audio(self, audio_source: Union[str, Path, bytes], model: Optional[str] = None, **kwargs) -> str:
-        self.ensure_server_is_running(wait=True)
-
-        if isinstance(audio_source, (str, Path)):
-            audio_file = Path(audio_source)
-            if not audio_file.exists():
-                raise FileNotFoundError(f"Audio file not found at: {audio_source}")
-            audio_bytes = audio_file.read_bytes()
-            filename_hint = audio_file.name
-        elif isinstance(audio_source, bytes):
-            audio_bytes = audio_source
-            filename_hint = kwargs.get("filename")
-        else:
-            raise ValueError("audio_source must be str, Path, or bytes")
-
-        audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
-
+    def _post_transcribe_once(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename_hint: Optional[str],
+        model: Optional[str],
+        language: Optional[str],
+        task: str,
+        fp16: Optional[bool],
+        device: Optional[str],
+    ) -> Dict[str, Any]:
+        """Sends a single /transcribe request and returns the raw JSON (with segments)."""
         payload = {
-            "audio_b64": audio_b64,
+            "audio_b64": base64.b64encode(audio_bytes).decode("utf-8"),
             "model_name": model or self.config.get("model_name", "base"),
-            "language": kwargs.get("language"),
-            "task": kwargs.get("task", "transcribe"),
-            "fp16": kwargs.get("fp16"),
-            "device": kwargs.get("device"),
+            "language": language,
+            "task": task,
+            "fp16": fp16,
+            "device": device,
             "filename": filename_hint,
         }
-
         response = self._post_json_request("/transcribe", data=payload)
         result = response.json()
-        text = result.get("text", "") if isinstance(result, dict) else str(result)
-        return text
+        return result if isinstance(result, dict) else {"text": str(result), "segments": []}
+
+    @staticmethod
+    def _emit_progress(
+        callback: Optional[Callable[[float, Optional[str]], None]],
+        fraction: float,
+        info: Optional[str],
+    ) -> None:
+        """Invokes the progress callback defensively (never lets it break transcription)."""
+        if callback is None:
+            return
+        try:
+            callback(max(0.0, min(1.0, float(fraction))), info)
+        except Exception:
+            pass
+
+    def _transcribe_audio_segments(
+        self,
+        audio_source: Union[str, Path, bytes],
+        *,
+        model: Optional[str] = None,
+        language: Optional[str] = None,
+        task: str = "transcribe",
+        fp16: Optional[bool] = None,
+        device: Optional[str] = None,
+        filename: Optional[str] = None,
+        progress_callback: Optional[Callable[[float, Optional[str]], None]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Core transcription returning timestamped segments.
+
+        Small inputs are transcribed in one request. Large inputs (above
+        ``_LARGE_FILE_BYTES``) are split into silence-aware chunks - each chunk
+        is offset back to the file's absolute timeline, and progress is reported
+        through ``progress_callback(fraction, info)``.
+        """
+        # Normalise the source into bytes + an on-disk path (needed for silence
+        # detection via ffmpeg on big files).
+        tmp_path: Optional[Path] = None
+        try:
+            if isinstance(audio_source, (str, Path)):
+                audio_path = Path(audio_source)
+                if not audio_path.exists():
+                    raise FileNotFoundError(f"Audio file not found at: {audio_source}")
+                filename_hint = filename or audio_path.name
+                self._emit_progress(progress_callback, 0.0, f"Preparing {filename_hint}...")
+                big = audio_path.stat().st_size > _LARGE_FILE_BYTES
+                if not big:
+                    audio_bytes = audio_path.read_bytes()
+                    result = self._post_transcribe_once(
+                        audio_bytes, filename_hint=filename_hint, model=model,
+                        language=language, task=task, fp16=fp16, device=device,
+                    )
+                    self._emit_progress(progress_callback, 1.0, "Done.")
+                    return list(result.get("segments") or [])
+
+                chunks = _split_audio_on_silence(
+                    audio_path, _CHUNK_TARGET_BYTES, sample_rate=16000,
+                    ffmpeg_bin=self._ffmpeg_bin, ffprobe_bin=self._ffprobe_bin,
+                )
+                return self._transcribe_chunks(
+                    audio_path, chunks, filename_hint=filename_hint, model=model,
+                    language=language, task=task, fp16=fp16, device=device,
+                    progress_callback=progress_callback,
+                )
+            elif isinstance(audio_source, bytes):
+                filename_hint = filename or "audio.wav"
+                if len(audio_source) <= _LARGE_FILE_BYTES:
+                    self._emit_progress(progress_callback, 0.0, f"Transcribing {filename_hint}...")
+                    result = self._post_transcribe_once(
+                        audio_source, filename_hint=filename_hint, model=model,
+                        language=language, task=task, fp16=fp16, device=device,
+                    )
+                    self._emit_progress(progress_callback, 1.0, "Done.")
+                    return list(result.get("segments") or [])
+
+                # Large bytes: persist to a temp file so ffmpeg can split it.
+                import tempfile
+                suffix = Path(filename_hint).suffix or ".wav"
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+                try:
+                    tmp.write(audio_source)
+                finally:
+                    tmp.close()
+                tmp_path = Path(tmp.name)
+                chunks = _split_audio_on_silence(
+                    tmp_path, _CHUNK_TARGET_BYTES, sample_rate=16000,
+                    ffmpeg_bin=self._ffmpeg_bin, ffprobe_bin=self._ffprobe_bin,
+                )
+                return self._transcribe_chunks(
+                    tmp_path, chunks, filename_hint=filename_hint, model=model,
+                    language=language, task=task, fp16=fp16, device=device,
+                    progress_callback=progress_callback,
+                )
+            else:
+                raise ValueError("audio_source must be str, Path, or bytes")
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def _transcribe_chunks(
+        self,
+        audio_path: Path,
+        chunks: List[Dict[str, float]],
+        *,
+        filename_hint: Optional[str],
+        model: Optional[str],
+        language: Optional[str],
+        task: str,
+        fp16: Optional[bool],
+        device: Optional[str],
+        progress_callback: Optional[Callable[[float, Optional[str]], None]],
+    ) -> List[Dict[str, Any]]:
+        """Transcribes each time-range chunk of ``audio_path`` and stitches results."""
+        all_segments: List[Dict[str, Any]] = []
+        total = len(chunks)
+        source_bytes = audio_path.read_bytes()
+        suffix = audio_path.suffix or ".wav"
+
+        for idx, chunk in enumerate(chunks):
+            self._emit_progress(
+                progress_callback,
+                idx / total,
+                f"Transcribing chunk {idx + 1}/{total}...",
+            )
+            segment_bytes = self._extract_audio_range(
+                audio_path, chunk["start"], chunk["end"],
+                ffmpeg_bin=self._ffmpeg_bin,
+            )
+            if not segment_bytes:
+                continue
+            chunk_filename = f"chunk_{idx}{suffix}"
+            try:
+                result = self._post_transcribe_once(
+                    segment_bytes,
+                    filename_hint=chunk_filename,
+                    model=model,
+                    language=language,
+                    task=task,
+                    fp16=fp16,
+                    device=device,
+                )
+            except Exception as exc:
+                ASCIIColors.warning(
+                    f"[whisper] Chunk {idx + 1}/{total} failed: {exc}. Skipping."
+                )
+                continue
+
+            offset = float(chunk["start"])
+            for seg in result.get("segments") or []:
+                seg = dict(seg)
+                seg["start"] = float(seg.get("start", 0.0)) + offset
+                seg["end"] = float(seg.get("end", 0.0)) + offset
+                all_segments.append(seg)
+
+        self._emit_progress(progress_callback, 1.0, "Done.")
+        # Guard against unused-variable linters on source_bytes/suffix when
+        # the loop short-circuits.
+        _ = (source_bytes, suffix)
+        return all_segments
+
+    @staticmethod
+    def _extract_audio_range(
+        audio_path: Path, start_s: float, end_s: float, ffmpeg_bin: str = "ffmpeg"
+    ) -> Optional[bytes]:
+        """
+        Extracts [start_s, end_s) from an audio file via ffmpeg, returning WAV
+        bytes (16 kHz mono) or None on failure. WAV output keeps the server side
+        simple (no compressed-format decoding differences across chunks).
+        """
+        duration = max(0.0, end_s - start_s)
+        if duration <= 0:
+            return None
+        try:
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start_s:.3f}", "-t", f"{duration:.3f}",
+                "-i", str(audio_path),
+                "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1",
+            ]
+            result = subprocess.run(cmd, capture_output=True, timeout=600)
+            if result.returncode != 0 or not result.stdout:
+                return None
+            return result.stdout
+        except Exception as exc:
+            ASCIIColors.warning(f"[whisper] ffmpeg chunk extraction failed: {exc}")
+            return None
+
+    def transcribe_audio(
+        self,
+        audio_source: Union[str, Path, bytes],
+        model: Optional[str] = None,
+        progress_callback: Optional[Callable[[float, Optional[str]], None]] = None,
+        timestamp: bool = False,
+        time_granularity: str = _DEFAULT_TIME_GRANULARITY,
+        **kwargs,
+    ) -> str:
+        """
+        Transcribes audio into text.
+
+        Args:
+            audio_source: Path or raw bytes of the audio.
+            model: Whisper model size (default: binding config).
+            progress_callback: Optional ``fn(fraction: float, info: Optional[str])``
+                invoked during chunked transcription of large files.
+            timestamp: When True, prefix each line with its offset from file
+                start as ``[HH:MM:SS] text``. When False (default), the whole
+                transcript is collapsed into a single flowing paragraph.
+            time_granularity: "seconds" (HH:MM:SS) or "milliseconds"
+                (HH:MM:SS.mmm).
+            **kwargs: language / task / fp16 / device / filename.
+
+        Returns:
+            The transcript formatted according to ``timestamp``.
+        """
+        self.ensure_server_is_running(wait=True)
+
+        segments = self._transcribe_audio_segments(
+            audio_source,
+            model=model,
+            language=kwargs.get("language"),
+            task=kwargs.get("task", "transcribe"),
+            fp16=kwargs.get("fp16"),
+            device=kwargs.get("device"),
+            filename=kwargs.get("filename"),
+            progress_callback=progress_callback,
+        )
+        return compose_transcript(
+            segments,
+            timestamp=timestamp,
+            granularity=time_granularity,
+            diarize=False,
+        )
 
     def transcribe_audio_with_diarization(
         self,
@@ -827,6 +1803,7 @@ class WhisperSTTBinding(LollmsSTTBinding):
         participants: Optional[List[str]] = None,
         voice_samples: Optional[Dict[str, Union[str, Path, bytes]]] = None,
         model: Optional[str] = None,
+        progress_callback: Optional[Callable[[float, Optional[str]], None]] = None,
         **kwargs
     ) -> List[Dict[str, Any]]:
         """
@@ -837,10 +1814,14 @@ class WhisperSTTBinding(LollmsSTTBinding):
         clusters are matched to reference voices. Unmatched clusters are mapped
         to participants in order of appearance, or 'Speaker 1', 'Speaker 2', etc.
 
+        Args:
+            progress_callback: Optional ``fn(fraction, info)`` for progress reporting.
+
         Returns:
             List[Dict[str, Any]]: List of dialogue turns with 'speaker', 'start', 'end', and 'text'.
         """
         self.ensure_server_is_running(wait=True)
+        self._emit_progress(progress_callback, 0.0, "Loading audio for diarization...")
 
         if isinstance(audio_source, (str, Path)):
             audio_file = Path(audio_source)
@@ -883,7 +1864,13 @@ class WhisperSTTBinding(LollmsSTTBinding):
         response = self._post_json_request("/transcribe_diarize", data=payload)
         res_json = response.json()
         turns = res_json.get("turns", [])
+        self._emit_progress(progress_callback, 1.0, "Done.")
         return turns
+
+    # NOTE: transcribe_diarized_text() is provided concretely by the base
+    # LollmsSTTBinding contract (calls transcribe_audio_with_diarization +
+    # shared compose_transcript), so every STT binding renders diarized output
+    # identically. Whisper inherits it — no local override needed.
 
     def shutdown_server(self) -> bool:
         """Sends an authenticated shutdown command to terminate the background server daemon."""
@@ -1028,13 +2015,161 @@ class WhisperSTTBinding(LollmsSTTBinding):
             return {"status": False, "message": f"Whisper server restart failed: {e}"}
 
     @staticmethod
+    def _find_pids_listening_on_port(port: int) -> List[int]:
+        """
+        Best-effort discovery of every PID currently LISTENING on ``port``.
+
+        Uses ``psutil.net_connections`` (cross-platform) and matches both the
+        IPv4 and IPv6 loopback bindings. Returns an empty list when psutil is
+        unavailable or the query fails, so callers degrade gracefully.
+        """
+        pids: set[int] = set()
+        try:
+            import psutil
+        except ImportError:
+            return []
+        try:
+            for conn in psutil.net_connections(kind="inet"):
+                if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN:
+                    if conn.pid:
+                        pids.add(int(conn.pid))
+        except (psutil.AccessDenied, PermissionError):
+            # System-wide socket enumeration needs elevation on some platforms;
+            # fall back to the per-process view (only own processes).
+            try:
+                for proc in psutil.process_iter(["pid"]):
+                    try:
+                        for conn in proc.net_connections(kind="inet"):
+                            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN:
+                                pids.add(int(proc.pid))
+                    except (psutil.AccessDenied, psutil.NoSuchProcess):
+                        continue
+            except Exception:
+                return []
+        except Exception:
+            return []
+        return sorted(pids)
+
+    @staticmethod
+    def _looks_like_whisper_server(pid: int) -> bool:
+        """
+        Heuristic: True when ``pid`` is (very likely) a Whisper STT daemon.
+
+        Matches the server entrypoint script name and the ``whisper`` marker in
+        the command line. Deliberately strict so we never kill an unrelated
+        process that merely happens to bind the same port.
+        """
+        try:
+            import psutil
+        except ImportError:
+            # Without psutil we cannot inspect the cmdline. Refuse to guess.
+            return False
+        try:
+            cmdline = " ".join(psutil.Process(pid).cmdline()).lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
+            return False
+        return ("whisper" in cmdline) and ("main.py" in cmdline or "server" in cmdline)
+
+    def reap(self, timeout_s: float = _FORCE_KILL_GRACE_S) -> dict:
+        """
+        Deterministically terminate ANY Whisper daemon on the configured port.
+
+        Unlike :meth:`kill`, this does not rely on our own PID file (which is
+        wrong when the daemon was spawned from a different ``cache_dir``, the
+        classic stale-version trap). It:
+
+          1. Tries a graceful HTTP ``/shutdown`` if the server answers.
+          2. Force-kills the PID from our PID file (if it is our server).
+          3. Force-kills **every** process still listening on the port that
+             looks like a Whisper server.
+          4. Waits until the port is released.
+
+        Returns:
+            dict: ``{"status": bool, "message": str, "killed_pids": List[int]}``
+        """
+        killed: List[int] = []
+
+        # 1. Graceful attempt (only succeeds if the daemon shares our token).
+        if self.is_server_running():
+            try:
+                self.shutdown_server()
+            except Exception:
+                pass
+            deadline = time.time() + _GRACEFUL_SHUTDOWN_TIMEOUT_S
+            while time.time() < deadline and self.is_server_running():
+                time.sleep(0.2)
+
+        # 2. Our own PID file (fast path, well-behaved daemon).
+        own_pid = self._read_pid_file()
+        if own_pid is not None and self._is_our_server_process(own_pid):
+            if self._terminate_pid(own_pid):
+                killed.append(own_pid)
+            self._delete_pid_file()
+
+        # 3. Port-owner sweep: catch orphans from a different cache_dir.
+        for pid in self._find_pids_listening_on_port(self.port):
+            if pid in killed or pid == os.getpid():
+                continue
+            if not self._looks_like_whisper_server(pid):
+                ASCIIColors.warning(
+                    f"[whisper] Port {self.port} held by PID {pid}, but it does "
+                    "not look like a Whisper server; leaving it untouched."
+                )
+                continue
+            if self._terminate_pid(pid):
+                killed.append(pid)
+
+        # 4. Confirm the port is free.
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if not self._find_pids_listening_on_port(self.port) and not self.is_server_running():
+                if killed:
+                    ASCIIColors.success(
+                        f"Reaped {len(killed)} Whisper daemon(s) on port {self.port}: {killed}"
+                    )
+                    return {
+                        "status": True,
+                        "message": f"Reaped Whisper daemon(s): {killed}",
+                        "killed_pids": killed,
+                    }
+                return {
+                    "status": True,
+                    "message": "No Whisper daemon was running.",
+                    "killed_pids": [],
+                }
+            time.sleep(0.2)
+
+        remaining = self._find_pids_listening_on_port(self.port)
+        if remaining:
+            return {
+                "status": False,
+                "message": f"Port {self.port} still occupied by offending PID(s) {remaining}.",
+                "killed_pids": killed,
+            }
+        return {
+            "status": True,
+            "message": f"Reaped Whisper daemon(s): {killed}" if killed else "Port already free.",
+            "killed_pids": killed,
+        }
+
+    @staticmethod
     def list_models(**kwargs) -> List[str]:
         return ["tiny", "base", "small", "medium", "large", "large-v2", "large-v3", "turbo"]
 
     def ps(self) -> List[dict]:
+        """Return the server's model registry (``/ps``).
+
+        Strictly returns the parsed JSON payload when it is a list. A non-list
+        payload (a valid single-entry dict, a mocked return, or garbage) is
+        wrapped in a one-element list so callers always get a ``List[dict]``
+        **without** silently discarding a real entry. Connection failures
+        surface as a single error dict — never an empty list, so callers can
+        distinguish "server down" from "no models loaded".
+        """
         try:
             resp = _module_get(
                 f"{self.base_url}/ps",
+                session=self._session,
                 headers=self._get_headers(),
                 timeout=10,
             )
@@ -1042,9 +2177,11 @@ class WhisperSTTBinding(LollmsSTTBinding):
             result = resp.json()
             if isinstance(result, list):
                 return result
-            return [result]
-        except Exception:
-            return [{"error": "Could not connect to server to get process status."}]
+            if isinstance(result, dict):
+                return [result]
+            return [{"error": f"/ps returned unexpected type: {type(result).__name__}"}]
+        except Exception as exc:
+            return [{"error": f"Could not connect to server to get process status: {exc}"}]
 
     def status(self) -> dict:
         """

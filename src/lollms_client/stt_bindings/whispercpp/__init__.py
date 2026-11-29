@@ -124,110 +124,158 @@ class WhisperCppSTTBinding(LollmsSTTBinding):
             trace_exception(e)
             return False
 
-    def transcribe_audio(self, audio_source: Union[str, Path, bytes], model: Optional[str] = None, **kwargs) -> str:
-        temp_input_file = None
-        try:
-            if isinstance(audio_source, (str, Path)):
-                input_audio_p = Path(audio_source)
-                if not input_audio_p.exists():
-                    raise FileNotFoundError(f"Input audio file not found: {input_audio_p}")
-            elif isinstance(audio_source, bytes):
-                # Write bytes to temp file for processing
-                temp_input_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-                temp_input_file.write(audio_source)
-                temp_input_file.close()
-                input_audio_p = Path(temp_input_file.name)
-            else:
-                raise ValueError("audio_source must be str, Path, or bytes")
+    def transcribe_audio(
+        self,
+        audio_source,
+        model=None,
+        progress_callback=None,
+        timestamp: bool = False,
+        time_granularity: str = "seconds",
+        **kwargs,
+    ) -> str:
+        """
+        Transcribe audio using the local whisper.cpp executable.
 
-            current_model_path = self.model_path
-            if model: # User specified a different model for this transcription
-                potential_model_p = Path(model)
-                if potential_model_p.is_absolute() and potential_model_p.is_file():
-                    current_model_path = potential_model_p
-                elif self.models_search_path and (self.models_search_path / model).is_file():
-                    current_model_path = self.models_search_path / model
-                elif Path(model).is_file(): # Relative to current working directory?
-                     current_model_path = Path(model)
-                else:
-                    ASCIIColors.warning(f"Specified model '{model}' not found as absolute path, in models_search_path, or current dir. Using default: {self.model_path.name}")
-            
-            language = kwargs.get("language", self.default_language)
-            threads = kwargs.get("n_threads", self.n_threads)
-            extra_args_call = kwargs.get("extra_whisper_args", self.extra_whisper_args)
+        Pipeline:
+          1. Resolve the input audio (path / ``Path`` / raw ``bytes``).
+          2. Convert to 16 kHz mono 16-bit PCM WAV via FFmpeg (skipped when the
+             caller asserts ``assume_compatible_wav=True``).
+          3. Invoke the whisper.cpp binary with the configured model.
+          4. Read the transcript and render it per the output toggles.
 
-            with tempfile.TemporaryDirectory(prefix="lollms_whispercpp_") as tmpdir:
-                tmp_dir_path = Path(tmpdir)
-                
-                # Always convert to ensure 16kHz mono WAV, unless explicitly told not to by a kwarg (e.g. assume_wav=True)
-                force_conversion = not kwargs.get("assume_compatible_wav", False)
-                
-                if force_conversion or input_audio_p.suffix.lower() != ".wav":
-                    if not self.ffmpeg_exe:
-                        raise RuntimeError("ffmpeg is required for audio pre-processing but is not configured. "
-                                           "Please provide a 16kHz mono WAV file or configure ffmpeg.")
-                    converted_wav_path = tmp_dir_path / (input_audio_p.stem + "_16khz_mono.wav")
-                    if not self._convert_to_wav(input_audio_p, converted_wav_path):
-                        raise Exception(f"Audio conversion to compatible WAV failed for {input_audio_p}.")
-                    target_audio_file = converted_wav_path
-                else: # Input is WAV, assume it's compatible (user's responsibility if assume_compatible_wav=True)
-                    target_audio_file = input_audio_p
-                
-                command = [
-                    self.whispercpp_exe,
-                    "-m", str(current_model_path),
-                    "-f", str(target_audio_file),
-                    "-l", language,
-                    "-t", str(threads),
-                    "-otxt" # Output as a .txt file in the same dir as input wav
-                ]
-                if isinstance(extra_args_call, list):
-                    command.extend(extra_args_call)
-                elif isinstance(extra_args_call, str):
-                    command.extend(extra_args_call.split())
+        Args:
+            audio_source: Path to the audio file or raw audio bytes.
+            model: Optional model path/name override.
+            progress_callback: Optional ``fn(fraction, info)`` progress reporter.
+            timestamp: Prefix each line with its ``[HH:MM:SS]`` offset.
+            time_granularity: ``"seconds"`` or ``"milliseconds"``.
+            **kwargs: ``language``, ``assume_compatible_wav`` (bool),
+                ``word_timestamps`` (bool).
 
-                ASCIIColors.info(f"Executing Whisper.cpp: {' '.join(command)}")
+        Returns:
+            The transcribed text, formatted per the requested toggles.
+        """
+        from lollms_client.lollms_stt_binding import compose_transcript
+
+        def _report(frac: float, info: str) -> None:
+            if progress_callback:
                 try:
-                    # Run whisper.cpp, making it output its .txt file into our temp directory.
-                    final_target_audio_in_tmp: Path
-                    if target_audio_file.parent != tmp_dir_path:
-                        final_target_audio_in_tmp = tmp_dir_path / target_audio_file.name
-                        shutil.copy2(target_audio_file, final_target_audio_in_tmp)
-                        command[command.index("-f")+1] = str(final_target_audio_in_tmp.name) 
-                    else:
-                        final_target_audio_in_tmp = target_audio_file
-                        command[command.index("-f")+1] = str(final_target_audio_in_tmp.name) 
+                    progress_callback(frac, info)
+                except Exception:
+                    pass
 
-                    process = subprocess.run(command, capture_output=True, text=True, check=True, cwd=str(tmp_dir_path))
-                    
-                    output_txt_file = tmp_dir_path / (final_target_audio_in_tmp.name + ".txt")
+        _report(0.0, "Preparing audio...")
 
-                    if output_txt_file.exists():
-                        transcribed_text = output_txt_file.read_text(encoding='utf-8').strip()
-                        ASCIIColors.green(f"Whisper.cpp transcription successful for {input_audio_p.name}.")
-                        return transcribed_text
-                    else:
-                        ASCIIColors.error(f"Whisper.cpp did not produce the expected output file: {output_txt_file.name} in {tmp_dir_path}")
-                        ASCIIColors.info(f"Whisper.cpp stdout:\n{process.stdout}")
-                        ASCIIColors.info(f"Whisper.cpp stderr:\n{process.stderr}")
-                        raise Exception("Whisper.cpp execution failed to produce output text file.")
+        # Resolve the model executable target path.
+        if model and model != self.model_path.name:
+            candidate = Path(model)
+            if not candidate.is_absolute() and self.models_search_path:
+                candidate = self.models_search_path / model
+            if candidate.is_file():
+                resolved_model = candidate
+            else:
+                resolved_model = self.model_path
+        else:
+            resolved_model = self.model_path
 
-                except subprocess.CalledProcessError as e:
-                    ASCIIColors.error(f"Whisper.cpp execution failed with exit code {e.returncode} for {input_audio_p.name}")
-                    ASCIIColors.error(f"Command: {' '.join(e.cmd)}")
-                    ASCIIColors.error(f"Stdout:\n{e.stdout}")
-                    ASCIIColors.error(f"Stderr:\n{e.stderr}")
-                    trace_exception(e)
-                    raise Exception(f"Whisper.cpp execution error: {e.stderr or e.stdout or 'Unknown whisper.cpp error'}") from e
-        except Exception as e:
-            ASCIIColors.error(f"An error occurred during Whisper.cpp transcription: {e}")
-            trace_exception(e)
-            raise
+        # Materialise the input to a temp path if it was passed as bytes.
+        input_tmp: Optional[Path] = None
+        input_path: Optional[Path] = None
+        if isinstance(audio_source, (str, Path)):
+            input_path = Path(audio_source)
+            if not input_path.exists():
+                raise FileNotFoundError(f"Audio file not found at: {audio_source}")
+        elif isinstance(audio_source, bytes):
+            suffix = Path(kwargs.get("filename") or "audio.wav").suffix or ".wav"
+            fd, name = tempfile.mkstemp(suffix=suffix)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(audio_source)
+            except Exception:
+                os.close(fd)
+                raise
+            input_tmp = Path(name)
+            input_path = input_tmp
+        else:
+            raise ValueError("audio_source must be str, Path, or bytes")
+
+        wav_tmp: Optional[Path] = None
+        try:
+            assume_compatible = bool(kwargs.get("assume_compatible_wav", False))
+            if assume_compatible:
+                wav_path = input_path
+            else:
+                if not self.ffmpeg_exe:
+                    raise RuntimeError(
+                        "FFmpeg is required to convert audio to the format "
+                        "whisper.cpp expects, but it was not found. Provide "
+                        "'ffmpeg_path' or install FFmpeg on PATH."
+                    )
+                fd, wav_name = tempfile.mkstemp(suffix=".wav")
+                os.close(fd)
+                wav_tmp = Path(wav_name)
+                _report(0.15, "Converting to WAV (16 kHz mono)...")
+                if not self._convert_to_wav(input_path, wav_tmp):
+                    raise RuntimeError("FFmpeg audio conversion failed.")
+                wav_path = wav_tmp
+
+            language = kwargs.get("language") or self.default_language
+            # whisper.cpp writes transcript files with an output prefix; we use
+            # a temp prefix and read back the '-nt' (no-timestamps) plain text.
+            out_prefix = (wav_tmp or input_path).with_suffix("")
+            command = [
+                self.whispercpp_exe,
+                "-m", str(resolved_model),
+                "-f", str(wav_path),
+                "-l", str(language),
+                "-t", str(self.n_threads),
+                "-nt",
+                "-otxt",
+                "-of", str(out_prefix),
+            ]
+            if kwargs.get("word_timestamps"):
+                command = [c for c in command if c != "-nt"]
+            command.extend(self.extra_whisper_args or [])
+
+            _report(0.35, "Running whisper.cpp...")
+            ASCIIColors.info(f"Running whisper.cpp: {' '.join(command)}")
+            proc = subprocess.run(
+                command, capture_output=True, text=True, timeout=kwargs.get("timeout", 3600)
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    "whisper.cpp transcription failed "
+                    f"(exit {proc.returncode}): {proc.stderr.strip()[-800:]}"
+                )
+
+            transcript_txt = out_prefix.with_suffix(".txt")
+            if transcript_txt.exists():
+                raw_text = transcript_txt.read_text(encoding="utf-8", errors="ignore").strip()
+                try:
+                    transcript_txt.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            else:
+                # Fall back to stdout when the CLI printed the transcript.
+                raw_text = (proc.stdout or "").strip()
+
+            _report(1.0, "Done.")
+
+            if not raw_text:
+                return ""
+            return compose_transcript(
+                [{"start": 0.0, "end": 0.0, "text": raw_text}],
+                timestamp=timestamp,
+                granularity=time_granularity,
+            )
         finally:
-            if temp_input_file:
-                Path(temp_input_file.name).unlink(missing_ok=True)
+            for tmp in (input_tmp, wav_tmp):
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
-    # ── Resource management contract ────────────────────────────────────────
     def is_local(self) -> bool:
         return True
 

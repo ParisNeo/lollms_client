@@ -1,11 +1,157 @@
 # lollms_client/lollms_stt_binding.py
 from abc import abstractmethod
 import importlib
+import sys
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union, Callable
 from ascii_colors import trace_exception
 import yaml
 from lollms_client.lollms_base_binding import LollmsBaseBinding
+
+#: Signature of an optional progress callback:
+#:     fn(fraction: float [0..1], info: Optional[str])
+ProgressCallback = Callable[[float, Optional[str]], None]
+
+#: Supported time-granularity tokens for timestamped output.
+TIME_GRANULARITY_SECONDS = "seconds"
+TIME_GRANULARITY_MILLISECONDS = "milliseconds"
+_DEFAULT_TIME_GRANULARITY = TIME_GRANULARITY_SECONDS
+
+
+def format_time(t: float, granularity: str = _DEFAULT_TIME_GRANULARITY) -> str:
+    """
+    Format a relative time offset (in seconds) as a timestamp string.
+
+    Args:
+        t: Offset in seconds (negatives are clamped to 0).
+        granularity: ``"seconds"`` -> ``HH:MM:SS``;
+            ``"milliseconds"`` -> ``HH:MM:SS.mmm``.
+
+    Returns:
+        The formatted timestamp.
+    """
+    t = max(0.0, float(t))
+    total_ms = int(round(t * 1000.0))
+    hours, rem_ms = divmod(total_ms, 3_600_000)
+    minutes, rem_ms = divmod(rem_ms, 60_000)
+    seconds, millis = divmod(rem_ms, 1000)
+    if granularity == TIME_GRANULARITY_MILLISECONDS:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _bulk_join(segments: List[Dict[str, Any]], silence_gap_s: float = 0.8) -> str:
+    """
+    Join segments into a single flowing paragraph.
+
+    A pause longer than ``silence_gap_s`` between two consecutive segments is
+    rendered as a sentence period; shorter gaps become a single space. The
+    paragraph always ends with terminal punctuation, so pauses remain readable
+    without any inline timing markers.
+
+    Args:
+        segments: Segments with ``start``, ``end`` and ``text`` keys.
+        silence_gap_s: Minimum inter-segment gap (seconds) treated as a pause.
+
+    Returns:
+        The joined paragraph.
+    """
+    parts: List[str] = []
+    prev_end: Optional[float] = None
+    for seg in segments:
+        seg_text = str(seg.get("text", "")).strip()
+        if not seg_text:
+            continue
+        start = float(seg.get("start", 0.0))
+        end = float(seg.get("end", 0.0))
+        if prev_end is not None:
+            gap = start - prev_end
+            parts.append(". " if gap >= silence_gap_s else " ")
+        parts.append(seg_text)
+        prev_end = end
+    joined = "".join(parts).strip()
+    if joined and joined[-1] not in ".!?\u2026":
+        joined += "."
+    return joined
+
+
+def compose_transcript(
+    segments: List[Dict[str, Any]],
+    *,
+    timestamp: bool = False,
+    granularity: str = _DEFAULT_TIME_GRANULARITY,
+    diarize: bool = False,
+) -> str:
+    """
+    Render transcription segments into the requested output format.
+
+    The two toggles compose orthogonally:
+
+    timestamp    diarize      Output
+    ``False``    ``False``    One flowing paragraph (a sentence period per
+                              silence gap). See :func:`_bulk_join`.
+    ``True``     ``False``    One ``[HH:MM:SS] text`` line per segment.
+    ``False``    ``True``     ``<speaker>`` blocks, plain text lines; consecutive
+                              turns by the same speaker merge under one header.
+    ``True``     ``True``     ``<speaker>`` blocks, each line prefixed with its
+                              ``[HH:MM:SS]`` offset.
+
+    Args:
+        segments: List of ``{"start", "end", "text", "speaker"?}`` dicts.
+        timestamp: Enable per-segment time prefixes.
+        granularity: ``"seconds"`` or ``"milliseconds"`` (ignored without
+            ``timestamp``).
+        diarize: Wrap output in ``<speaker>`` blocks using the ``speaker`` key.
+
+    Returns:
+        The rendered transcript (empty string when no textual segments exist).
+    """
+    if not segments:
+        return ""
+
+    clean = [
+        {
+            "start": float(s.get("start", 0.0)),
+            "end": float(s.get("end", 0.0)),
+            "text": str(s.get("text", "")).strip(),
+            "speaker": s.get("speaker"),
+        }
+        for s in segments
+        if str(s.get("text", "")).strip()
+    ]
+    if not clean:
+        return ""
+
+    if not diarize:
+        if not timestamp:
+            return _bulk_join(clean)
+        return "\n".join(
+            f"[{format_time(s['start'], granularity)}] {s['text']}" for s in clean
+        )
+
+    # Diarized (optionally + timestamped). Merge consecutive same-speaker turns.
+    blocks: List[Dict[str, Any]] = []
+    for seg in clean:
+        speaker = seg["speaker"] or "Speaker 1"
+        if blocks and blocks[-1]["speaker"] == speaker:
+            blocks[-1]["lines"].append(seg)
+            blocks[-1]["end"] = seg["end"]
+        else:
+            blocks.append(
+                {"speaker": speaker, "lines": [seg], "start": seg["start"], "end": seg["end"]}
+            )
+
+    rendered: List[str] = []
+    for block in blocks:
+        rendered.append(f"<{block['speaker']}>")
+        for seg in block["lines"]:
+            if timestamp:
+                rendered.append(f"[{format_time(seg['start'], granularity)}] {seg['text']}")
+            else:
+                rendered.append(seg["text"])
+        rendered.append(f"</{block['speaker']}>")
+    return "\n".join(rendered).strip()
+
 
 class LollmsSTTBinding(LollmsBaseBinding):
     """Abstract base class for all LOLLMS Speech-to-Text bindings."""
@@ -20,17 +166,37 @@ class LollmsSTTBinding(LollmsBaseBinding):
         super().__init__(binding_name=binding_name, debug=debug, **kwargs)
 
     @abstractmethod
-    def transcribe_audio(self, audio_source: Union[str, Path, bytes], model: Optional[str] = None, **kwargs) -> str:
+    def transcribe_audio(
+        self,
+        audio_source: Union[str, Path, bytes],
+        model: Optional[str] = None,
+        progress_callback: Optional[ProgressCallback] = None,
+        timestamp: bool = False,
+        time_granularity: str = "seconds",
+        **kwargs,
+    ) -> str:
         """
         Transcribes the audio source into text.
+
+        Implementations may accept these optional generation attributes:
+          - progress_callback: ``fn(fraction, info)`` for progress reporting,
+            especially relevant for large files split into chunks.
+          - timestamp: when True, prefix each output line with its offset from
+            the file start as ``[HH:MM:SS] text``. When False, collapse the
+            transcript into a single flowing paragraph.
+          - time_granularity: "seconds" (HH:MM:SS) or "milliseconds"
+            (HH:MM:SS.mmm). Ignored when timestamp is False.
 
         Args:
             audio_source (Union[str, Path, bytes]): Path to the audio file or raw audio bytes.
             model (Optional[str]): The model to use for transcription.
+            progress_callback (Optional[ProgressCallback]): Progress reporter.
+            timestamp (bool): Enable per-line time prefixes.
+            time_granularity (str): "seconds" or "milliseconds".
             **kwargs: Additional parameters.
 
         Returns:
-            str: The transcribed text.
+            str: The transcribed text, formatted per the requested toggles.
         """
         pass
 
@@ -40,6 +206,7 @@ class LollmsSTTBinding(LollmsBaseBinding):
         participants: Optional[List[str]] = None,
         voice_samples: Optional[Dict[str, Union[str, Path, bytes]]] = None,
         model: Optional[str] = None,
+        progress_callback: Optional[ProgressCallback] = None,
         **kwargs
     ) -> List[Dict[str, Any]]:
         """
@@ -69,7 +236,12 @@ class LollmsSTTBinding(LollmsBaseBinding):
                 ]
         """
         # Default fallback for bindings without native diarization
-        text = self.transcribe_audio(audio_source, model=model, **kwargs)
+        text = self.transcribe_audio(
+            audio_source,
+            model=model,
+            progress_callback=progress_callback,
+            **kwargs,
+        )
         default_speaker = participants[0] if (participants and len(participants) > 0) else "Speaker 1"
         if not text:
             return []
@@ -79,6 +251,57 @@ class LollmsSTTBinding(LollmsBaseBinding):
             "end": 0.0,
             "text": text.strip()
         }]
+
+    def transcribe_diarized_text(
+        self,
+        audio_source: Union[str, Path, bytes],
+        participants: Optional[List[str]] = None,
+        voice_samples: Optional[Dict[str, Union[str, Path, bytes]]] = None,
+        model: Optional[str] = None,
+        progress_callback: Optional[ProgressCallback] = None,
+        timestamp: bool = False,
+        time_granularity: str = _DEFAULT_TIME_GRANULARITY,
+        **kwargs,
+    ) -> str:
+        """
+        Diarize audio and render the result as a formatted string.
+
+        This is a concrete convenience wrapper (available to every binding) that
+        calls :meth:`transcribe_audio_with_diarization` and then
+        :func:`compose_transcript`. The output-format toggles compose exactly as
+        documented there:
+
+          - ``timestamp=False`` → ``<speaker>`` blocks, plain text lines.
+          - ``timestamp=True``  → ``<speaker>`` blocks, each line prefixed with
+                                  its ``[HH:MM:SS]`` offset.
+
+        Args:
+            audio_source: Audio path or raw bytes.
+            participants: Speaker names in order of appearance.
+            voice_samples: Reference voice samples for biometric matching.
+            model: The model to use.
+            progress_callback: Optional ``fn(fraction, info)`` progress reporter.
+            timestamp: Enable per-line time prefixes.
+            time_granularity: ``"seconds"`` or ``"milliseconds"``.
+            **kwargs: Forwarded to :meth:`transcribe_audio_with_diarization`.
+
+        Returns:
+            The diarized transcript formatted per the requested toggles.
+        """
+        turns = self.transcribe_audio_with_diarization(
+            audio_source,
+            participants=participants,
+            voice_samples=voice_samples,
+            model=model,
+            progress_callback=progress_callback,
+            **kwargs,
+        )
+        return compose_transcript(
+            turns,
+            timestamp=timestamp,
+            granularity=time_granularity,
+            diarize=True,
+        )
 
     @abstractmethod
     def list_models(self, **kwargs) -> List[str]:
@@ -145,9 +368,30 @@ class LollmsSTTBindingManager:
                 })
                 return binding_class(**kwargs)
             except Exception as e:
+                # Surface the FULL exception to stderr (not just str(e)) so the
+                # real cause (missing deps, wrong venv, must-inherit mismatch)
+                # is never hidden behind a generic "Unknown initialization
+                # error". The caller still receives ``None`` for backwards
+                # compatibility, but operators can now see WHY.
                 trace_exception(e)
-                print(f"Failed to instantiate STT binding {binding_name}: {str(e)}")
+                import traceback as _tb
+                sys.stderr.write(
+                    f"[LollmsSTTBindingManager] Failed to instantiate STT "
+                    f"binding '{binding_name}': {type(e).__name__}: {e}\n"
+                    f"{_tb.format_exc()}\n"
+                )
+                sys.stderr.flush()
                 return None
+        # No class found — either the subpackage is missing or its
+        # BindingName symbol could not be resolved. Say so explicitly.
+        import sys as _sys
+        _sys.stderr.write(
+            f"[LollmsSTTBindingManager] STT binding '{binding_name}' was not "
+            f"loaded (no class registered). Check that "
+            f"{self.stt_bindings_dir / binding_name}/__init__.py exists and "
+            f"defines BindingName.\n"
+        )
+        _sys.stderr.flush()
         return None
 
     def get_available_bindings(self) -> list[str]:

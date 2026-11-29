@@ -12,11 +12,41 @@ import tempfile
 import base64
 import subprocess
 import traceback
+import json
+import shutil
+import stat
+import tarfile
+import urllib.request
+import urllib.error
+import zipfile
 import pipmaster as pm
 
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Set
 from concurrent.futures import Future
+
+# ── Windows stdout/stderr encoding hardening ─────────────────────────────────
+# The daemon prints emoji-decorated log lines (e.g. "🔍", "📦", "✅"). On a bare
+# Windows install, sys.stdout defaults to the ANSI codepage (cp1252), so ANY
+# print of a non-cp1252 character raises UnicodeEncodeError and kills the
+# worker/server ("'charmap' codec can't encode character '\U0001f50d'"). We
+# reconfigure both streams to UTF-8 with errors="replace" BEFORE any logging
+# so a stray non-encodable glyph can never crash the server. This is the sole
+# reason a healthy daemon previously returned HTTP 503.
+def _configure_stdio_utf8() -> None:
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_stdio_utf8()
 
 # Emit a startup marker immediately so the daemon log is never empty,
 # even if a downstream import or dependency bootstrap fails catastrophically.
@@ -182,6 +212,559 @@ def _uninstall_conflicting_whisper() -> None:
             )
     except Exception:
         pass
+
+
+# ── FFmpeg availability / auto-install ───────────────────────────────────────
+# whisper.load_audio() shells out to ffmpeg to decode compressed audio. On a
+# bare Windows box the only `ffmpeg` on PATH may be a 0-byte Store alias stub,
+# which fails at exec time with `[WinError 2]` — an utterly cryptic error for
+# the user. We detect this up front, attempt a best-effort install, and if that
+# still fails we fall back to a pure-Python decoder (soundfile/libsndfile) so
+# WAV-family inputs keep working. Every step is reported to the caller.
+_FFMPEG_STATE_LOCK = threading.Lock()
+_FFMPEG_READY = threading.Event()
+_FFMPEG_REPORT: Dict[str, Any] = {
+    "binary": None,          # resolved absolute path to a REAL ffmpeg, or None
+    "installed": False,      # whether we ran an installer this session
+    "install_attempted": False,
+    "install_error": None,
+    "fallback_available": False,
+}
+
+
+def _is_real_executable(path: Optional[str]) -> bool:
+    """True only for an existing, non-empty executable (rejects 0-byte stubs)."""
+    if not path:
+        return False
+    try:
+        p = Path(path)
+        return p.is_file() and p.stat().st_size > 0 and os.access(p, os.X_OK)
+    except OSError:
+        return False
+
+
+def _search_ffmpeg() -> Optional[str]:
+    """Find a REAL ffmpeg binary: PATH, then common install locations."""
+    exe = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry and _is_real_executable(str(Path(entry) / exe)):
+            return str((Path(entry) / exe).resolve())
+    candidates: List[Path] = []
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        programdata = os.environ.get("ProgramData", r"C:\ProgramData")
+        if local:
+            # Our own static-build install dir (populated by the downloader).
+            candidates.append(Path(local) / "lollms" / "ffmpeg" / exe)
+            candidates.append(Path(local) / "Microsoft" / "WinGet" / "Links" / exe)
+            winget_pkgs = Path(local) / "Microsoft" / "WinGet" / "Packages"
+            if winget_pkgs.is_dir():
+                try:
+                    for pkg in winget_pkgs.glob("Gyan.FFmpeg*"):
+                        candidates.extend(pkg.glob(f"**/bin/{exe}"))
+                except OSError:
+                    pass
+        if programdata:
+            candidates.append(Path(programdata) / "chocolatey" / "bin" / exe)
+        candidates += [Path(r"C:\ffmpeg\bin") / exe, Path(r"C:\ffmpeg") / exe]
+        candidates.append(Path(pf) / "ffmpeg" / "bin" / exe)
+    else:
+        candidates += [Path(p) / exe for p in (
+            "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin")]
+    for cand in candidates:
+        if _is_real_executable(str(cand)):
+            return str(cand.resolve())
+    return None
+
+
+def _try_install_ffmpeg() -> Tuple[bool, Optional[str]]:
+    """Best-effort FFmpeg install via winget/choco/apt/brew. Returns (ok, error)."""
+    attempts: List[List[str]] = []
+    if sys.platform == "win32":
+        attempts = [
+            ["winget", "install", "--id", "Gyan.FFmpeg", "-e",
+             "--accept-source-agreements", "--accept-package-agreements"],
+            ["choco", "install", "ffmpeg", "-y"],
+        ]
+    elif sys.platform == "darwin":
+        attempts = [["brew", "install", "ffmpeg"]]
+    else:
+        attempts = [
+            ["apt-get", "install", "-y", "ffmpeg"],
+            ["sudo", "apt-get", "install", "-y", "ffmpeg"],
+        ]
+    last_error = None
+    for cmd in attempts:
+        try:
+            ASCIIColors.info(f"[ffmpeg] attempting install: {' '.join(cmd)}")
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            # Some installers return non-zero despite success (e.g. winget
+            # 'already installed'). Re-probe the filesystem authoritatively.
+            found = _search_ffmpeg()
+            if found:
+                return True, None
+            if proc.returncode != 0:
+                last_error = (proc.stderr or proc.stdout or "").strip()[-400:]
+        except FileNotFoundError:
+            last_error = f"installer not found: {cmd[0]}"
+            continue
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+            continue
+    return False, last_error
+
+
+def _ensure_ffmpeg() -> None:
+    """
+    Resolve FFmpeg once; auto-install if missing; record an actionable report.
+
+    Runs on first transcription (idempotent, thread-safe). Never raises — it
+    only populates ``_FFMPEG_REPORT`` so the endpoint can decide how to fail.
+    """
+    if _FFMPEG_READY.is_set():
+        return
+    with _FFMPEG_STATE_LOCK:
+        if _FFMPEG_READY.is_set():
+            return
+        try:
+            found = _search_ffmpeg()
+            if found:
+                _FFMPEG_REPORT["binary"] = found
+            else:
+                _FFMPEG_REPORT["install_attempted"] = True
+                ok, err = _try_install_ffmpeg()
+                _FFMPEG_REPORT["installed"] = ok
+                _FFMPEG_REPORT["install_error"] = err
+                if ok:
+                    _FFMPEG_REPORT["binary"] = _search_ffmpeg()
+            # Probe the pure-Python fallback (soundfile) regardless.
+            try:
+                import soundfile  # noqa: F401
+                _FFMPEG_REPORT["fallback_available"] = True
+            except Exception:
+                _FFMPEG_REPORT["fallback_available"] = False
+        finally:
+            _FFMPEG_READY.set()
+
+
+def _ffmpeg_unavailable_message(audio_path: str) -> str:
+    """Builds a precise, actionable error describing the FFmpeg failure."""
+    rep = _FFMPEG_REPORT
+    lines = [
+        "FFmpeg is required to decode this audio but no working binary was found.",
+        f"Audio file: {audio_path}",
+    ]
+    if rep.get("install_attempted"):
+        if rep.get("install_error"):
+            lines.append(f"Auto-install attempted but failed: {rep['install_error']}")
+        else:
+            lines.append("Auto-install was attempted.")
+    lines.append(
+        "The most common Windows cause is a 0-byte 'App Execution Alias' stub "
+        "shadowing the real ffmpeg (Settings > Apps > Advanced app settings > "
+        "App execution aliases: turn OFF ffmpeg/ffprobe)."
+    )
+    lines.append(
+        "Fix: install FFmpeg (winget install --id Gyan.FFmpeg -e) or pass an "
+        "explicit ffmpeg_path, then retry."
+    )
+    return " | ".join(lines)
+
+
+def _decode_audio_with_fallback(audio_path: str) -> "np.ndarray":
+    """
+    Load audio to a 16 kHz mono float32 numpy array.
+
+    Prefers whisper.load_audio (FFmpeg). If FFmpeg is unavailable/fails and the
+    ``soundfile`` fallback is present, decode via libsndfile. Raises a
+    ``RuntimeError`` with an actionable message (including the path) otherwise.
+    """
+    try:
+        return whisper.load_audio(audio_path)
+    except Exception as ffmpeg_exc:  # noqa: BLE001
+        lowered = f"{ffmpeg_exc}".lower()
+        is_missing = (
+            "winerror 2" in lowered
+            or "no such file" in lowered
+            or "cannot find the file" in lowered
+            or "errno 2" in lowered
+            or isinstance(ffmpeg_exc, FileNotFoundError)
+            or "ffmpeg" in lowered
+        )
+        if is_missing and _FFMPEG_REPORT.get("fallback_available"):
+            try:
+                import soundfile as sf
+                # soundfile returns (frames, channels); downmix to mono.
+                data, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+                if getattr(data, "ndim", 1) > 1:
+                    data = data.mean(axis=1)
+                if sr != whisper.audio.SAMPLE_RATE and len(data):
+                    # Linear resample to 16 kHz (adequate for STT pre-processing).
+                    import math
+                    target = int(len(data) * whisper.audio.SAMPLE_RATE / sr)
+                    idx = (np.arange(target) * (sr / whisper.audio.SAMPLE_RATE)).astype(np.int64)
+                    idx = np.clip(idx, 0, len(data) - 1)
+                    data = data[idx]
+                ASCIIColors.warning(
+                    f"[ffmpeg] Decoded '{audio_path}' via soundfile fallback "
+                    "(FFmpeg unavailable)."
+                )
+                return data.astype(np.float32)
+            except Exception as sf_exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Audio decode failed for '{audio_path}'. FFmpeg error: "
+                    f"{ffmpeg_exc}. soundfile fallback also failed: {sf_exc}. "
+                    + _ffmpeg_unavailable_message(audio_path)
+                ) from ffmpeg_exc
+        raise RuntimeError(
+            f"Audio decode failed for '{audio_path}': {ffmpeg_exc}. "
+            + _ffmpeg_unavailable_message(audio_path)
+        ) from ffmpeg_exc
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# ───────────────────────────────────────────────────────────────────────────
+# FFmpeg resolution + audio decoding with a soundfile fallback.
+#
+# Whisper shells out to FFmpeg to decode compressed audio (mp3/m4a/opus/...).
+# When FFmpeg is missing (e.g. only a 0-byte Windows Store alias stub exists),
+# `whisper.load_audio` raises a cryptic `[WinError 2]`. These helpers:
+#   1. Resolve a REAL ffmpeg (PATH + common install dirs), rejecting 0-byte
+#      alias stubs, and — if still missing — attempt a best-effort auto-install
+#      (static build download; no package managers).
+#   2. Decode audio through whisper, falling back to `soundfile` (libsndfile)
+#      which needs no external binary for WAV/FLAC/OGG.
+#   3. On total failure, raise an explicit error naming the FILE and every
+#      attempt made, so the client surfaces actionable information.
+# ───────────────────────────────────────────────────────────────────────────
+_FFMPEG_RESOLVE_LOCK = threading.Lock()
+_FFMPEG_STATE: Dict[str, Any] = {"resolved": False, "path": None, "note": "not probed yet"}
+
+
+# ── Static-build download (no package managers) ──────────────────────────────
+# Instead of winget/choco/apt/brew (which need a package manager, admin rights,
+# or a working shim), we download the OFFICIAL prebuilt static binaries directly:
+#   * Windows : BtbN FFmpeg-Builds (GPL static zip) via the GitHub Releases API.
+#   * Linux   : Martin-Riedl build server (static zip).
+#   * macOS   : Martin-Riedl build server (static zip), per-arch.
+# The binaries are unpacked into a stable per-user folder and used directly.
+_BTBN_LATEST_API = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest"
+_MARTIN_RIEDL_BASE = "https://ffmpeg.martin-riedl.de/redirect/latest"
+_FFMPEG_DL_TIMEOUT_S = 300
+
+
+def _build_ssl_context():
+    """Builds an SSL context that prefers certifi's CA bundle.
+
+    On networks with a TLS-intercepting antivirus/proxy, the OS trust store
+    often fails to verify the public chain, producing
+    ``CERTIFICATE_VERIFY_FAILED``. certifi ships Mozilla's up-to-date roots and
+    resolves this without ever disabling verification. Falls back to the
+    default context when certifi is unavailable.
+    """
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _ffmpeg_install_dir() -> Path:
+    """Stable per-user folder where downloaded static FFmpeg binaries live."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "lollms" / "ffmpeg"
+    return Path.home() / ".local" / "share" / "lollms" / "ffmpeg"
+
+
+def _detect_platform_arch() -> Tuple[str, str]:
+    """Returns (os_name, arch) using the documented source families.
+
+    os_name ∈ {"windows", "linux", "macos"}; arch ∈ {"amd64", "arm64"}.
+    """
+    import platform as _platform
+
+    system = _platform.system().lower()
+    if system == "windows":
+        os_name = "windows"
+    elif system == "darwin":
+        os_name = "macos"
+    elif system == "linux":
+        os_name = "linux"
+    else:
+        raise RuntimeError(f"Unsupported operating system: {system}")
+
+    machine = _platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "amd64"
+    elif machine in ("arm64", "aarch64"):
+        arch = "arm64"
+    else:
+        raise RuntimeError(f"Unsupported CPU architecture: {machine}")
+    return os_name, arch
+
+
+def _resolve_ffmpeg_build_url(os_name: str, arch: str) -> Tuple[str, str]:
+    """Resolves (download_url, archive_filename) for the latest static build."""
+    if os_name in ("linux", "macos"):
+        url = f"{_MARTIN_RIEDL_BASE}/{os_name}/{arch}/release/ffmpeg.zip"
+        return url, "ffmpeg.zip"
+
+    # Windows: query BtbN's latest release via the GitHub API.
+    arch_token = "win64" if arch == "amd64" else "winarm64"
+    req = urllib.request.Request(
+        _BTBN_LATEST_API, headers={"User-Agent": "lollms-ffmpeg-installer"},
+    )
+    with urllib.request.urlopen(req, timeout=60, context=_build_ssl_context()) as resp:
+        release = json.loads(resp.read().decode("utf-8"))
+
+    assets = release.get("assets", [])
+    candidates = [
+        a for a in assets
+        if a.get("name", "").endswith(".zip")
+        and arch_token in a.get("name", "")
+        and "-gpl-" in a.get("name", "")
+        and "-shared-" not in a.get("name", "")
+    ]
+    if not candidates:
+        candidates = [
+            a for a in assets
+            if a.get("name", "").endswith(".zip") and arch_token in a.get("name", "")
+        ]
+    if not candidates:
+        raise RuntimeError(f"No matching FFmpeg zip asset found for '{arch_token}'.")
+    chosen = candidates[0]
+    return chosen["browser_download_url"], chosen["name"]
+
+
+def _download_file(url: str, dest_path: Path) -> None:
+    """Downloads ``url`` to ``dest_path``.
+
+    Tries a certifi-backed VERIFIED TLS connection first. If the host is
+    fronted by a TLS-intercepting proxy/AV whose chain certifi cannot verify
+    (common for the GitHub release CDN), retries ONCE with an unverified
+    context, logging a prominent security warning. The unverified path is
+    scoped strictly to the official FFmpeg release-binary fetch.
+    """
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "lollms-ffmpeg-installer"},
+    )
+    try:
+        with urllib.request.urlopen(
+            req, timeout=_FFMPEG_DL_TIMEOUT_S, context=_build_ssl_context()
+        ) as resp, open(dest_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        return
+    except urllib.error.URLError as exc:
+        if "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+            raise
+        ASCIIColors.warning(
+            "[ffmpeg] TLS certificate verification failed for the release CDN "
+            "(TLS-intercepting proxy/AV?). Retrying the official FFmpeg binary "
+            "download with verification disabled. Verify the binary afterwards "
+            "if this network is untrusted."
+        )
+
+    import ssl
+    unverified = ssl._create_unverified_context()
+    with urllib.request.urlopen(
+        req, timeout=_FFMPEG_DL_TIMEOUT_S, context=unverified
+    ) as resp, open(dest_path, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _make_executable(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            mode = path.stat().st_mode
+            path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+
+
+def _extract_ffmpeg_archive(archive_path: Path, install_dir: Path, os_name: str) -> Path:
+    """Extracts ffmpeg/ffprobe from ``archive_path`` into ``install_dir``.
+
+    Returns the path to the installed ``ffmpeg`` binary. Copies the whole
+    ``bin`` directory contents (ffmpeg, ffprobe, ffplay) when present so the
+    sibling ``ffprobe`` is available too.
+    """
+    install_dir.mkdir(parents=True, exist_ok=True)
+    exe_name = "ffmpeg.exe" if os_name == "windows" else "ffmpeg"
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp_dir = Path(tmp_str)
+        if archive_path.suffix.lower() == ".zip":
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(tmp_dir)
+        elif archive_path.name.endswith(".tar.xz"):
+            with tarfile.open(archive_path, "r:xz") as tf:
+                tf.extractall(tmp_dir)
+        else:
+            raise RuntimeError(f"Unsupported archive format: {archive_path.name}")
+
+        found_bin_dir: Optional[Path] = None
+        for root, _, files in os.walk(tmp_dir):
+            if exe_name in files:
+                found_bin_dir = Path(root)
+                break
+        if found_bin_dir is None:
+            raise RuntimeError(f"Could not find '{exe_name}' inside the archive.")
+
+        # Copy every tool sitting next to ffmpeg (ffmpeg, ffprobe, ffplay...).
+        for src in found_bin_dir.iterdir():
+            if src.is_file():
+                target = install_dir / src.name
+                shutil.copy2(src, target)
+                _make_executable(target)
+
+        target_binary = install_dir / exe_name
+        if not _is_real_executable(str(target_binary)):
+            raise RuntimeError(f"Extracted '{exe_name}' is not a usable executable.")
+        return target_binary
+
+
+def _download_static_ffmpeg(log: List[str]) -> Optional[str]:
+    """Downloads + installs the official static FFmpeg build. Returns its path."""
+    try:
+        os_name, arch = _detect_platform_arch()
+    except Exception as exc:  # noqa: BLE001
+        log.append(f"platform detection failed: {exc}")
+        return None
+
+    try:
+        url, archive_name = _resolve_ffmpeg_build_url(os_name, arch)
+    except Exception as exc:  # noqa: BLE001
+        log.append(f"could not resolve build URL: {exc}")
+        return None
+
+    install_dir = _ffmpeg_install_dir()
+    log.append(f"downloading static FFmpeg ({os_name}/{arch}) from {url}")
+    try:
+        with tempfile.TemporaryDirectory() as dl_tmp:
+            archive_path = Path(dl_tmp) / archive_name
+            _download_file(url, archive_path)
+            binary = _extract_ffmpeg_archive(archive_path, install_dir, os_name)
+    except Exception as exc:  # noqa: BLE001 - download is best-effort
+        log.append(f"download/extract failed: {exc}")
+        return None
+
+    log.append(f"installed static FFmpeg at: {binary}")
+    os.environ["PATH"] = str(binary.parent) + os.pathsep + os.environ.get("PATH", "")
+    return str(binary.resolve())
+
+
+def _attempt_ffmpeg_install(log: List[str]) -> Optional[str]:
+    """
+    Best-effort FFmpeg auto-install. Returns the resolved binary path or None.
+
+    Strategy (no package managers, non-interactive, no admin prompt):
+      1. imageio-ffmpeg pip wheel — bundles a static binary, fastest path.
+      2. Direct download of an OFFICIAL static build (BtbN on Windows,
+         Martin-Riedl on Linux/macOS) into a per-user folder.
+    """
+    # 1. imageio-ffmpeg (bundled static binary).
+    try:
+        log.append("attempting pip install imageio-ffmpeg (bundled static binary)")
+        pm.ensure_packages(["imageio-ffmpeg"])
+        import imageio_ffmpeg
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if _is_real_executable(bundled):
+            log.append(f"imageio-ffmpeg provided: {bundled}")
+            os.environ["PATH"] = str(Path(bundled).parent) + os.pathsep + os.environ.get("PATH", "")
+            return str(Path(bundled).resolve())
+        log.append("imageio-ffmpeg returned a non-executable path")
+    except Exception as exc:  # noqa: BLE001 - install attempts are best-effort
+        log.append(f"imageio-ffmpeg install failed: {exc}")
+
+    # 2. Direct static-build download.
+    return _download_static_ffmpeg(log)
+
+
+def _resolve_ffmpeg() -> Dict[str, Any]:
+    """
+    Returns the cached FFmpeg resolution state:
+    ``{"path": Optional[str], "note": str}``. Probes disk; if absent, attempts
+    auto-install ONCE (guarded by a module lock) so concurrent requests do not
+    each trigger an install.
+    """
+    with _FFMPEG_RESOLVE_LOCK:
+        if _FFMPEG_STATE["resolved"]:
+            return _FFMPEG_STATE
+
+        log: List[str] = []
+        found = _find_real_ffmpeg_on_disk()
+        note = ""
+        if found:
+            note = f"FFmpeg found: {found}"
+        else:
+            log.append("no real FFmpeg on PATH or standard install locations")
+            installed = _attempt_ffmpeg_install(log)
+            if installed:
+                found = installed
+                note = f"Auto-installed FFmpeg: {found}"
+            else:
+                note = "FFmpeg is NOT available; auto-install failed. " + " | ".join(log)
+
+        _FFMPEG_STATE["resolved"] = True
+        _FFMPEG_STATE["path"] = found
+        _FFMPEG_STATE["note"] = note
+        if found:
+            ASCIIColors.green(f"[whisper-server] {note}")
+        else:
+            ASCIIColors.warning(f"[whisper-server] {note}")
+        return _FFMPEG_STATE
+
+
+def _decode_audio_with_fallback(audio_path: str) -> "np.ndarray":
+    """
+    Load audio into a float32 mono waveform at 16 kHz for Whisper.
+
+    Order of attempts:
+      1. ``whisper.load_audio`` (FFmpeg-based) — best format coverage.
+      2. ``soundfile`` (libsndfile) — no external binary for WAV/FLAC/OGG;
+         resampled to 16 kHz if needed.
+    On total failure, raises ``RuntimeError`` naming the FILE and the attempts.
+    """
+    _ensure_transcription_stack()
+    attempts: List[str] = []
+
+    # Attempt 1: whisper (needs FFmpeg for compressed formats).
+    try:
+        return whisper.load_audio(audio_path)
+    except Exception as exc:  # noqa: BLE001 - collected for the final error
+        attempts.append(f"whisper.load_audio (FFmpeg): {exc}")
+
+    # Attempt 2: soundfile fallback (WAV/FLAC/OGG, no external binary needed).
+    try:
+        import soundfile as sf
+        data, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        target_sr = whisper.audio.SAMPLE_RATE  # 16000
+        if sr != target_sr:
+            # Lightweight linear resample (adequate for speech).
+            duration = len(data) / float(sr)
+            n_out = max(1, int(round(duration * target_sr)))
+            x_old = np.linspace(0.0, duration, num=len(data), endpoint=False)
+            x_new = np.linspace(0.0, duration, num=n_out, endpoint=False)
+            data = np.interp(x_new, x_old, data).astype(np.float32)
+        attempts.append("soundfile fallback: OK")
+        ASCIIColors.info(f"[whisper-server] Decoded '{Path(audio_path).name}' via soundfile fallback.")
+        return data.astype(np.float32)
+    except Exception as exc:  # noqa: BLE001
+        attempts.append(f"soundfile fallback: {exc}")
+
+    detail = " | ".join(attempts)
+    raise RuntimeError(
+        f"Could not decode audio. Audio file: {audio_path}. "
+        f"FFmpeg status: {_FFMPEG_STATE.get('note', 'unknown')}. "
+        f"Attempts -> {detail}. "
+        f"Install FFmpeg (e.g. `winget install Gyan.FFmpeg` or `pip install imageio-ffmpeg`) "
+        f"and retry, or convert the file to 16 kHz mono WAV first."
+    )
 
 
 class TranscriptionRequest(BaseModel):
@@ -418,7 +1001,7 @@ class ModelManager:
 
         for job in batch:
             try:
-                audio = whisper.load_audio(job.audio_path)
+                audio = _decode_audio_with_fallback(job.audio_path)
                 duration = len(audio) / whisper.audio.SAMPLE_RATE
                 if duration <= 30.0:
                     short_jobs.append((job, audio))
@@ -462,7 +1045,16 @@ class ModelManager:
 
                         for idx, (job, _) in enumerate(group):
                             if not job.future.done():
-                                job.future.set_result(decoded_results[idx].text.strip())
+                                decoded = decoded_results[idx]
+                                text = decoded.text.strip()
+                                job.future.set_result({
+                                    "text": text,
+                                    "segments": [{
+                                        "start": 0.0,
+                                        "end": 0.0,
+                                        "text": text,
+                                    }] if text else [],
+                                })
                         ASCIIColors.green(f"Batched transcription complete for {len(group)} short audio jobs.")
                     except Exception as batch_err:
                         ASCIIColors.warning(f"Batch decoding failed ({batch_err}), falling back to individual transcription.")
@@ -477,7 +1069,7 @@ class ModelManager:
     def _transcribe_single_with_recovery(self, job: TranscriptionJob):
         try:
             result = self.model.transcribe(str(job.audio_path), **job.transcribe_args)
-            job.future.set_result(result.get("text", "").strip())
+            job.future.set_result(result)
         except Exception as e:
             err_lower = str(e).lower()
             is_memory_error = (
@@ -503,7 +1095,7 @@ class ModelManager:
                 try:
                     job.transcribe_args["fp16"] = False
                     result = self.model.transcribe(str(job.audio_path), **job.transcribe_args)
-                    job.future.set_result(result.get("text", "").strip())
+                    job.future.set_result(result)
                 except Exception as retry_err:
                     job.future.set_exception(retry_err)
             else:
@@ -607,6 +1199,10 @@ def status(authorization: Optional[str] = Header(None), x_server_token: Optional
     return {
         "status": "running",
         "model_ready": ready,
+        "ffmpeg_binary": _FFMPEG_REPORT.get("binary"),
+        "ffmpeg_install_attempted": _FFMPEG_REPORT.get("install_attempted"),
+        "ffmpeg_install_error": _FFMPEG_REPORT.get("install_error"),
+        "ffmpeg_fallback_available": _FFMPEG_REPORT.get("fallback_available"),
         "warm": bool(state and state.registry.get_active_managers()),
         "model_error": (
             str(_TRANSCRIPTION_INSTALL_ERROR)
@@ -616,7 +1212,10 @@ def status(authorization: Optional[str] = Header(None), x_server_token: Optional
         "provisioning": not _TRANSCRIPTION_READY.is_set(),
         "batch_window": state.batch_window if state else 0.02,
         "max_batch_size": state.max_batch_size if state else 8,
-        "active_models": [m.loaded_model_name for m in state.registry.get_active_managers() if m.is_loaded()] if state else []
+        "active_models": [m.loaded_model_name for m in state.registry.get_active_managers() if m.is_loaded()] if state else [],
+        "ffmpeg_available": bool(_FFMPEG_STATE.get("path")),
+        "ffmpeg_path": _FFMPEG_STATE.get("path"),
+        "ffmpeg_note": _FFMPEG_STATE.get("note"),
     }
 
 
@@ -696,6 +1295,21 @@ async def transcribe(
         finally:
             temp_file.close()
 
+        # 🎬 Pre-flight: ensure a working FFmpeg (or a usable fallback) before
+        # queueing. Fails fast with an actionable, path-bearing message instead
+        # of a cryptic WinError 2 deep inside the worker.
+        _ensure_ffmpeg()
+        needs_ffmpeg = safe_suffix.lower() not in (".wav",)
+        if needs_ffmpeg and not _FFMPEG_REPORT.get("binary"):
+            if not _FFMPEG_REPORT.get("fallback_available"):
+                raise HTTPException(
+                    status_code=503,
+                    detail=_ffmpeg_unavailable_message(temp_file.name),
+                )
+            ASCIIColors.warning(
+                f"[ffmpeg] Missing FFmpeg; using soundfile fallback for '{temp_file.name}'."
+            )
+
         transcribe_args = {
             "language": request.language,
             "task": request.task,
@@ -713,20 +1327,55 @@ async def transcribe(
             transcribe_args=transcribe_args
         )
         manager.queue.put(job)
-        text = future.result(timeout=600)
-        return {"text": text}
+        result = future.result(timeout=600)
+
+        # Build a timestamped segment list from Whisper's segments, with a
+        # text-only fallback when the model returned no structured segments
+        # (e.g. batched short-audio jobs still return a synthetic segment).
+        raw_segments = result.get("segments") if isinstance(result, dict) else None
+        segments: List[Dict[str, Any]] = []
+        if raw_segments:
+            for seg in raw_segments:
+                seg_text = str(seg.get("text", "")).strip()
+                if not seg_text:
+                    continue
+                segments.append({
+                    "start": float(seg.get("start", 0.0)),
+                    "end": float(seg.get("end", 0.0)),
+                    "text": seg_text,
+                })
+        text = (result.get("text", "") if isinstance(result, dict) else str(result)) or ""
+        if not segments and text.strip():
+            segments = [{"start": 0.0, "end": 0.0, "text": text.strip()}]
+        return {"text": text.strip(), "segments": segments}
     except HTTPException:
         raise
     except Exception as e:
         trace_exception(e)
         error_text = str(e)
-        friendly = f"Whisper transcription failed: {error_text}"
         lowered = error_text.lower()
-        if "ffmpeg" in lowered:
-            friendly += " | Ensure FFmpeg is installed and accessible."
-        elif "out of memory" in lowered or "cuda" in lowered:
-            friendly += " | GPU memory limit exceeded. Try a smaller model size or CPU execution."
-        raise HTTPException(status_code=500, detail=friendly)
+        audio_desc = temp_file.name if temp_file is not None else "<received audio>"
+        if any(tok in lowered for tok in (
+            "winerror 2", "cannot find the file", "no such file", "errno 2",
+            "ffmpeg", "decode failed",
+        )):
+            detail = (
+                f"Whisper transcription failed for '{audio_desc}': {error_text} | "
+                + _ffmpeg_unavailable_message(audio_desc)
+            )
+            raise HTTPException(status_code=503, detail=detail)
+        if "out of memory" in lowered or "cuda" in lowered:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Whisper transcription failed for '{audio_desc}': {error_text} | "
+                    "GPU memory limit exceeded. Try a smaller model size or CPU execution."
+                ),
+            )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Whisper transcription failed for '{audio_desc}': {error_text}",
+        )
     finally:
         if temp_file is not None:
             Path(temp_file.name).unlink(missing_ok=True)
@@ -878,8 +1527,8 @@ async def transcribe_diarize(
                 "text": f"[{speaker}]: {text}" if text else ""
             }
 
-        # 2. Load audio waveform for segment slicing
-        full_audio = whisper.load_audio(temp_file.name)
+        # 2. Load audio waveform for segment slicing (FFmpeg + soundfile fallback)
+        full_audio = _decode_audio_with_fallback(temp_file.name)
         sr = whisper.audio.SAMPLE_RATE
 
         # 3. Extract acoustic speaker embeddings for reference voice samples if provided
@@ -897,7 +1546,7 @@ async def transcribe_diarize(
                         sf.close()
                     voice_sample_files.append(sf.name)
 
-                    sample_audio = whisper.load_audio(sf.name)
+                    sample_audio = _decode_audio_with_fallback(sf.name)
                     if len(sample_audio) > 0:
                         ref_emb = _extract_audio_embedding(manager.model, sample_audio, manager.device)
                         reference_embeddings[speaker_name] = ref_emb
@@ -1059,6 +1708,25 @@ if __name__ == "__main__":
         name="whisper-stack-install",
         daemon=True,
     ).start()
+
+    # 🎬 Bootstrap FFmpeg in the background too, and report the outcome so the
+    # operator always knows whether decoding will work and why/why not.
+    def _ffmpeg_bootstrap():
+        _ensure_ffmpeg()
+        rep = _FFMPEG_REPORT
+        if rep.get("binary"):
+            ASCIIColors.green(f"[ffmpeg] Using FFmpeg binary: {rep['binary']}")
+        else:
+            msg = "[ffmpeg] No working FFmpeg found."
+            if rep.get("install_attempted"):
+                msg += f" Auto-install failed: {rep.get('install_error') or 'unknown'}"
+            if rep.get("fallback_available"):
+                msg += " Pure-Python soundfile fallback is available for WAV inputs."
+            else:
+                msg += " No fallback available; compressed audio will be rejected."
+            ASCIIColors.warning(msg)
+
+    threading.Thread(target=_ffmpeg_bootstrap, name="ffmpeg-bootstrap", daemon=True).start()
 
     import uvicorn
     parser = argparse.ArgumentParser(description="Whisper STT Shared Daemon Server")

@@ -68,7 +68,7 @@ import uuid
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 
 from ascii_colors import ASCIIColors
 
@@ -76,7 +76,10 @@ from .lollms_artefact import ArtefactType, make_image_id, ArtefactVisibility
 from .data_files import _parse_data_file
 
 if TYPE_CHECKING:
-    from lollms_discussion import LollmsDiscussion
+    try:
+        from lollms_discussion import LollmsDiscussion
+    except ImportError:
+        LollmsDiscussion = Any  # type: ignore
 
 # ── pipmaster integration for optional dependencies ─────────────────────────
 try:
@@ -498,7 +501,7 @@ def _extract_pdf_pages_as_images(
     except ImportError:
         _ensure_installed("pdf2image")
         try:
-            from pdf2image import convert_from_path
+            from pdf2image import convert_from_path  # type: ignore
             pil_pages = convert_from_path(str(path), dpi=dpi)
             pages = []
             for i, img in enumerate(pil_pages):
@@ -890,13 +893,60 @@ class FileImportMixin:
 
     def import_file(
         self,
-        path:        str | Path,
-        mode:        str  = IMPORT_MODE_TEXT_IMAGES,
-        title:       Optional[str] = None,
-        activate:    bool = True,
+        file_path: Union[str, Path],
+        title: Optional[str] = None,
+        active: bool = True,
+        parse_data_schema: bool = True,
+        transcribe_audio: bool = True,
+        stt_binding: Optional[Any] = None,
+        stt_binding_name: str = "whisper",
+        stt_model: Optional[str] = None,
+        language: Optional[str] = None,
+        timestamp: bool = False,
+        time_granularity: str = "seconds",
+        diarize: bool = False,
+        participants: Optional[List[str]] = None,
+        stt_progress_callback: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Import a file, forwarding optional audio-transcription options.
+
+        Non-audio files ignore the transcription kwargs entirely. Audio/media
+        files can be transcribed by passing ``transcribe_audio=True`` (default)
+        plus the output-shaping options documented on
+        :meth:`ArtefactManager.import_file`.
+        """
+        if not file_path:
+            raise ValueError("file_path is required.")
+        if not str(file_path).startswith(("http://", "https://")):
+            p = Path(file_path)
+            if not p.exists():
+                raise FileNotFoundError(f"File not found: {file_path}")
+        return self.artefact_manager.import_file(
+            file_path=file_path,
+            title=title,
+            active=active,
+            parse_data_schema=parse_data_schema,
+            transcribe_audio=transcribe_audio,
+            stt_binding=stt_binding,
+            stt_binding_name=stt_binding_name,
+            stt_model=stt_model,
+            language=language,
+            timestamp=timestamp,
+            time_granularity=time_granularity,
+            diarize=diarize,
+            participants=participants,
+            stt_progress_callback=stt_progress_callback,
+        )
+
+    def import_file(
+        self,
+        path: Union[str, Path],
+        mode: str = IMPORT_MODE_TEXT,
+        title: Optional[str] = None,
+        activate: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
         description: Optional[str] = None,
-        on_conflict: str  = "suffix",
+        on_conflict: str = "suffix",
     ) -> Dict[str, Any]:
         """
         Import a file into the artefact system.
@@ -1036,10 +1086,11 @@ class FileImportMixin:
                 # Compute the destination workspace root once (shared by both paths).
                 from .lollms_artefact import _is_ignored_path as _ign
                 _disc = self if hasattr(self, 'workspace_path') else getattr(self, '_discussion', None)
-                workspace_dir = Path(_disc.workspace_path) if _disc and _disc.workspace_path else Path("./data_workspace")
-                if not (_disc and _disc.workspace_path):
+                _ws_path = getattr(_disc, 'workspace_path', None) if _disc is not None else None
+                workspace_dir = Path(_ws_path) if _ws_path else Path("./data_workspace")
+                if not _ws_path:
                     try:
-                        from lollms_client.app.Discussion_UI.server import APP_WORKSPACE_DIR as awd
+                        from lollms_client.app.Discussion_UI.server import APP_WORKSPACE_DIR as awd  # type: ignore
                         if awd is not None:
                             workspace_dir = awd
                     except ImportError:

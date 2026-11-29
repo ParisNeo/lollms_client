@@ -38,83 +38,115 @@ class LollmsSTTBinding_Impl(LollmsSTTBinding):
         self.service_key=kwargs.get("service_key")
         self.verify_ssl_certificate=kwargs.get("verify_ssl_certificate")
 
-    def transcribe_audio(self, audio_source: Union[str, Path, bytes], model: Optional[str] = None, **kwargs) -> str:
+    def transcribe_audio(
+        self,
+        audio_source,
+        model=None,
+        progress_callback=None,
+        timestamp: bool = False,
+        time_granularity: str = "seconds",
+        **kwargs,
+    ) -> str:
         """
-        Transcribes audio using an assumed LOLLMS /audio2text endpoint.
-        Sends audio data as base64 encoded string.
+        Transcribe audio through the LOLLMS server STT endpoint.
+
+        Accepts a filesystem path, ``Path``, or raw ``bytes``. The audio is
+        base64-encoded and POSTed to ``{host}/transcribe_audio``. When
+        ``timestamp`` is requested, the server's structured ``segments`` (if
+        returned) are rendered via :func:`compose_transcript`; otherwise the
+        plain ``text`` field is returned.
 
         Args:
-            audio_source (Union[str, Path, bytes]): Path to the audio file or raw audio bytes.
-            model (Optional[str]): Specific STT model to use. If None, uses default from init.
-            **kwargs: Additional parameters (e.g., language hint - passed if provided).
+            audio_source: Path to the audio file or raw audio bytes.
+            model: STT model identifier (overrides the binding default).
+            progress_callback: Optional ``fn(fraction, info)`` progress reporter.
+            timestamp: Prefix each line with its ``[HH:MM:SS]`` offset.
+            time_granularity: ``"seconds"`` or ``"milliseconds"``.
+            **kwargs: Forwarded extras (e.g. ``language``).
 
         Returns:
-            str: The transcribed text.
-
-        Raises:
-            FileNotFoundError: If the audio file does not exist.
-            Exception: If the request fails or transcription fails on the server.
+            The transcribed text, formatted per the requested toggles.
         """
-        endpoint = f"{self.host_address}/audio2text" # Assumed endpoint
-        model_to_use = model if model else self.model_name
+        from lollms_client.lollms_stt_binding import compose_transcript
+
+        if not self.host_address:
+            raise ValueError(
+                "The lollms STT binding requires a 'host_address' (server URL)."
+            )
+
+        if progress_callback:
+            try:
+                progress_callback(0.0, "Preparing audio...")
+            except Exception:
+                pass
+
+        if isinstance(audio_source, (str, Path)):
+            audio_path = Path(audio_source)
+            if not audio_path.exists():
+                raise FileNotFoundError(f"Audio file not found at: {audio_source}")
+            audio_bytes = audio_path.read_bytes()
+            filename_hint = audio_path.name
+        elif isinstance(audio_source, bytes):
+            audio_bytes = audio_source
+            filename_hint = kwargs.get("filename") or "audio.wav"
+        else:
+            raise ValueError("audio_source must be str, Path, or bytes")
+
+        payload = {
+            "audio_b64": base64.b64encode(audio_bytes).decode("utf-8"),
+            "model_name": model or self.model_name,
+            "language": kwargs.get("language"),
+            "filename": filename_hint,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.service_key:
+            headers["Authorization"] = f"Bearer {self.service_key}"
+
+        endpoint = f"{self.host_address.rstrip('/')}/transcribe_audio"
+        if progress_callback:
+            try:
+                progress_callback(0.5, "Transcribing on server...")
+            except Exception:
+                pass
 
         try:
-            if isinstance(audio_source, (str, Path)):
-                audio_file = Path(audio_source)
-                if not audio_file.exists():
-                    raise FileNotFoundError(f"Audio file not found at: {audio_source}")
-                # Read audio file and encode as base64
-                with open(audio_file, "rb") as f:
-                    audio_data = f.read()
-                filename = audio_file.name
-            elif isinstance(audio_source, bytes):
-                audio_data = audio_source
-                filename = "audio.wav" # Default filename for bytes
-            else:
-                raise ValueError("audio_source must be str, Path, or bytes")
-
-            audio_base64 = base64.b64encode(audio_data).decode('utf-8')
-
-            request_data = {
-                "audio_data": audio_base64,
-                "model": model_to_use,
-                "file_name": filename
-            }
-            # Add language hint if provided in kwargs
-            if "language" in kwargs:
-                 request_data["language"] = kwargs["language"]
-
-            # Filter out None values if server requires it
-            request_data = {k: v for k, v in request_data.items() if v is not None}
-
-            headers = {'Content-Type': 'application/json'}
-            if self.service_key:
-                headers['Authorization'] = f'Bearer {self.service_key}'
-
-            response = requests.post(endpoint, json=request_data, headers=headers, verify=self.verify_ssl_certificate)
+            response = requests.post(
+                endpoint, json=payload, headers=headers,
+                verify=self.verify_ssl_certificate if self.verify_ssl_certificate is not None else True,
+                timeout=3600,
+            )
             response.raise_for_status()
+            data = response.json()
+        except requests.exceptions.RequestException as exc:
+            trace_exception(exc)
+            raise RuntimeError(f"LOLLMS STT request failed: {exc}") from exc
 
-            response_json = response.json()
-            transcribed_text = response_json.get("text")
+        if progress_callback:
+            try:
+                progress_callback(1.0, "Done.")
+            except Exception:
+                pass
 
-            if transcribed_text is None:
-                 # Check for error message from server
-                 error_msg = response_json.get("error", "Server did not return transcribed text.")
-                 raise Exception(error_msg)
+        if isinstance(data, dict):
+            segments = data.get("segments")
+            if segments:
+                return compose_transcript(
+                    segments,
+                    timestamp=timestamp,
+                    granularity=time_granularity,
+                )
+            text = data.get("text", "")
+            return compose_transcript(
+                [{"start": 0.0, "end": 0.0, "text": text}],
+                timestamp=timestamp,
+                granularity=time_granularity,
+            )
+        return compose_transcript(
+            [{"start": 0.0, "end": 0.0, "text": str(data)}],
+            timestamp=timestamp,
+            granularity=time_granularity,
+        )
 
-            return transcribed_text
-
-        except FileNotFoundError as e:
-            raise e # Re-raise file not found
-        except requests.exceptions.RequestException as e:
-            trace_exception(e)
-            raise Exception(f"HTTP request failed: {e}") from e
-        except Exception as e:
-            trace_exception(e)
-            raise Exception(f"Audio transcription failed: {e}") from e
-
-
-    # ── Resource management contract ────────────────────────────────────────
     def is_local(self) -> bool:
         return False
 

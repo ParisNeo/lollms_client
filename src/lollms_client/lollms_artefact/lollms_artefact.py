@@ -388,6 +388,20 @@ _EXPLICIT_BINARY_EXTS = {
     ".mp4", ".avi", ".mov", ".webm", ".mkv",
 }
 
+# Audio formats that can be transcribed into a textual artefact. Kept separate
+# from the generic binary set because, unlike archives/images, audio can be turned
+# into human/LLM-readable text via an STT binding.
+_AUDIO_EXTS = {
+    ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".wma", ".aac",
+    ".oga", ".opus", ".aiff", ".aif", ".webm", ".mp4", ".mkv",
+}
+
+
+def is_audio_file(file_path: Union[str, Path]) -> bool:
+    """Checks whether a file path points to a supported audio/media file."""
+    if not file_path:
+        return False
+    return Path(file_path).suffix.lower() in _AUDIO_EXTS
 def is_binary_file(file_path: Union[str, Path]) -> bool:
     """Checks whether a file path points to a non-textual / binary file."""
     if not file_path:
@@ -825,9 +839,23 @@ class ArtefactManager:
             return f"{title}{ext}"
         return title
 
-    def _sync_to_disk_workspace(self, title: str, content: str, version: int, atype: str, language: Optional[str] = None, file_ext: Optional[str] = None, physical_data: Optional[bytes] = None, logical_content: Optional[str] = None, physical_path: Optional[str] = None, expected_file_size: Optional[int] = None, expected_file_mtime: Optional[float] = None):
+    def _sync_to_disk_workspace(
+        self,
+        title: str,
+        content: str,
+        version: int,
+        atype: str,
+        language: Optional[str] = None,
+        file_ext: Optional[str] = None,
+        physical_data: Optional[bytes] = None,
+        logical_content: Optional[str] = None,
+        physical_path: Optional[str] = None,
+        expected_file_size: Optional[int] = None,
+        expected_file_mtime: Optional[float] = None,
+        force_content_write: bool = False,
+    ):
         """
-        Git-like filesystem synchronization. 
+        Git-like filesystem synchronization.
         Writes the active file to the workspace root and archives a snapshot in .versions/
 
         ``expected_file_size`` / ``expected_file_mtime``: agentic-only hint. When
@@ -835,6 +863,16 @@ class ArtefactManager:
         the physical write is skipped (the file already holds that exact state).
         Genuine content generation never passes these, so its write path is
         untouched.
+
+        ``force_content_write``: when True, the ``content`` argument is treated
+        as the authoritative physical payload and is written to disk even when
+        the artefact is a FILE and no explicit ``physical_data`` bytes were
+        supplied. ``update(new_content=...)`` sets this so a real, textual
+        content update to an already-imported CSV/JSON/etc. is persisted —
+        without it, the FILE payload guard would keep the stale bytes and
+        silently drop the edit. Callers that only rewrite the ``.lam``
+        descriptor (``logical_content=...)``) leave this False and continue to
+        preserve the raw imported payload.
         """
         try:
             ws_root = self._get_workspace_root()
@@ -973,10 +1011,29 @@ class ArtefactManager:
                     ASCIIColors.error(f"[ArtefactManager] CRITICAL SAFETY BLOCK: Refusing to write raw Aider patch markers into active file '{filename}'.")
                     return
 
+            # ── FILE ARTEFACT PAYLOAD PROTECTION ──
+            # A FILE artefact's on-disk file holds its PAYLOAD; its `content`
+            # string is only a human/LLM-facing descriptor (e.g. a data schema).
+            # When the file already exists and the caller supplied NO new
+            # `physical_data` (physical_data is None), we must NEVER overwrite
+            # the real bytes with that descriptor. Without this guard an
+            # `update(bump_version=False)` on an imported CSV/DB/etc. would
+            # clobber the raw payload with the schema text. (Text artefacts are
+            # unaffected: their on-disk representation IS their content.)
+            preserve_existing_file_payload = (
+                atype == ArtefactType.FILE
+                and physical_data is None
+                and not force_content_write
+                and active_file_path.exists()
+            )
+
             if is_virtual_lam:
                 # If physical file already exists (even if 0 bytes), preserve it!
                 if active_file_path.exists():
                     wrote_physical = True
+            elif preserve_existing_file_payload:
+                # Keep the existing binary/raw payload untouched.
+                wrote_physical = True
             elif not wrote_physical and isinstance(content, str) and content:
                 # Protect non-textual files from being written with raw text strings
                 is_bin_dest = is_binary_file(active_file_path) or active_file_path.suffix.lower() in _EXPLICIT_BINARY_EXTS
@@ -1017,15 +1074,39 @@ class ArtefactManager:
             ASCIIColors.warning(f"Failed to sync artifact '{title}' to disk: {e}")
 
     def _save_all(self, artefacts: List[Dict]):
+        # ── SERIALIZATION GUARD ─────────────────────────────────────────
+        # `add()` surfaces raw `physical_data` (bytes) on the record it returns
+        # so callers can consume them immediately, but that record is also the
+        # very object we persist to the discussion metadata JSON. Raw bytes are
+        # not JSON-serializable; persisting them poisons the session (the write
+        # silently fails, the transaction is left dirty, and the NEXT update()
+        # sees a rolled-back state -> "Cannot update non-existent artefact").
+        # Strip the transient key here — the single write choke point — so the
+        # DB metadata never carries it. `_get_all_raw()` already strips it on
+        # read; this closes the write side.
+        # Build a persistence-safe view: strip the transient `physical_data`
+        # bytes WITHOUT mutating the caller's dicts (a returned record must
+        # still carry its bytes; `_get_all_raw` strips them on read).
+        has_physical = any(
+            isinstance(_art, dict) and "physical_data" in _art for _art in artefacts
+        )
+        to_persist = artefacts
+        if has_physical:
+            to_persist = [
+                {k: v for k, v in _art.items() if k != "physical_data"}
+                if isinstance(_art, dict) else _art
+                for _art in artefacts
+            ]
+
         current = (self._discussion.metadata or {}).get("_artefacts")
         # Fast-path: if the caller passes the exact list object already stored,
         # the JSON column will serialize identical bytes on commit — pure waste.
         # (Other callers guard their own write via an `if changed` check; this
         # protects the in-place-mutation path from accidental redundant commits.)
-        if current is artefacts and not getattr(self, "_bulk_sync_active", False):
+        if current is to_persist and not getattr(self, "_bulk_sync_active", False):
             return
         new_meta = (self._discussion.metadata or {}).copy()
-        new_meta["_artefacts"] = artefacts
+        new_meta["_artefacts"] = to_persist
         self._discussion.metadata = new_meta
         # Bulk-sync fast path: during a workspace enumeration we register many
         # files in one pass. Committing per file turns an N-file sync into N DB
@@ -1034,7 +1115,7 @@ class ArtefactManager:
         # (so every `_get_all_raw()` is O(1)) and defer the DB write to the
         # single caller-issued commit at the end of the pass.
         if getattr(self, "_bulk_sync_active", False):
-            object.__setattr__(self, "_bulk_raw_cache", artefacts)
+            object.__setattr__(self, "_bulk_raw_cache", to_persist)
             return
         if hasattr(self._discussion, "touch"):
             self._discussion.touch()
@@ -1154,10 +1235,17 @@ class ArtefactManager:
         artefacts = self._get_all_raw()
         now = datetime.utcnow().isoformat()
 
-        # Auto-bump version if this title already exists and caller left default
+        # Auto-bump version if this title already exists and caller left default.
+        # In AGENTIC mode versioning is disabled: re-registering the same title
+        # overwrites IN PLACE (version stays at the latest or 1) so the caller
+        # never accumulates phantom v2/v3 snapshots for a workspace that owns
+        # no .versions/ tree at all.
         existing_versions = [a.get('version', 1) for a in artefacts if a.get('title') == title]
         if existing_versions and version == 1 and not ephemeral:
-            version = max(existing_versions) + 1
+            if self._is_versioning_enabled():
+                version = max(existing_versions) + 1
+            else:
+                version = max(existing_versions)
 
         art_id = str(uuid.uuid4())
         record: Dict[str, Any] = {
@@ -1199,6 +1287,13 @@ class ArtefactManager:
 
         if extra_data:
             record.update(extra_data)
+
+        # Surface the raw bytes on the returned record so callers (e.g. data-mode
+        # imports) can consume them immediately without re-reading disk. Persisted
+        # records are unaffected: `_get_all_raw()` strips `physical_data` before it
+        # is ever written to the discussion metadata/JSON.
+        if physical_data is not None:
+            record["physical_data"] = physical_data
 
         artefacts.append(record)
         self._save_all(artefacts)
@@ -1312,8 +1407,12 @@ class ArtefactManager:
         media_types  = latest.get("image_media_types", [])
         version      = (int(latest.get("version", 1)) + 1) if bump_version else int(latest.get("version", 1))
 
-        if ephemeral:
+        if ephemeral or not bump_version:
             # In-place rewrite: mutate the latest record without a new version.
+            # `bump_version=False` must NOT route through add(): add() auto-bumps
+            # a title that already has versions whenever it receives version==1,
+            # which would create a phantom v2. Both `ephemeral` and a plain
+            # no-bump update share this in-place rewrite contract.
             artefacts = self._get_all_raw()
             for a in artefacts:
                 if a.get('id') == latest.get('id'):
@@ -1325,6 +1424,8 @@ class ArtefactManager:
                     a['updated_at'] = datetime.utcnow().isoformat()
                     if status is not None:
                         a['status'] = status
+                    if visibility is not None:
+                        a['visibility'] = visibility
             self._save_all(artefacts)
             updated = self.get(title)
             if updated is not None:
@@ -1334,10 +1435,35 @@ class ArtefactManager:
                     file_ext=latest.get("file_ext"), physical_data=physical_data,
                     logical_content=logical_content,
                     physical_path=latest.get("physical_path", title),
+                    force_content_write=(new_content is not None),
                 )
             return updated  # type: ignore[return-value]
 
-        return self.add(
+        # Defensive scrub: ``extra_data`` originates from callers who may pass
+        # the full record (e.g. ``artefacts.update(title=t, **some_record)``).
+        # Any key that is ALSO an explicit add() keyword would trigger
+        # ``TypeError: add() got multiple values for keyword argument '<name>'``
+        # and abort the update. Drop those keys here — the explicit values
+        # below already carry the authoritative state.
+        _EXPLICIT_ADD_KWARGS = {
+            "title", "artefact_type", "content", "images", "image_media_types",
+            "audios", "videos", "zip_content", "language", "url", "tags",
+            "version", "active", "file_ext", "physical_data", "logical_content",
+            "visibility", "status", "commit_message", "version_tags",
+            "physical_path", "ephemeral", "expected_file_size",
+            "expected_file_mtime",
+        }
+        safe_extra = {
+            k: v for k, v in extra_data.items() if k not in _EXPLICIT_ADD_KWARGS
+        }
+        # When the caller supplied an explicit ``new_content``, treat it as the
+        # authoritative physical payload for the rebuilt artefact — even for a
+        # FILE artefact without raw ``physical_data``. Without this hint a real
+        # textual edit to an already-imported CSV/JSON/XML would be silently
+        # dropped by the FILE-payload preservation guard in
+        # _sync_to_disk_workspace (leaving the stale bytes on disk).
+        force_write = new_content is not None
+        result = self.add(
             title             = target_title,
             artefact_type     = atype,
             content           = content,
@@ -1359,8 +1485,33 @@ class ArtefactManager:
             commit_message    = commit_message,
             version_tags      = version_tags,
             physical_path     = latest.get("physical_path", title),
-            **extra_data,
+            **safe_extra,
         )
+        # ``add()`` performed its own disk sync with force_content_write=False
+        # (its default), so a FILE artefact whose ``new_content`` was a textual
+        # update would still carry stale bytes. Re-sync now with the flag set
+        # so the real edit lands on disk. ``add()`` is idempotent for version
+        # bookkeeping — this second sync only touches the physical payload.
+        if force_write and result is not None:
+            try:
+                self._sync_to_disk_workspace(
+                    title=target_title,
+                    content=content,
+                    version=int(result.get("version", version)),
+                    atype=atype,
+                    language=language or latest.get("language"),
+                    file_ext=result.get("file_ext"),
+                    physical_data=physical_data,
+                    logical_content=result.get("logical_content"),
+                    physical_path=result.get("physical_path", target_title),
+                    force_content_write=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - sync is best-effort
+                ASCIIColors.warning(
+                    f"[ArtefactManager] Post-update forced content sync failed "
+                    f"for '{target_title}': {exc}"
+                )
+        return result
 
     def revert(self, title: str, target_version: Union[int, str]) -> Dict[str, Any]:
         latest = self.get(title)
@@ -1382,11 +1533,24 @@ class ArtefactManager:
         if target is None:
             raise ValueError(f"Version {target_version} of artefact '{title}' not found.")
         new_version = (latest.get('version', 1) + 1)
-        extra_keys = {k: v for k, v in target.items() if k not in [
-            "id", "title", "type", "version", "content", "images", "image_media_types",
-            "audios", "videos", "zip", "language", "url", "tags", "active",
-            "created_at", "updated_at"
-        ]}
+        # ``add()`` accepts every one of these as an explicit keyword argument.
+        # Forwarding them again via ``**extra_keys`` raises
+        # ``TypeError: add() got multiple values for keyword argument '<name>'``.
+        # The set below is exactly the union of add()'s named parameters and
+        # the fields that must be re-derived (physical_path, file_ext, …) so we
+        # never leak them into the **kwargs catch-all.
+        _ADD_NAMED_FIELDS = {
+            "id", "title", "type", "version", "content", "images",
+            "image_media_types", "audios", "videos", "zip", "language", "url",
+            "tags", "active", "artefact_type", "zip_content",
+            "physical_path", "physical_data", "logical_content", "file_ext",
+            "visibility", "status", "commit_message", "version_tags",
+            "content_source", "created_at", "updated_at", "ephemeral",
+            "expected_file_size", "expected_file_mtime",
+        }
+        extra_keys = {
+            k: v for k, v in target.items() if k not in _ADD_NAMED_FIELDS
+        }
         return self.add(
             title             = title,
             artefact_type     = target.get('type', ArtefactType.DOCUMENT),
@@ -3579,205 +3743,6 @@ class ArtefactManager:
                 images.append({"id": make_image_id(comp_title, idx), "data": img_b64, "media_type": mtype, "title": comp_title, "index": idx})
         return images
 
-    def export_artefact_bundle(self, title: str) -> Optional[Dict[str, Any]]:
-        main_art = self.get(title)
-        if not main_art:
-            return None
-
-        bundle = {
-            "version": 1,
-            "exported_at": datetime.utcnow().isoformat(),
-            "main_artefact": {k: v for k, v in main_art.items() if k != "id"},
-            "companion_artefacts": []
-        }
-
-        comp_title = f"{title}::images"
-        comp_art = self.get(comp_title)
-        if comp_art:
-            bundle["companion_artefacts"].append({k: v for k, v in comp_art.items() if k != "id"})
-        return bundle
-
-    def import_artefact_bundle(self, bundle: Dict[str, Any], activate: bool = True) -> Optional[Dict[str, Any]]:
-        if not isinstance(bundle, dict) or "main_artefact" not in bundle:
-            raise ValueError("Invalid artefact bundle format")
-
-        main_info = bundle["main_artefact"]
-        main_art = self.add(
-            title             = main_info["title"],
-            artefact_type     = main_info.get("type", ArtefactType.DOCUMENT),
-            content           = main_info.get("content", ""),
-            images            = main_info.get("images"),
-            image_media_types = main_info.get("image_media_types"),
-            audios            = main_info.get("audios"),
-            videos            = main_info.get("videos"),
-            zip_content       = main_info.get("zip"),
-            language          = main_info.get("language"),
-            url               = main_info.get("url"),
-            tags              = main_info.get("tags"),
-            active            = activate
-        )
-
-        for comp_info in bundle.get("companion_artefacts", []):
-            self.add(
-                title             = comp_info["title"],
-                artefact_type     = comp_info.get("type", ArtefactType.IMAGE),
-                content           = comp_info.get("content", ""),
-                images            = comp_info.get("images"),
-                image_media_types = comp_info.get("image_media_types"),
-                audios            = comp_info.get("audios"),
-                videos            = comp_info.get("videos"),
-                zip_content       = comp_info.get("zip"),
-                language          = comp_info.get("language"),
-                url               = comp_info.get("url"),
-                tags              = comp_info.get("tags"),
-                active            = activate
-            )
-        return main_art
-
-    def export_artefact(self, title: str) -> Optional[Dict[str, Any]]:
-        all_raw = self._get_all_raw()
-        versions = [a for a in all_raw if a.get('title') == title]
-        if not versions:
-            return None
-
-        def _safe_version_key(a):
-            try:
-                v = a.get('version', 1)
-                if isinstance(v, str):
-                    v = int(float(v.split('.')[0]))
-                return int(v)
-            except Exception:
-                return 1
-
-        sorted_versions = sorted(versions, key=_safe_version_key)
-        latest = sorted_versions[-1]
-
-        comp_versions = [a for a in all_raw if a.get('title') == f"{title}::images"]
-        sorted_comp_versions = sorted(comp_versions, key=_safe_version_key)
-
-        return {
-            "version": 1,
-            "title": title,
-            "type": latest.get("type", ArtefactType.DOCUMENT),
-            "versions": [{k: v for k, v in ver.items() if k != "id"} for ver in sorted_versions],
-            "companion_images_versions": [{k: v for k, v in ver.items() if k != "id"} for ver in sorted_comp_versions],
-            "exported_at": datetime.utcnow().isoformat()
-        }
-
-    def export_artefact_to_archive(self, title: str, output_path: Optional[Union[str, Path]] = None) -> Path:
-        all_versions = [a for a in self._get_all_raw() if a.get('title') == title]
-        if not all_versions:
-            raise ValueError(f"Cannot export non-existent artefact '{title}'.")
-
-        output_path = Path(output_path) if output_path else Path(f"{sanitize_artifact_filename(title)}.laa")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_dir_path = Path(temp_dir)
-            manifest = {
-                "artefact_title": title,
-                "exported_at": datetime.utcnow().isoformat(),
-                "versions": []
-            }
-
-            for art in all_versions:
-                v_num = art.get('version', 1)
-                version_entry = {k: v for k, v in art.items() if k not in ('content', 'images', 'physical_data')}
-
-                content_str = art.get('content', '')
-                if content_str:
-                    content_file = temp_dir_path / f"v{v_num}_content.txt"
-                    content_file.write_text(content_str, encoding="utf-8")
-                    version_entry["has_content_file"] = True
-
-                physical_data = art.get('physical_data')
-                if physical_data and isinstance(physical_data, bytes):
-                    phys_file = temp_dir_path / f"v{v_num}_physical.bin"
-                    phys_file.write_bytes(physical_data)
-                    version_entry["has_physical_file"] = True
-
-                images = art.get('images', [])
-                if images:
-                    version_entry["images"] = images
-                    version_entry["image_media_types"] = art.get('image_media_types', [])
-
-                manifest["versions"].append(version_entry)
-
-            (temp_dir_path / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")
-            shutil.make_archive(str(output_path.with_suffix('')), 'zip', temp_dir_path)
-
-            final_zip = output_path.with_suffix('.zip')
-            if final_zip.exists() and output_path != final_zip:
-                final_zip.rename(output_path)
-
-        ASCIIColors.success(f"[ArtefactManager] Exported '{title}' to {output_path}")
-        return output_path
-
-    def import_artefact_from_archive(self, laa_path: Union[str, Path], activate: bool = True) -> Optional[Dict[str, Any]]:
-        laa_path = Path(laa_path)
-        if not laa_path.exists():
-            raise FileNotFoundError(f"Artefact archive not found: {laa_path}")
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_dir_path = Path(temp_dir)
-            try:
-                with zipfile.ZipFile(laa_path, 'r') as zip_ref:
-                    zip_ref.extractall(temp_dir_path)
-            except zipfile.BadZipFile as e:
-                raise ValueError(f"Invalid .laa archive (corrupt or not a ZIP): {e}")
-
-            manifest_file = temp_dir_path / "manifest.json"
-            if not manifest_file.exists():
-                raise ValueError("Invalid .laa archive: manifest.json missing.")
-
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            title = manifest.get("artefact_title")
-            if not title:
-                raise ValueError("Invalid .laa archive: artefact_title missing in manifest.")
-
-            existing_arts = self._get_all_raw()
-            cleaned_raw = [a for a in existing_arts if a.get('title') != title]
-            self._save_all(cleaned_raw)
-
-            imported_versions = []
-            for v_entry in manifest.get("versions", []):
-                v_num = v_entry.get('version', 1)
-
-                content = ""
-                if v_entry.get("has_content_file"):
-                    content_file = temp_dir_path / f"v{v_num}_content.txt"
-                    if content_file.exists():
-                        content = content_file.read_text(encoding="utf-8")
-
-                physical_data = None
-                if v_entry.get("has_physical_file"):
-                    phys_file = temp_dir_path / f"v{v_num}_physical.bin"
-                    if phys_file.exists():
-                        physical_data = phys_file.read_bytes()
-
-                art_record = v_entry.copy()
-                art_record['content'] = content
-                if physical_data is not None:
-                    art_record['physical_data'] = physical_data
-                if 'has_content_file' in art_record: del art_record['has_content_file']
-                if 'has_physical_file' in art_record: del art_record['has_physical_file']
-
-                art_record['id'] = str(uuid.uuid4())
-                art_record['active'] = False
-
-                imported_versions.append(art_record)
-
-            all_raw = self._get_all_raw()
-            all_raw.extend(imported_versions)
-            self._save_all(all_raw)
-
-            if activate and imported_versions:
-                latest_version = max(imported_versions, key=lambda x: x.get('version', 1))
-                self.activate(title, latest_version.get('version', 1))
-
-            ASCIIColors.success(f"[ArtefactManager] Imported '{title}' from {laa_path}")
-            return self.get(title)
-
     def export_artefact_bundle(self, paths: List[Union[str, Path]], output_path: Optional[Union[str, Path]] = None, include_versions: bool = False) -> Path:
         if not paths:
             raise ValueError("Cannot export an empty bundle. Provide a list of file or folder paths.")
@@ -3922,13 +3887,181 @@ class ArtefactManager:
         ASCIIColors.success(f"[ArtefactManager] Imported {len(imported_artefacts)} artefact(s) from {lab_path}")
         return imported_artefacts
 
+    @staticmethod
+    def _resolve_stt_binding(
+        stt_binding: Optional[Any],
+        stt_binding_name: str,
+        stt_model: Optional[str],
+    ) -> Optional[Any]:
+        """Returns a usable STT binding, or ``None`` when none can be created.
+
+        Prefers an explicitly supplied binding. Otherwise lazily builds one via
+        ``LollmsSTTBindingManager``. Any failure (missing deps, unknown engine)
+        degrades gracefully to ``None`` so import can still succeed with a
+        descriptor instead of a transcript.
+        """
+        if stt_binding is not None:
+            return stt_binding
+        try:
+            from lollms_client.lollms_stt_binding import LollmsSTTBindingManager
+            manager = LollmsSTTBindingManager()
+            return manager.create_binding(
+                binding_name=stt_binding_name,
+                model_name=stt_model,
+            )
+        except Exception as exc:  # noqa: BLE001 - STT is optional
+            ASCIIColors.warning(
+                f"[ArtefactManager] Could not create STT binding "
+                f"'{stt_binding_name}': {exc}. Audio will be imported without "
+                "a transcript."
+            )
+            return None
+
+    def _import_audio_content(
+        self,
+        *,
+        path: Path,
+        title: str,
+        ext: str,
+        transcribe_audio: bool,
+        stt_binding: Optional[Any],
+        stt_binding_name: str,
+        stt_model: Optional[str],
+        language: Optional[str],
+        timestamp: bool,
+        time_granularity: str,
+        diarize: bool,
+        participants: Optional[List[str]],
+        stt_progress_callback: Optional[Any],
+    ) -> Tuple[str, Optional[str]]:
+        """Builds the (content, logical_content) pair for an audio artefact.
+
+        The physical audio bytes already live on disk (``physical_data``). This
+        returns a header describing the file plus, when transcription is enabled
+        and an STT engine is available, the rendered transcript. The transcript
+        is returned as ``logical_content`` so it is stored as the ``.lam`` twin
+        in discussion mode without ever being written over the binary payload.
+        """
+        try:
+            file_size = path.stat().st_size
+        except OSError:
+            file_size = 0
+
+        header = (
+            f"# Audio File: {title}\n"
+            f"- **Filename**: `{path.name}`\n"
+            f"- **Type**: {ext.upper().lstrip('.')} (Audio)\n"
+            f"- **Size**: {file_size:,} bytes\n"
+        )
+
+        if not transcribe_audio:
+            return (
+                header + "\n> Transcription is disabled for this import. "
+                "Use `<unlock_file>` or an STT tool to transcribe it.",
+                None,
+            )
+
+        binding = self._resolve_stt_binding(stt_binding, stt_binding_name, stt_model)
+        if binding is None:
+            return (
+                header + "\n> No STT engine is available to transcribe this audio. "
+                "Attach an STT binding or enable the 'whisper' engine to obtain text.",
+                None,
+            )
+
+        render_kwargs: Dict[str, Any] = {
+            "model": stt_model,
+            "progress_callback": stt_progress_callback,
+            "timestamp": timestamp,
+            "time_granularity": time_granularity,
+        }
+        if language:
+            render_kwargs["language"] = language
+
+        try:
+            if diarize:
+                transcript = binding.transcribe_diarized_text(
+                    str(path),
+                    participants=participants,
+                    **render_kwargs,
+                )
+            else:
+                transcript = binding.transcribe_audio(str(path), **render_kwargs)
+        except Exception as exc:  # noqa: BLE001 - transcription is best-effort
+            ASCIIColors.warning(
+                f"[ArtefactManager] Audio transcription failed for '{title}': {exc}"
+            )
+            return (
+                header + f"\n> Transcription failed: {exc}",
+                None,
+            )
+
+        transcript = (transcript or "").strip()
+        if not transcript:
+            return (header + "\n> The audio produced no recognizable speech.", None)
+
+        content = (
+            header
+            + "\n## Transcript\n\n"
+            + transcript
+        )
+        # The header+transcript is what the LLM reads; the raw transcript is the
+        # logical (.lam) descriptor stored in versioning mode.
+        return content, transcript
+
     def import_file(
         self,
         file_path: Union[str, Path],
         title: Optional[str] = None,
         active: bool = True,
-        parse_data_schema: bool = True
+        parse_data_schema: bool = True,
+        transcribe_audio: bool = True,
+        stt_binding: Optional[Any] = None,
+        stt_binding_name: str = "whisper",
+        stt_model: Optional[str] = None,
+        language: Optional[str] = None,
+        timestamp: bool = False,
+        time_granularity: str = "seconds",
+        diarize: bool = False,
+        participants: Optional[List[str]] = None,
+        stt_progress_callback: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        """Import a file on disk into the workspace as an artefact.
+
+        Audio/media files (see :data:`_AUDIO_EXTS`) are registered as ``FILE``
+        artefacts whose raw bytes live on disk, and — when ``transcribe_audio``
+        is enabled and an STT engine is available — are additionally transcribed
+        into readable text stored as the artefact's logical content. The output
+        formatting composes exactly like :meth:`transcribe_audio`:
+
+          - ``timestamp=False, diarize=False`` → one flowing paragraph (bulk).
+          - ``timestamp=True``                 → ``[HH:MM:SS] text`` per line.
+          - ``diarize=True``                   → ``<speaker>`` blocks.
+          - ``timestamp=True, diarize=True``   → speaker blocks with time prefixes.
+
+        Args:
+            file_path: Path to the file to import.
+            title: Optional artefact title (defaults to the filename).
+            active: Whether the artefact is active/visible.
+            parse_data_schema: For documents (PDF/DOCX/PPTX), extract text when
+                True; otherwise store a lightweight descriptor.
+            transcribe_audio: Transcribe audio/media files into text. Ignored
+                for non-audio files.
+            stt_binding: An already-constructed STT binding to use. When omitted,
+                the discussion client's active STT binding is used, else one is
+                lazily created via ``LollmsSTTBindingManager``.
+            stt_binding_name: STT engine to create when no binding is available.
+            stt_model: STT model name (engine default when None).
+            language: Spoken language hint passed to the STT engine.
+            timestamp: Prefix each transcript line with its time offset.
+            time_granularity: "seconds" or "milliseconds".
+            diarize: Split the transcript into speaker turns.
+            participants: Speaker names (for diarization), in order of appearance.
+            stt_progress_callback: Optional ``fn(fraction, info)`` progress reporter.
+
+        Returns:
+            The created (or updated) artefact record.
+        """
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
@@ -3937,20 +4070,6 @@ class ArtefactManager:
             title = path.name
 
         ext = path.suffix.lower()
-
-        if _is_ignored_path(f"{title}{ext}"):
-            ASCIIColors.info(f"[ArtefactManager] Skipped import of ignored path: '{title}{ext}'")
-            return {
-                "id": str(uuid.uuid4()),
-                "title": f"{title}{ext}",
-                "type": ArtefactType.FILE,
-                "version": 1,
-                "content": "",
-                "visibility": ArtefactVisibility.HIDDEN,
-                "status": ArtefactStatus.STABLE,
-                "active": False,
-                "skipped_ignored_path": True,
-            }
 
         if _is_ignored_path(f"{title}{ext}"):
             ASCIIColors.info(f"[ArtefactManager] Skipped import of ignored path: '{title}{ext}'")
@@ -3980,6 +4099,10 @@ class ArtefactManager:
             # is generated by the caller when needed. The DB itself is a binary
             # physical file (tools inspect it on disk).
             artefact_type = ArtefactType.FILE
+        elif ext in _AUDIO_EXTS:
+            # Audio/media: stored as-is (binary) on disk, optionally transcribed
+            # into readable text content below.
+            artefact_type = ArtefactType.FILE
 
         try:
             physical_data = path.read_bytes()
@@ -3987,6 +4110,7 @@ class ArtefactManager:
             physical_data = None
 
         content = ""
+        logical_content: Optional[str] = None
         if artefact_type == ArtefactType.FILE and ext in (".csv", ".tsv", ".xlsx", ".xls", ".db", ".sqlite", ".sqlite3", ".sqlconn", ".ttl", ".rdf", ".parquet"):
             # Data file → stored as-is as a plain FILE artefact. The raw bytes
             # already live on disk (physical_data); the human/LLM-facing
@@ -4068,6 +4192,22 @@ class ArtefactManager:
                     content = f"[ERROR: Missing library to parse '{ext}' file '{title}'. Error: {ie}. Install 'python-docx' or 'python-pptx']"
                 except Exception as e:
                     content = f"[ERROR: Failed to parse '{ext}' file '{title}': {e}]"
+        elif ext in _AUDIO_EXTS:
+            content, logical_content = self._import_audio_content(
+                path=path,
+                title=title,
+                ext=ext,
+                transcribe_audio=transcribe_audio,
+                stt_binding=stt_binding,
+                stt_binding_name=stt_binding_name,
+                stt_model=stt_model,
+                language=language,
+                timestamp=timestamp,
+                time_granularity=time_granularity,
+                diarize=diarize,
+                participants=participants,
+                stt_progress_callback=stt_progress_callback,
+            )
         elif artefact_type in (ArtefactType.CODE, ArtefactType.DOCUMENT):
             try:
                 content = path.read_text(encoding="utf-8", errors="ignore")
@@ -4080,14 +4220,86 @@ class ArtefactManager:
             artefact_type=artefact_type,
             content=content,
             language=ext.replace(".", "") if artefact_type == ArtefactType.CODE else None,
-            active=active,
             file_ext=ext,
-            physical_data=physical_data
+            physical_data=physical_data,
+            logical_content=logical_content,
         )
 
         if self._discussion:
             self._discussion.commit()
         return art
+
+    def export_artefact(self, title: str, include_companion_images: bool = True) -> Dict[str, Any]:
+        """Serialise every version of ``title`` into a portable dict.
+
+        Shape (matches ``import_artefact``'s expected format)::
+
+            {
+                "title": str,
+                "versions": [ {full version record per version, without physical_data}, ... ],
+                "companion_images_versions": [ {version record(s) of "<title>::images"}, ... ],
+            }
+
+        The returned dict is JSON-safe: raw ``physical_data`` bytes are stripped
+        (the export surface carries metadata + textual content). Use
+        ``export_artefact_to_archive`` when raw bytes must be preserved.
+        """
+        if not title:
+            raise ValueError("export_artefact requires a non-empty title.")
+        version_records = [a for a in self._get_all_raw() if a.get("title") == title]
+        if not version_records:
+            raise ValueError(f"Artefact '{title}' has no versions to export.")
+
+        # Strip impossible-to-serialise transient fields.
+        def _clean(rec: Dict[str, Any]) -> Dict[str, Any]:
+            return {k: v for k, v in rec.items() if k != "physical_data"}
+
+        payload: Dict[str, Any] = {
+            "title": title,
+            "versions": [_clean(r) for r in
+                         sorted(version_records, key=lambda r: r.get("version", 0))],
+        }
+        if include_companion_images:
+            comp = [a for a in self._get_all_raw() if a.get("title") == f"{title}::images"]
+            if comp:
+                payload["companion_images_versions"] = [_clean(r) for r in
+                                                       sorted(comp, key=lambda r: r.get("version", 0))]
+        return payload
+
+    def export_artefact_to_archive(
+        self, title: str, output_path: Optional[Union[str, Path]] = None,
+        include_companion_images: bool = True,
+    ) -> Path:
+        """Write a single artefact (all versions + physical bytes) to a ``.lab`` zip.
+
+        Companion of :meth:`import_artefact_bundle`. Each version's physical
+        bytes (when present in the ``.versions/`` tree) are captured alongside a
+        ``manifest.json`` that mirrors :meth:`export_artefact`.
+        """
+        if not title:
+            raise ValueError("export_artefact_to_archive requires a non-empty title.")
+        payload = self.export_artefact(title, include_companion_images=include_companion_images)
+        versions_root = self._get_versions_root()
+        clean_path = self._sanitize_path_segments(title)
+        art_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, clean_path))
+
+        out = Path(output_path) if output_path else Path(
+            f"artefact_{re.sub(r'[^A-Za-z0-9_.-]+', '_', title)}_{uuid.uuid4().hex[:6]}.lab"
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(payload, ensure_ascii=False, indent=2))
+            version_dir = versions_root / art_id
+            if version_dir.exists():
+                for f in version_dir.iterdir():
+                    if f.is_file():
+                        zf.write(f, f"_versions/{f.name}")
+        ASCIIColors.success(
+            f"[ArtefactManager] Exported '{title}' "
+            f"({len(payload.get('versions', []))} version(s)) to {out}"
+        )
+        return out
 
     def import_artefact(self, artefact_data: Dict[str, Any], activate: bool = True) -> Optional[Dict[str, Any]]:
         if not isinstance(artefact_data, dict) or "versions" not in artefact_data:
@@ -4126,60 +4338,3 @@ class ArtefactManager:
         return self.get(title)
 
 
-def _residual_artefact_scrub(text: str) -> str:
-    """Remove any residual or truncated artefact tag fragments from surface text.
-
-    Handles three leak shapes:
-      - Complete closers:  ``</artefact>`` / ``</artifact>``
-      - Truncated closers: ``</artefact`` at end-of-buffer (no closing ``>``)
-      - Stray openers:     ``<artefact ...>`` with no matching closer
-    Idempotent.
-    """
-    if not text:
-        return text
-    text = _ARTEFACT_RESIDUAL_CLOSER_RE.sub('', text)
-    text = _ARTEFACT_RESIDUAL_TRUNC_RE.sub('', text)
-    if not re.search(r'</art[ei]fact\b', text, flags=re.IGNORECASE):
-        text = _ARTEFACT_RESIDUAL_OPENER_RE.sub('', text)
-    return text
-
-
-def format_user_view(text: str) -> str:
-    """Final surface sanitiser for text shipped to the user.
-
-    Strips any residual artefact tag fragments left behind by a streaming
-    split, a truncated closing tag, or a scratchpad body that contained the
-    literal text ``</artefact``. Idempotent.
-    """
-    if not text:
-        return text
-    return _residual_artefact_scrub(text)
-
-
-def _residual_artefact_scrub(text: str) -> str:
-    """Remove any residual or truncated artefact tag fragments from surface text.
-
-    Handles three leak shapes:
-      - Complete closers:  ``</artefact>`` / ``</artifact>``
-      - Truncated closers: ``</artefact`` at end-of-buffer (no closing ``>``)
-      - Stray openers:     ``<artefact ...>`` with no matching closer
-    """
-    if not text:
-        return text
-    text = _ARTEFACT_RESIDUAL_CLOSER_RE.sub('', text)
-    text = _ARTEFACT_RESIDUAL_TRUNC_RE.sub('', text)
-    if not re.search(r'</art[ei]fact\b', text, flags=re.IGNORECASE):
-        text = _ARTEFACT_RESIDUAL_OPENER_RE.sub('', text)
-    return text
-
-
-def format_user_view(text: str) -> str:
-    """Final surface sanitiser for text shipped to the user.
-
-    Strips any residual artefact tag fragments left behind by a streaming
-    split, a truncated closing tag, or a scratchpad body that contained the
-    literal text ``</artefact``. Idempotent.
-    """
-    if not text:
-        return text
-    return _residual_artefact_scrub(text)

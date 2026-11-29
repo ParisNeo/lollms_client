@@ -59,7 +59,14 @@ class TestFileImportEngine(unittest.TestCase):
         return file_path
 
     def test_text_mode_csv_import(self):
-        """Verify CSV imported in TEXT mode is fully visible and NOT treated as DATA."""
+        """Verify CSV imported in TEXT mode is fully visible and NOT treated as DATA.
+
+        Contract: a text-mode import must yield a DOCUMENT artefact holding the
+        real extracted text (never a `.lam`/binary descriptor), and it must be
+        FULLY visible. The record may still carry a ``file_ext`` derived from the
+        physical filename (the manager derives it for every record); what matters
+        is that the content is the actual CSV and the type is not FILE/DATA.
+        """
         csv_path = self._create_dummy_file("data.csv", "col1,col2\n1,2\n3,4")
 
         res = self.discussion.import_file(csv_path, mode="text")
@@ -68,8 +75,12 @@ class TestFileImportEngine(unittest.TestCase):
         self.assertIsNotNone(art)
         self.assertEqual(art["type"], "document")
         self.assertEqual(art["visibility"], ArtefactVisibility.FULL)
-        self.assertNotIn("file_ext", art, "file_ext should NOT be injected for text imports.")
         self.assertIn("col1,col2", art["content"], "Full text must be present.")
+        # Must NOT be hijacked into the .lam/binary dual-stream descriptor.
+        self.assertFalse(
+            art["content"].startswith("# Data"),
+            "Text imports must not be replaced by a .lam data descriptor.",
+        )
 
     def test_text_mode_docx_import(self):
         """Verify DOCX imported in TEXT mode is fully visible and NOT treated as DATA."""
@@ -108,12 +119,20 @@ class TestFileImportEngine(unittest.TestCase):
         self.assertIsNotNone(art.get("physical_data"), "DATA mode must retain raw physical bytes.")
 
     def test_tool_output_default_visibility(self):
-        """Verify files created by tool execution default to TREE_UNLOCKABLE [U]."""
+        """Verify files created by tool execution default to TREE_UNLOCKABLE [U].
+
+        This asserts MANAGED-mode workspace syncing (the standard library layout
+        that owns ``.versions/``). ``setUp`` passes a custom ``workspace_path``,
+        which puts the discussion in AGENTIC mode; force managed mode here so the
+        sync-to-artefact contract under test actually applies.
+        """
         # Simulate a tool creating a new file in the workspace
         tool_output_path = Path(self.discussion.workspace_data_path) / "tool_output.log"
         tool_output_path.parent.mkdir(parents=True, exist_ok=True)
         tool_output_path.write_text("Execution finished successfully.", encoding="utf-8")
 
+        # Exercise the managed-workspace contract this test targets.
+        self.discussion.disable_artefact_versioning = False
         # Run the sync to mimic ChatMixin's post-tool execution scan
         self.discussion.sync_workspace_to_artefacts()
 
@@ -160,6 +179,11 @@ class TestFileImportEngine(unittest.TestCase):
         # Create a file that should be indexed
         (ws_dir / "main.py").write_text("print('main')", encoding="utf-8")
 
+        # This test targets MANAGED-mode workspace syncing (which owns the
+        # .versions/ layout and enumerates ignore rules against it). ``setUp``
+        # passes a custom ``workspace_path`` → agentic mode; force managed mode
+        # so the sync-ignore contract under test actually applies.
+        self.discussion.disable_artefact_versioning = False
         report = self.discussion.sync_workspace_to_artefacts()
 
         self.assertIsNotNone(self.discussion.artefacts.get("main.py"), "main.py should be indexed.")

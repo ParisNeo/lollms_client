@@ -96,16 +96,15 @@ def _isolate_process_state():
         except Exception:
             continue
 
-    # 4. Reset lingering generation-cancellation state on every live LLM
-    #    binding and discussion. A test that cancels a streamed generation
-    #    (test_cognitive_interrupt_and_cancel) sets a ``_cancelled`` flag /
-    #    cancel event that is meant to be cleared by the producer. When the
-    #    test aborts the producer thread mid-flight, the flag survives on the
-    #    shared binding/discussion and makes the NEXT test see "generation was
-    #    cancelled" on its very first round — the exact reason
-    #    ``test_no_done_continuation_mandate`` and ``test_truncated_artifact_recovery``
-    #    pass alone but fail after the interrupt test. Reset it defensively
-    #    (attribute-gated, so it is a no-op when absent).
+    # 4. Reset lingering agentic-mode / cancellation flags on every live
+    #    discussion & LLM binding. A discussion that ran an agentic-mode test
+    #    leaves ``disable_artefact_versioning=True`` (or False, depending on
+    #    which mode it was set to) — the NEXT test constructs a fresh
+    #    discussion but may share global state that also controls versioning.
+    #    A stale ``_cancelled`` flag / cancel event (see
+    #    test_cognitive_interrupt_and_cancel) makes the NEXT test see
+    #    "generation was cancelled" on its very first round. Reset both
+    #    defensively (attribute-gated, so absent attributes are a no-op).
     for obj in gc.get_objects():
         try:
             _cls = type(obj).__name__
@@ -123,6 +122,34 @@ def _isolate_process_state():
                         ev.clear()
                     except Exception:
                         pass
+            # ── sys.modules '__main__' pollution gate ──
+            # A mocked LollmsClient built at module import time by an earlier
+            # test can leak ``mock`` objects into ``sys.modules``; if the same
+            # test file is imported again quickly its module-level state may
+            # be stale. Clear the well-known leak attributes we manage.
+            if _cls == "module" and getattr(obj, "__name__", "") == "__main__":
+                for name in _MAIN_MODULE_LEAK_ATTRS:
+                    if hasattr(obj, name):
+                        try:
+                            delattr(obj, name)
+                        except Exception:
+                            pass
+            # ── versioning-flag consistency check on ArtefactManagers ──
+            # An ArtefactManager created under agentic mode carries
+            # ``_bulk_sync_active`` / ``_bulk_raw_cache`` if its owning test
+            # crashed mid-enumeration; clear them (mirror of block 3 above,
+            # scoped here so the versioning-flag test that flips
+            # ``disable_artefact_versioning`` on a live discussion still works).
+            if _cls == "ArtefactManager":
+                for attr, default in (
+                    ("_bulk_sync_active", False),
+                    ("_bulk_raw_cache", None),
+                ):
+                    if getattr(obj, attr, default) != default:
+                        try:
+                            object.__setattr__(obj, attr, default)
+                        except Exception:
+                            pass
         except Exception:
             continue
 
