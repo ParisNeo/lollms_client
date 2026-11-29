@@ -785,10 +785,6 @@ class ArtefactManager:
         return migrated
 
     def _get_filename_with_ext(self, title: str, atype: str, language: Optional[str] = None, file_ext: Optional[str] = None) -> str:
-        # If file_ext is explicitly an empty string, honor it immediately.
-        if file_ext == "":
-            return title
-
         p_name = Path(title).name
         # Dotfiles (e.g. .gitignore, .env, .dockerignore) are complete filenames and must never have extensions appended
         if p_name.startswith("."):
@@ -1405,14 +1401,24 @@ class ArtefactManager:
         content      = new_content if new_content is not None else latest.get("content", "")
         images       = new_images if new_images is not None else latest.get("images", [])
         media_types  = latest.get("image_media_types", [])
-        version      = (int(latest.get("version", 1)) + 1) if bump_version else int(latest.get("version", 1))
+        # The logical VERSION COUNTER (the integer stored on the record) is
+        # independent from physical .versions/ disk snapshots. bump_version=True
+        # is an explicit caller intent to revise the artefact, so the counter
+        # must advance in BOTH discussion and agentic modes — otherwise an
+        # `update()` in an external workspace (versioning disabled on disk)
+        # silently pins the record at v1 and breaks logical-revision contracts
+        # (e.g. `add` v1 -> `update` must yield v2). Physical snapshot writes
+        # remain gated on `_is_versioning_enabled()` inside the disk-sync path.
+        bump_effective = bump_version
+        version        = (int(latest.get("version", 1)) + 1) if bump_effective else int(latest.get("version", 1))
 
-        if ephemeral or not bump_version:
+        if ephemeral or not bump_effective:
             # In-place rewrite: mutate the latest record without a new version.
-            # `bump_version=False` must NOT route through add(): add() auto-bumps
-            # a title that already has versions whenever it receives version==1,
-            # which would create a phantom v2. Both `ephemeral` and a plain
-            # no-bump update share this in-place rewrite contract.
+            # This branch fires when EITHER the caller requested no bump
+            # (`bump_version=False`) OR versioning is globally disabled (agentic
+            # mode). In both cases we must NOT route through add(): add()'s
+            # auto-bump (and its version==1 rewrites) could otherwise create a
+            # phantom v2 for a workspace that owns no version tree at all.
             artefacts = self._get_all_raw()
             for a in artefacts:
                 if a.get('id') == latest.get('id'):
@@ -3802,7 +3808,20 @@ class ArtefactManager:
         ASCIIColors.success(f"[ArtefactManager] Exported bundle of {len(files_to_zip)} file(s) to {output_path}")
         return output_path
 
-    def import_artefact_bundle(self, lab_path: Union[str, Path], activate: bool = True) -> List[Dict[str, Any]]:
+    def import_artefact_bundle(
+        self,
+        lab_path: Union[str, Path],
+        activate: bool = True,
+        progress_callback: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        """Import a ``.lab`` bundle (zip) as artefacts.
+
+        ``progress_callback`` receives structured per-file progress:
+        a ``dict`` with ``stage``/``fraction``/``info`` plus ``index``,
+        ``total``, ``title`` and ``source`` keys (or a ``fn(fraction, info)``
+        two-arg callable). Resolution of individual reprompt stages mirrors
+        :meth:`import_file`.
+        """
         lab_path = Path(lab_path)
         if not lab_path.exists():
             raise FileNotFoundError(f"Artefact bundle not found: {lab_path}")
@@ -3811,16 +3830,33 @@ class ArtefactManager:
         ws_data_dir.mkdir(parents=True, exist_ok=True)
 
         imported_artefacts = []
+        self._emit_import_progress(
+            progress_callback, "start", 0.0,
+            f"Opening bundle '{lab_path.name}'…",
+            title=lab_path.name, source=str(lab_path),
+        )
 
         with zipfile.ZipFile(lab_path, 'r') as zip_ref:
+            file_entries = [
+                fi for fi in zip_ref.infolist()
+                if not fi.is_dir() and not fi.filename.startswith("_versions/")
+            ]
+            total = len(file_entries)
+            self._emit_import_progress(
+                progress_callback, "read", 0.02,
+                f"Extracting {total} file(s) from bundle…",
+                title=lab_path.name, source=str(lab_path), total=total,
+            )
             zip_ref.extractall(ws_data_dir)
 
-            for file_info in zip_ref.infolist():
-                if file_info.is_dir():
-                    continue
-
-                if file_info.filename.startswith("_versions/"):
-                    continue
+            for index, file_info in enumerate(file_entries):
+                progress = 0.05 + (index / max(total, 1)) * 0.9
+                self._emit_import_progress(
+                    progress_callback, "add", progress,
+                    f"Importing '{file_info.filename}' ({index + 1}/{total})…",
+                    title=file_info.filename, source=str(lab_path),
+                    index=index, total=total,
+                )
 
                 try:
                     extracted_path = self._resolve_confined_path(file_info.filename)
@@ -3885,6 +3921,12 @@ class ArtefactManager:
                 imported_artefacts.append(art)
 
         ASCIIColors.success(f"[ArtefactManager] Imported {len(imported_artefacts)} artefact(s) from {lab_path}")
+        self._emit_import_progress(
+            progress_callback, "done", 1.0,
+            f"Imported {len(imported_artefacts)} file(s) from '{lab_path.name}'",
+            title=lab_path.name, source=str(lab_path),
+            imported_count=len(imported_artefacts),
+        )
         return imported_artefacts
 
     @staticmethod
@@ -3917,6 +3959,53 @@ class ArtefactManager:
             )
             return None
 
+    @staticmethod
+    def _emit_import_progress(
+        progress_callback: Optional[Any],
+        stage: str,
+        fraction: float,
+        info: str,
+        **extra: Any,
+    ) -> None:
+        """Best-effort structured progress reporter for import operations.
+
+        Hosts pass ``progress_callback`` to :meth:`import_file`,
+        :meth:`import_artefact_bundle` or :meth:`import_artefact` to render
+        progress UI. Reporting must NEVER break an import, so any exception
+        raised by the callback is swallowed.
+
+        The callback receives a single ``dict`` describing the current step::
+
+            {
+                "stage": str,       # "start" | "read" | "transcribe" | "parse"
+                                    # | "add" | "commit" | "done" | "error"
+                "fraction": float,  # 0.0 .. 1.0 best-effort completion
+                "info": str,        # short human-readable message
+                "title": str,       # artefact title being imported
+                "source": str,      # origin (file/bundle label)
+                ... plus arbitrary ``extra`` keys per stage
+            }
+
+        ``progress_callback`` may also be a simple ``callable(fraction, info)``
+        two-arg function; both shapes are accepted.
+        """
+        if progress_callback is None:
+            return
+        payload: Dict[str, Any] = {
+            "stage": stage,
+            "fraction": max(0.0, min(1.0, float(fraction))),
+            "info": info,
+        }
+        payload.update(extra)
+        try:
+            try:
+                progress_callback(payload)
+            except TypeError:
+                # Fallback: two-arg ``(fraction, info)`` signature.
+                progress_callback(payload["fraction"], info)
+        except Exception:
+            pass
+
     def _import_audio_content(
         self,
         *,
@@ -3933,6 +4022,7 @@ class ArtefactManager:
         diarize: bool,
         participants: Optional[List[str]],
         stt_progress_callback: Optional[Any],
+        progress_callback: Optional[Any] = None,
     ) -> Tuple[str, Optional[str]]:
         """Builds the (content, logical_content) pair for an audio artefact.
 
@@ -3941,7 +4031,33 @@ class ArtefactManager:
         and an STT engine is available, the rendered transcript. The transcript
         is returned as ``logical_content`` so it is stored as the ``.lam`` twin
         in discussion mode without ever being written over the binary payload.
+
+        ``stt_progress_callback`` is forwarded verbatim to the STT engine (it
+        emits fine-grained ``fn(fraction, info)`` updates during decoding).
+        ``progress_callback`` is the higher-level *import* progress channel
+        (stages ``start``/``transcribe``/``done``/``error``); when supplied it
+        receives an ``stt`` wrapper that rescales STT fractions into the
+        transcription slice of the overall import progress.
         """
+        if not transcribe_audio:
+            self._emit_import_progress(
+                progress_callback, "start", 0.1,
+                "Reading audio metadata (transcription disabled)",
+                title=title, source=str(path), file_ext=ext,
+            )
+            file_size = path.stat().st_size if path.exists() else 0
+            header = (
+                f"# Audio File: {title}\n"
+                f"- **Filename**: `{path.name}`\n"
+                f"- **Type**: {ext.upper().lstrip('.')} (Audio)\n"
+                f"- **Size**: {file_size:,} bytes\n"
+            )
+            return (
+                header + "\n> Transcription is disabled for this import. "
+                "Use `<unlock_file>` or an STT tool to transcribe it.",
+                None,
+            )
+
         try:
             file_size = path.stat().st_size
         except OSError:
@@ -3954,13 +4070,6 @@ class ArtefactManager:
             f"- **Size**: {file_size:,} bytes\n"
         )
 
-        if not transcribe_audio:
-            return (
-                header + "\n> Transcription is disabled for this import. "
-                "Use `<unlock_file>` or an STT tool to transcribe it.",
-                None,
-            )
-
         binding = self._resolve_stt_binding(stt_binding, stt_binding_name, stt_model)
         if binding is None:
             return (
@@ -3969,15 +4078,42 @@ class ArtefactManager:
                 None,
             )
 
+        # Rescale the STT engine's own 0..1 progress into the transcription
+        # window (0.15 .. 0.9) of the overall import so the host UI shows a
+        # smooth, monotonic bar across the whole import.
+        _stt_user_cb = stt_progress_callback
+        def _wrapped_stt_progress(fraction: Any, info: Any = "", **_kw: Any) -> None:
+            try:
+                frac = max(0.0, min(1.0, float(fraction)))
+            except (TypeError, ValueError):
+                frac = 0.0
+            self._emit_import_progress(
+                progress_callback, "transcribe",
+                0.15 + frac * 0.75,
+                f"Transcribing audio… {int(frac * 100)}%",
+                title=title, source=str(path),
+                stt_fraction=frac, stt_info=str(info),
+            )
+            if _stt_user_cb is not None:
+                try:
+                    _stt_user_cb(fraction, info)
+                except Exception:
+                    pass
+
         render_kwargs: Dict[str, Any] = {
             "model": stt_model,
-            "progress_callback": stt_progress_callback,
+            "progress_callback": _wrapped_stt_progress,
             "timestamp": timestamp,
             "time_granularity": time_granularity,
         }
         if language:
             render_kwargs["language"] = language
 
+        self._emit_import_progress(
+            progress_callback, "transcribe", 0.15,
+            "Starting speech-to-text transcription…",
+            title=title, source=str(path),
+        )
         try:
             if diarize:
                 transcript = binding.transcribe_diarized_text(
@@ -3991,10 +4127,20 @@ class ArtefactManager:
             ASCIIColors.warning(
                 f"[ArtefactManager] Audio transcription failed for '{title}': {exc}"
             )
+            self._emit_import_progress(
+                progress_callback, "error", 1.0,
+                f"Transcription failed: {exc}",
+                title=title, source=str(path),
+            )
             return (
                 header + f"\n> Transcription failed: {exc}",
                 None,
             )
+
+        self._emit_import_progress(
+            progress_callback, "transcribe", 0.9,
+            "Transcription complete", title=title, source=str(path),
+        )
 
         transcript = (transcript or "").strip()
         if not transcript:
@@ -4025,6 +4171,7 @@ class ArtefactManager:
         diarize: bool = False,
         participants: Optional[List[str]] = None,
         stt_progress_callback: Optional[Any] = None,
+        progress_callback: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Import a file on disk into the workspace as an artefact.
 
@@ -4057,7 +4204,21 @@ class ArtefactManager:
             time_granularity: "seconds" or "milliseconds".
             diarize: Split the transcript into speaker turns.
             participants: Speaker names (for diarization), in order of appearance.
-            stt_progress_callback: Optional ``fn(fraction, info)`` progress reporter.
+            stt_progress_callback: Optional ``fn(fraction, info)`` progress reporter
+                forwarded verbatim to the STT engine (fine-grained decoding updates).
+            progress_callback: Optional higher-level *import* progress reporter.
+                Receives a structured ``dict`` per stage (or a ``fn(fraction, info)``
+                two-arg callable)::
+
+                    {"stage": "start"|"read"|"transcribe"|"parse"|"add"|"commit"
+                              |"done"|"error",
+                     "fraction": 0.0..1.0,
+                     "info": str,
+                     "title": str,
+                     "source": str, ...}
+
+                Essential for long-running imports (speech-to-text, PDF/DOCX
+                parsing) where the host wants to render a progress bar.
 
         Returns:
             The created (or updated) artefact record.
@@ -4070,9 +4231,19 @@ class ArtefactManager:
             title = path.name
 
         ext = path.suffix.lower()
+        self._emit_import_progress(
+            progress_callback, "start", 0.0,
+            f"Importing '{path.name}'…",
+            title=title, source=str(path), file_ext=ext,
+        )
 
         if _is_ignored_path(f"{title}{ext}"):
             ASCIIColors.info(f"[ArtefactManager] Skipped import of ignored path: '{title}{ext}'")
+            self._emit_import_progress(
+                progress_callback, "done", 1.0,
+                f"Skipped ignored path '{path.name}'",
+                title=f"{title}{ext}", source=str(path), skipped=True,
+            )
             return {
                 "id": str(uuid.uuid4()),
                 "title": f"{title}{ext}",
@@ -4104,6 +4275,11 @@ class ArtefactManager:
             # into readable text content below.
             artefact_type = ArtefactType.FILE
 
+        self._emit_import_progress(
+            progress_callback, "read", 0.05,
+            f"Reading '{path.name}' bytes…",
+            title=title, source=str(path),
+        )
         try:
             physical_data = path.read_bytes()
         except Exception:
@@ -4111,6 +4287,11 @@ class ArtefactManager:
 
         content = ""
         logical_content: Optional[str] = None
+        self._emit_import_progress(
+            progress_callback, "parse", 0.1,
+            f"Extracting content from '{path.name}'…",
+            title=title, source=str(path), artefact_type=artefact_type,
+        )
         if artefact_type == ArtefactType.FILE and ext in (".csv", ".tsv", ".xlsx", ".xls", ".db", ".sqlite", ".sqlite3", ".sqlconn", ".ttl", ".rdf", ".parquet"):
             # Data file → stored as-is as a plain FILE artefact. The raw bytes
             # already live on disk (physical_data); the human/LLM-facing
@@ -4207,6 +4388,7 @@ class ArtefactManager:
                 diarize=diarize,
                 participants=participants,
                 stt_progress_callback=stt_progress_callback,
+                progress_callback=progress_callback,
             )
         elif artefact_type in (ArtefactType.CODE, ArtefactType.DOCUMENT):
             try:
@@ -4215,6 +4397,11 @@ class ArtefactManager:
                 content = f"Failed to read content: {e}"
 
         art_title = title if (ext and title.lower().endswith(ext)) else f"{title}{ext}"
+        self._emit_import_progress(
+            progress_callback, "add", 0.95,
+            f"Registering artefact '{art_title}'…",
+            title=art_title, source=str(path),
+        )
         art = self.add(
             title=art_title,
             artefact_type=artefact_type,
@@ -4227,6 +4414,11 @@ class ArtefactManager:
 
         if self._discussion:
             self._discussion.commit()
+        self._emit_import_progress(
+            progress_callback, "done", 1.0,
+            f"Imported '{art_title}'",
+            title=art_title, source=str(path), artefact_id=art.get("id"),
+        )
         return art
 
     def export_artefact(self, title: str, include_companion_images: bool = True) -> Dict[str, Any]:
@@ -4301,7 +4493,17 @@ class ArtefactManager:
         )
         return out
 
-    def import_artefact(self, artefact_data: Dict[str, Any], activate: bool = True) -> Optional[Dict[str, Any]]:
+    def import_artefact(
+        self,
+        artefact_data: Dict[str, Any],
+        activate: bool = True,
+        progress_callback: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Import a multi-version exported artefact payload.
+
+        ``progress_callback`` mirrors :meth:`import_file`: a structured ``dict``
+        per stage (``start``/``add``/``commit``/``done``) or ``fn(fraction, info)``.
+        """
         if not isinstance(artefact_data, dict) or "versions" not in artefact_data:
             raise ValueError("Invalid multi-version exported artefact format")
 
@@ -4309,32 +4511,69 @@ class ArtefactManager:
         if not title:
             raise ValueError("Missing title in imported data")
 
+        self._emit_import_progress(
+            progress_callback, "start", 0.0,
+            f"Importing artefact '{title}'…",
+            title=title, source="in-memory",
+        )
+
         all_raw = self._get_all_raw()
         cleaned_raw = [a for a in all_raw if a.get('title') != title and a.get('title') != f"{title}::images"]
 
+        exported_versions = artefact_data.get("versions", []) or []
+        comp_versions = artefact_data.get("companion_images_versions", []) or []
+        total = len(exported_versions) + len(comp_versions)
+        done = 0
+
         imported_versions = []
-        for ver_info in artefact_data["versions"]:
+        for ver_info in exported_versions:
             new_ver = ver_info.copy()
             new_ver["id"] = str(uuid.uuid4())
             new_ver["active"] = False
             cleaned_raw.append(new_ver)
             imported_versions.append(new_ver)
+            done += 1
+            self._emit_import_progress(
+                progress_callback, "add",
+                0.1 + (done / max(total, 1)) * 0.7,
+                f"Staging version {new_ver.get('version', '?')}",
+                title=title, source="in-memory",
+                index=done, total=total,
+            )
 
-        for comp_info in artefact_data.get("companion_images_versions", []):
+        for comp_info in comp_versions:
             new_comp = comp_info.copy()
             new_comp["id"] = str(uuid.uuid4())
             new_comp["active"] = False
             cleaned_raw.append(new_comp)
+            done += 1
+            self._emit_import_progress(
+                progress_callback, "add",
+                0.1 + (done / max(total, 1)) * 0.7,
+                f"Staging companion '{new_comp.get('title', '?')}'",
+                title=title, source="in-memory",
+                index=done, total=total,
+            )
 
+        self._emit_import_progress(
+            progress_callback, "commit", 0.85,
+            "Persisting artefact versions…",
+            title=title, source="in-memory",
+        )
         self._save_all(cleaned_raw)
 
         if imported_versions:
             latest_imported = imported_versions[-1]
             if activate:
                 self.activate(title, latest_imported.get("version", 1))
-                if artefact_data.get("companion_images_versions"):
+                if comp_versions:
                     self.activate(f"{title}::images")
 
+        self._emit_import_progress(
+            progress_callback, "done", 1.0,
+            f"Imported artefact '{title}'",
+            title=title, source="in-memory",
+        )
         return self.get(title)
 
 

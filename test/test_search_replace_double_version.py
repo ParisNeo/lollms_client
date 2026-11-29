@@ -54,6 +54,12 @@ class TestSearchReplaceDoubleVersion(unittest.TestCase):
             workspace_path=self.tmp_dir,
             autosave=True
         )
+        # This suite exercises the Dual-Stream *version-bump* contract
+        # (patch → v2, update → v2, no phantom revert version). That contract
+        # only exists when versioning is ENABLED. A temp-dir workspace is
+        # auto-detected as an agentic/custom workspace (versioning off), so we
+        # must opt back into versioning explicitly for these tests to be valid.
+        object.__setattr__(self.discussion, "disable_artefact_versioning", False)
         self.discussion.artefacts.add(
             title="my_skill.md",
             artefact_type=ArtefactType.SKILL,

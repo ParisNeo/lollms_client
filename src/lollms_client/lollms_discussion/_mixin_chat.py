@@ -37,6 +37,18 @@ from ._context_sanitizer import scrub_processing_and_status_blocks
 
 _MAX_BRACKET_BUF = 256
 
+# ── Data-scout admission set ──
+# Names admitted through the auto-SQLite path (and legacy enable_data_tools
+# workflow). Module-level so it is always bound regardless of which turn-time
+# branches execute — previously a conditional local caused a NameError on the
+# post-loop "if has_sqlite_files:" logger.
+_DATA_SCOUT_TOOL_NAMES = frozenset({
+    "tool_execute_sql_query",
+    "tool_execute_python_data_query",
+    "tool_get_table_schema",
+    "tool_query_database_sql",
+})
+
 
 # ── Per-software office toolset admission sets ──
 # Exact-name admission for the three split toolsets. NOTE: the
@@ -100,11 +112,14 @@ _TOOLSET_STAGING_TOOL_NAMES = {
 _DEBUG_VERBOSE = False
 
 
-def _dbg(msg: str) -> None:
-    """Logs verbose telemetry only when debug mode is active for the turn."""
-    if _DEBUG_VERBOSE:
-        ASCIIColors.info(msg)
-
+def _dbg(msg: str):
+    """Gated diagnostic logger. Emits only when LOLLMS_DEBUG_LOGS is truthy."""
+    if os.environ.get("LOLLMS_DEBUG_LOGS", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
+    try:
+        logger.debug(f"[LOLLMS_DEBUG] {msg}")
+    except Exception:
+        pass
 from lollms_client.lollms_chat_core import (
     sanitize_host_paths as _sanitize_host_paths,
     is_large_base64 as _is_large_base64,
@@ -9154,16 +9169,8 @@ class ChatMixin:
                 lcp_binding.mount_tool_library_if_absent("document_editor")
 
             # ── 2b. DATA-SCOUT ADMISSION SET ──
-            # Names admitted through the auto-SQLite path. The set is a strict
-            # superset of the historical data-query names so legacy callers
-            # (enable_data_tools=True) keep their old tools too.
-            _data_scout_names = {
-                "tool_execute_sql_query",
-                "tool_execute_python_data_query",
-                "tool_get_table_schema",
-                "tool_query_database_sql",
-            }
-
+            # Module-level _DATA_SCOUT_TOOL_NAMES is used directly (always bound,
+            # regardless of whether this LCP branch executes).
             try:
                 lcp_tools = lcp_binding.to_chat_tool_specs(
                     discussion_instance=self,
@@ -9177,7 +9184,7 @@ class ChatMixin:
                     elif t_name in ("tool_execute_python_code", "tool_execute_python_file", "tool_create_and_execute_python_file") and enable_code_execution:
                         active_tools[t_name] = t_spec
                     # Data scouts: SQLite presence OR legacy data-file workflow
-                    elif t_name in _data_scout_names and needs_data_scouts:
+                    elif t_name in _DATA_SCOUT_TOOL_NAMES and needs_data_scouts:
                         active_tools[t_name] = t_spec
                     # Git tools: `.git` repository present in the current folder
                     elif t_name.startswith("tool_git_") and needs_git_tools:
@@ -9191,7 +9198,7 @@ class ChatMixin:
             for td in lcp_binding.discovered_tools:
                 t_name = td.get("name", "")
                 if t_name not in active_tools:
-                    if (t_name in _data_scout_names and needs_data_scouts) or \
+                    if (t_name in _DATA_SCOUT_TOOL_NAMES and needs_data_scouts) or \
                        (t_name.startswith("tool_git_") and needs_git_tools) or \
                        (t_name in ("tool_execute_python_code", "tool_execute_python_file", "tool_create_and_execute_python_file") and enable_code_execution) or \
                        (t_name in ("tool_read_lines", "tool_read_chars", "tool_grep_file") and enable_code_execution) or \
@@ -9212,7 +9219,7 @@ class ChatMixin:
                         ASCIIColors.success(f"[ChatMixin] Registered {t_name} via direct discovered_tools fallback.")
 
         if has_sqlite_files:
-            _admitted_sql = sorted(n for n in active_tools if n in _data_scout_names)
+            _admitted_sql = sorted(n for n in active_tools if n in _DATA_SCOUT_TOOL_NAMES)
             if _admitted_sql:
                 ASCIIColors.info(
                     f"[ChatMixin] SQLite auto-scout active ({len(_admitted_sql)} tool(s)): "

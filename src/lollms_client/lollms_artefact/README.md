@@ -313,6 +313,65 @@ For lightweight, text-only integrations (such as passing an artifact via an API 
 *   `import_artefact(artefact_data, activate)`: Reconstructs the artifact and its companion images from a JSON dictionary.
 *   `export_artefact_bundle(title)`: A legacy JSON-based single-artifact export that includes companion image artifacts.
 
+### D. Import Progress Reporting
+
+Some imports are genuinely long-running — transcribing a large audio file
+(speech-to-text), parsing hefty PDF/DOCX documents, or extracting a big `.lab`
+bundle. To let a host UI render a live progress bar across the **entire**
+import (not just the STT decode phase), the three import entry points accept an
+optional `progress_callback`:
+
+| Method | Signature addition |
+| :--- | :--- |
+| `import_file(...)` | `progress_callback: Optional[Any] = None` |
+| `import_artefact_bundle(...)` | `progress_callback: Optional[Any] = None` |
+| `import_artefact(...)` | `progress_callback: Optional[Any] = None` |
+
+Two callback shapes are accepted:
+
+```python
+# Preferred: structured dict, one call per stage
+def on_progress(evt: dict) -> None:
+    # evt keys: stage, fraction, info, title, source (+ per-stage extras)
+    print(f"[{evt['stage']:>10}] {evt['fraction']*100:5.1f}%  {evt['info']}")
+
+# Also accepted: legacy two-arg form
+def on_progress_simple(fraction: float, info: str) -> None:
+    print(f"{fraction*100:5.1f}% {info}")
+
+art = discussion.artefacts.import_file(
+    "meeting.mp3",
+    transcribe_audio=True,
+    progress_callback=on_progress,      # whole-import progress
+    stt_progress_callback=None,         # optional fine-grained STT channel
+)
+```
+
+**Stages** (monotonic `fraction`, `0.0 … 1.0`):
+
+| Stage | When | Extra keys |
+| :--- | :--- | :--- |
+| `start` | Import begins | `file_ext` |
+| `read` | Reading bytes / extracting bundle | `total` (bundle) |
+| `parse` | Content extraction (PDF/DOCX/…) | `artefact_type` |
+| `transcribe` | STT in progress (audio only) | `stt_fraction`, `stt_info` |
+| `add` | Registering the artefact | `index`, `total` |
+| `commit` | Persisting (multi-version import) | — |
+| `done` | Import finished | `artefact_id` / `skipped` / `imported_count` |
+| `error` | A recoverable failure (e.g. STT) | — |
+
+The high-level `progress_callback` **rescales** the STT engine's own `0..1`
+updates into the `0.15 … 0.90` "transcribe" window of the overall import, so the
+bar advances smoothly across read → parse → transcribe → register → done. The
+engine's raw decode fractions stay available on each `transcribe` event via
+`stt_fraction`. The lower-level `stt_progress_callback` is still forwarded
+verbatim to the engine if you need the un-rescaled values. Reporting is
+best-effort: exceptions raised inside a callback are swallowed and never abort
+an import.
+
+> See [`docs/STT_BINDINGS.md`](../../../docs/STT_BINDINGS.md) for the
+> speech-to-text-specific progress details.
+
 ---
 
 ## 🗑️ 10. Configurable Versioning Strategy for Deleted Artifacts

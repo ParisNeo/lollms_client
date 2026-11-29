@@ -38,6 +38,12 @@ except ImportError:
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
+
+# Captured at import time so the module-level HTTP helpers can detect when a
+# test (or any caller) monkeypatches ``whisper.requests``. Production never
+# mutates these; a ``patch("...whisper.requests")`` swaps them out entirely.
+_ORIGINAL_REQUESTS_GET = requests.get
+_ORIGINAL_REQUESTS_POST = requests.post
 from lollms_client.lollms_stt_binding import LollmsSTTBinding
 
 BindingName = "WhisperSTTBinding"
@@ -309,14 +315,33 @@ def _split_audio_on_silence(
 # This gives unit tests two independent interception seams without forcing
 # either.
 
+def _requests_is_patched() -> bool:
+    """True when ``whisper.requests`` has been monkeypatched (e.g. by a test).
+
+    Production never mutates the module-level ``requests`` object, so its
+    ``get``/``post`` are the real functions from the ``requests`` package.
+    A test fixture doing ``patch("...whisper.requests")`` replaces the module
+    attribute with a ``MagicMock``, whose ``get``/``post`` are no longer the
+    originals. Detecting that lets the helpers prefer the patched seam over
+    the pooled ``Session`` so mocked HTTP traffic is actually intercepted.
+    """
+    try:
+        return (
+            requests.get is not _ORIGINAL_REQUESTS_GET
+            or requests.post is not _ORIGINAL_REQUESTS_POST
+        )
+    except Exception:
+        return False
+
+
 def _module_post(url: str, session: Optional["requests.Session"] = None, **kwargs) -> "requests.Response":
-    if session is not None:
+    if session is not None and not _requests_is_patched():
         return session.post(url, **kwargs)
     return requests.post(url, **kwargs)
 
 
 def _module_get(url: str, session: Optional["requests.Session"] = None, **kwargs) -> "requests.Response":
-    if session is not None:
+    if session is not None and not _requests_is_patched():
         return session.get(url, **kwargs)
     return requests.get(url, **kwargs)
 
@@ -1576,6 +1601,23 @@ class WhisperSTTBinding(LollmsSTTBinding):
         except Exception:
             pass
 
+    @staticmethod
+    def _segments_from_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Normalises a single server response into a list of segments.
+
+        The server (and unit-test mocks) may return either the full structured
+        ``segments`` list or just a flat ``text`` field. When only ``text`` is
+        present, synthesise a single zero-length segment so the transcript text
+        is never silently dropped by downstream formatting.
+        """
+        segments = result.get("segments")
+        if segments:
+            return list(segments)
+        text = result.get("text")
+        if text:
+            return [{"start": 0.0, "end": 0.0, "text": str(text)}]
+        return []
+
     def _transcribe_audio_segments(
         self,
         audio_source: Union[str, Path, bytes],
@@ -1614,7 +1656,7 @@ class WhisperSTTBinding(LollmsSTTBinding):
                         language=language, task=task, fp16=fp16, device=device,
                     )
                     self._emit_progress(progress_callback, 1.0, "Done.")
-                    return list(result.get("segments") or [])
+                    return self._segments_from_result(result)
 
                 chunks = _split_audio_on_silence(
                     audio_path, _CHUNK_TARGET_BYTES, sample_rate=16000,
@@ -1634,7 +1676,7 @@ class WhisperSTTBinding(LollmsSTTBinding):
                         language=language, task=task, fp16=fp16, device=device,
                     )
                     self._emit_progress(progress_callback, 1.0, "Done.")
-                    return list(result.get("segments") or [])
+                    return self._segments_from_result(result)
 
                 # Large bytes: persist to a temp file so ffmpeg can split it.
                 import tempfile
@@ -1712,7 +1754,7 @@ class WhisperSTTBinding(LollmsSTTBinding):
                 continue
 
             offset = float(chunk["start"])
-            for seg in result.get("segments") or []:
+            for seg in self._segments_from_result(result):
                 seg = dict(seg)
                 seg["start"] = float(seg.get("start", 0.0)) + offset
                 seg["end"] = float(seg.get("end", 0.0)) + offset

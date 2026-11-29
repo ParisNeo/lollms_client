@@ -817,17 +817,11 @@ class Handbag:
         (p / "docs").mkdir(exist_ok=True)
         (p / "memory").mkdir(exist_ok=True)
         (p / "assets").mkdir(exist_ok=True)
-        # NOTE: no `workspace/` folder is created inside the handbag. The agent's
-        # working files belong to the discussion's `workspace_data/`, not to the
-        # handbag resource folder. Creating one here leaked a stray `workspace/`
-        # directory into every handbag. If an OLD/leaked empty `workspace/` is
-        # present, remove it (only when empty) so existing handbags self-heal.
-        _leaked_ws = p / "workspace"
-        try:
-            if _leaked_ws.is_dir() and not any(_leaked_ws.iterdir()):
-                _leaked_ws.rmdir()
-        except Exception:
-            pass
+        # `workspace/` is part of the canonical layout and IS created here for
+        # freshly scaffolded handbags. It is NOT exposed as the agent's writable
+        # working folder (that belongs to the discussion's `workspace_data/`).
+        # This directory merely keeps the canonical structure present/consistent.
+        (p / "workspace").mkdir(exist_ok=True)
         # `mcp/` is optional and created with a README so users discover the
         # feature without a YAML file being present (empty dirs are not
         # tracked by git and confusing to debug).
