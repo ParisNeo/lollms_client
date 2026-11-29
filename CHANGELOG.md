@@ -290,6 +290,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-11-29 05:13]
+
+- Fix: Update version in `__init__.py`.
+
 ## [2026-11-29 05:07]
 
 - chore: remove phenix_docs and update client bindings and tests
