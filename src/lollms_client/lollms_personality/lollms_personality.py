@@ -919,7 +919,7 @@ class CapabilityFlags:
 
     # Multimodal bindings
     enable_image_generation: bool = True
-    enable_image_editing: bool = True
+    enable_image_editing: bool = False
     enable_tts: bool = False
     enable_stt: bool = False
     enable_ttm: bool = False  # Text-to-music
@@ -1553,59 +1553,72 @@ class BindingToolsBuilder:
     """
 
     @staticmethod
-    def build_tools(client: 'LollmsClient', caps: CapabilityFlags, workspace_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
-        """Builds all binding-based tools based on available bindings and capability flags."""
-        tools: Dict[str, Dict[str, Any]] = {}
+    def build_tools(client, capabilities=None, workspace_path=None) -> Dict[str, Any]:
+        """Assemble the multimodal binding tools as a ``{name: spec}`` dict.
 
-        # TTI (Text-to-Image)
-        tti = getattr(client, 'tti', None)
-        if tti is None:
-            tti_registry = getattr(client, 'tti_model_profiles_registry', None)
-            if tti_registry:
-                tti = True
-        if tti is not None:
-            if caps.enable_image_generation:
-                tools["tool_generate_image"] = BindingToolsBuilder._make_tti_generate_tool(client, workspace_path)
-            if caps.enable_image_editing:
-                tools["tool_edit_image"] = BindingToolsBuilder._make_tti_edit_tool(client, workspace_path)
+        DEPRECATED in favour of the LCP toolsets under
+        ``tools_bindings/lcp/default_tools``; kept for external callers, tests,
+        and on-demand ``tool_load_tool`` resolution. Capabilities are honoured
+        when supplied: a modality is only exposed when its binding is live AND
+        the matching capability flag is enabled. Always returns a dict (never
+        ``None``) so callers can safely iterate / ``.update()`` it.
+        """
+        tools: Dict[str, Any] = {}
+        if client is None:
+            return tools
 
-        # TTS (Text-to-Speech)
-        tts = getattr(client, 'tts', None)
-        if tts is not None and caps.enable_tts:
-            tools["tool_text_to_speech"] = BindingToolsBuilder._make_tts_tool(tts, workspace_path)
+        def _enabled(flag: str, default: bool = False) -> bool:
+            if capabilities is None:
+                return default
+            return bool(getattr(capabilities, flag, default))
 
-        # STT (Speech-to-Text)
-        stt = getattr(client, 'stt', None)
-        if stt is not None and caps.enable_stt:
-            tools["tool_speech_to_text"] = BindingToolsBuilder._make_stt_tool(stt, workspace_path)
+        _tti = getattr(client, "tti", None) or bool(
+            getattr(client, "tti_model_profiles_registry", None)
+        )
+        if _tti and (_enabled("enable_image_generation", True) or _enabled("enable_image_editing", False)):
+            if _enabled("enable_image_generation", True):
+                tools["tool_generate_image"] = BindingToolsBuilder._make_tti_generate_tool(
+                    client, workspace_path
+                )
+            if _enabled("enable_image_editing", False):
+                tools["tool_edit_image"] = BindingToolsBuilder._make_tti_edit_tool(
+                    client, workspace_path
+                )
 
-        # TTM (Text-to-Music & Songs)
-        ttm = getattr(client, 'ttm', None)
-        if ttm is not None and caps.enable_ttm:
-            tools["tool_generate_music"] = BindingToolsBuilder._make_ttm_tool(ttm, workspace_path)
-            tools["tool_generate_song"] = BindingToolsBuilder._make_song_tool(ttm, workspace_path)
+        _tts = getattr(client, "tts", None)
+        if _tts is not None and _enabled("enable_tts"):
+            tools["tool_text_to_speech"] = BindingToolsBuilder._make_tts_tool(
+                _tts, workspace_path
+            )
 
-        # TTV (Text-to-Video)
-        ttv = getattr(client, 'ttv', None)
-        if ttv is not None and caps.enable_ttv:
-            tools["tool_generate_video"] = BindingToolsBuilder._make_ttv_tool(ttv, workspace_path)
+        _stt = getattr(client, "stt", None)
+        if _stt is not None and _enabled("enable_stt"):
+            tools["tool_speech_to_text"] = BindingToolsBuilder._make_stt_tool(
+                _stt, workspace_path
+            )
 
-        # CONNECTION (Communication channels: Discord, Telegram, Slack, Webhook, etc.)
-        connection_registry = getattr(client, 'connection_model_profiles_registry', None)
-        has_connections = bool(connection_registry) and not hasattr(connection_registry, "_mock_return_value")
-        conn_binding = getattr(client, 'connection', None)
-        if has_connections or (conn_binding is not None and not hasattr(conn_binding, "_mock_return_value")):
-            tools["tool_send_connection"] = BindingToolsBuilder._make_connection_tool(client)
+        _ttm = getattr(client, "ttm", None)
+        if _ttm is not None and _enabled("enable_ttm"):
+            tools["tool_generate_music"] = BindingToolsBuilder._make_ttm_tool(
+                _ttm, workspace_path
+            )
+            tools["tool_generate_song"] = BindingToolsBuilder._make_song_tool(
+                _ttm, workspace_path
+            )
 
-        # RAG (Knowledge base & semantic vector/graph store)
-        rag_registry = getattr(client, 'rag_model_profiles_registry', None)
-        has_rag = bool(rag_registry) and not hasattr(rag_registry, "_mock_return_value")
-        rag_binding = getattr(client, 'rag', None)
-        if has_rag or (rag_binding is not None and not hasattr(rag_binding, "_mock_return_value")):
-            tools.update(BindingToolsBuilder._make_rag_binding_tools(client, workspace_path))
+        _ttv = getattr(client, "ttv", None)
+        if _ttv is not None and _enabled("enable_ttv"):
+            tools["tool_generate_video"] = BindingToolsBuilder._make_ttv_tool(
+                _ttv, workspace_path
+            )
+
+        _connection = getattr(client, "connection", None)
+        if _connection is not None:
+            tools["tool_send_connection"] = BindingToolsBuilder._make_connection_tool(
+                client
+            )
 
         return tools
-
     @staticmethod
     def _make_rag_binding_tools(client, workspace_path: Optional[Path]) -> Dict[str, Any]:
         """Exposes native RAG data store operations as callable agent tools."""
@@ -7024,21 +7037,75 @@ JSON:"""
         """Alias for list_skills_structured()."""
         return self.list_skills_structured(include_content=include_content)
 
-    def list_tools_structured(self) -> List[Dict[str, Any]]:
+    def _runtime_discovery_flags(self) -> Dict[str, Any]:
+        """Resolve the EXACT discovery flags ``chat()`` would use by default.
+
+        Introspection must mirror what the LLM actually receives. Previously
+        ``list_tools_structured()`` hardcoded every flag to ``True`` (including
+        ``enable_computer_use=True``), so it reported tools — most visibly the
+        ``tool_computer_*`` desktop-automation set — that ``chat()`` never
+        exposes because the default ``CapabilityFlags`` gate them off. Host
+        apps and users were then shown a tool catalogue the model could not
+        call.
+
+        The resolved flags are derived from ``self.capabilities`` exactly as
+        ``chat()`` derives them. ``enable_data_tools`` and
+        ``auto_load_document_editor`` stay ``True`` because those are also
+        chat()'s defaults (they are gated on file presence, not on a flag).
         """
-        Returns a structured, categorized list of all tools available to this personality,
-        indicating tool provenance (handbag, lcp_default, multimodal binding, rag, sub_agent, etc.),
-        descriptions, parameter schemas, and whether the tool originates from the active handbag.
-        """
-        active_tools = self._discover_tools(
-            enable_data_tools=True,
-            enable_workspace_tools=True,
-            enable_shell=True,
-            enable_python_exec=True,
-            enable_web_tools=True,
-            auto_load_document_editor=True,
-            enable_computer_use=True,
+        caps = getattr(self, "capabilities", None)
+
+        def _cap(flag: str, default: bool) -> bool:
+            if caps is None:
+                return default
+            return bool(getattr(caps, flag, default))
+
+        code_execution = _cap("enable_code_execution", False)
+        computer_use = _cap("allow_computer_use", False) or _cap(
+            "enable_computer_use", False
         )
+        workspace_enabled = (
+            _cap("enable_workspace_tools", True) and self._resolved_workspace is not None
+        )
+
+        return {
+            "enable_data_tools": True,
+            "enable_workspace_tools": workspace_enabled,
+            "enable_shell": code_execution,
+            "enable_python_exec": code_execution,
+            "enable_web_tools": _cap("enable_networking", False),
+            "auto_load_document_editor": True,
+            "enable_computer_use": computer_use,
+            "allow_computer_use": computer_use,
+        }
+
+    def list_tools_structured(self, **discover_overrides: Any) -> List[Dict[str, Any]]:
+        """
+        Returns a structured, categorized list of the tools this personality
+        would ACTUALLY expose to the LLM under its current capability
+        configuration (what ``chat()`` mounts by default).
+
+        This is a faithful mirror of the live tool registry: it uses
+        :meth:`_runtime_discovery_flags`, which resolves every discovery flag
+        from ``self.capabilities`` exactly as ``chat()`` does. Tools that are
+        capability-gated off — e.g. ``tool_computer_*`` when
+        ``allow_computer_use`` is disabled, or shell/python tools when
+        ``enable_code_execution`` is disabled — will NOT appear, because the
+        model cannot call them either.
+
+        Callers that want to PREVIEW what a differently-configured ``chat()``
+        call would expose can pass explicit discovery overrides, e.g.
+        ``list_tools_structured(enable_computer_use=True,
+        allow_computer_use=True)``.
+
+        Args:
+            **discover_overrides: Optional per-call overrides forwarded to
+                :meth:`_discover_tools` (e.g. ``enable_computer_use=True``).
+                Unspecified flags fall back to the runtime-resolved defaults.
+        """
+        discovery_flags = self._runtime_discovery_flags()
+        discovery_flags.update(discover_overrides)
+        active_tools = self._discover_tools(**discovery_flags)
 
         handbag_tool_names = set()
         if self._tool_binding and hasattr(self._tool_binding, "discovered_tools"):
@@ -7322,12 +7389,12 @@ JSON:"""
         explicit_tools: Optional[Dict] = None,
         tool_files: Optional[List] = None,
         enable_data_tools: bool = False,
-        enable_workspace_tools: bool = True,
-        enable_shell: bool = False,
-        enable_python_exec: bool = False,
-        enable_web_tools: bool = False,
+        enable_workspace_tools: Optional[bool] = None,
+        enable_shell: Optional[bool] = None,
+        enable_python_exec: Optional[bool] = None,
+        enable_web_tools: Optional[bool] = None,
         auto_load_document_editor: bool = True,
-        enable_computer_use: bool = False,
+        enable_computer_use: Optional[bool] = None,
         allow_computer_use: Optional[bool] = None,
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
@@ -7649,7 +7716,7 @@ JSON:"""
                         loaded.append(gn)
 
             elif ("image" in target.lower() or target in ("tool_generate_image", "tool_edit_image")) and BindingToolsBuilder and self.lollms_client:
-                b_tools = BindingToolsBuilder.build_tools(self.lollms_client, self.capabilities, self._resolved_workspace)
+                b_tools = BindingToolsBuilder.build_tools(self.lollms_client, self.capabilities, self._resolved_workspace) or {}
                 for iname in ("tool_generate_image", "tool_edit_image"):
                     if iname in b_tools:
                         active_tools[iname] = b_tools[iname]
@@ -8070,9 +8137,10 @@ JSON:"""
         # ── 7. MOUNT MULTIMODAL BINDINGS TOOLS (TTI, TTS, STT, TTM, TTV) ──
         if BindingToolsBuilder and self.lollms_client and self.capabilities:
             try:
-                b_tools = BindingToolsBuilder.build_tools(self.lollms_client, self.capabilities, self._resolved_workspace)
+                b_tools = BindingToolsBuilder.build_tools(self.lollms_client, self.capabilities, self._resolved_workspace) or {}
                 active_tools.update(b_tools)
             except Exception as b_err:
+                trace_exception(b_err)
                 ASCIIColors.warning(f"[{self.name}] Failed building multimodal tools: {b_err}")
 
         if tool_files:
@@ -9276,6 +9344,47 @@ JSON:"""
         if resolved_max_rounds is None:
             resolved_max_rounds = 20
 
+        # ── 🎯 RESOLVE TOOL-DISCOVERY DEFAULTS FROM CAPABILITIES ──
+        # ``Optional[bool] = None`` on the ``enable_*`` params lets callers
+        # explicitly disable a capability by passing ``False``; when omitted
+        # (``None``), the default is derived from ``self.capabilities`` — the
+        # SAME resolver ``_runtime_discovery_flags()`` uses. This guarantees
+        # ``list_tools_structured()`` (introspection) reports the EXACT tool
+        # set ``chat()`` would expose. Previously, ``chat()`` hardcoded
+        # ``enable_shell=False`` / ``enable_python_exec=False`` regardless of
+        # ``capabilities.enable_code_execution``, while
+        # ``_runtime_discovery_flags()`` honoured capabilities — producing a
+        # false "tools show up in introspection but the LLM never sees them"
+        # report (e.g. shell / python / computer-use tools).
+        _caps = getattr(self, "capabilities", None)
+
+        def _cap_flag(name: str, fallback: bool) -> bool:
+            if _caps is None:
+                return fallback
+            return bool(getattr(_caps, name, fallback))
+
+        if enable_workspace_tools is None:
+            enable_workspace_tools = True
+        if enable_shell is None:
+            enable_shell = _cap_flag("enable_code_execution", False)
+        if enable_python_exec is None:
+            enable_python_exec = _cap_flag("enable_code_execution", False)
+        if enable_web_tools is None:
+            enable_web_tools = _cap_flag("enable_networking", False)
+        if enable_computer_use is None:
+            enable_computer_use = (
+                _cap_flag("allow_computer_use", False)
+                or _cap_flag("enable_computer_use", False)
+            )
+        if allow_computer_use is None:
+            allow_computer_use = kwargs.get("allow_computer_use")
+        if allow_computer_use is None and _caps is not None:
+            allow_computer_use = (
+                getattr(_caps, "allow_computer_use", False)
+                or getattr(_caps, "enable_computer_use", False)
+            )
+        resolved_computer_use = bool(enable_computer_use or allow_computer_use)
+
         # ── BUILTIN TOOLS ACTIVATION LIST (PER-TURN, DEDUPLICATED) ──
         # Caller-supplied list of built-in native tool names to force-load when
         # no LCP binding is configured. Validated (non-empty strings only),
@@ -9310,7 +9419,7 @@ JSON:"""
 
         if orchestrator_mode:
             from lollms_client.lollms_agentic.runner import AgenticRunner
-            auto_load_doc_editor_flag = kwargs.get("auto_load_document_editor", True)
+            auto_load_doc_editor_flag = auto_load_document_editor
             enable_data_tools_flag = kwargs.get("enable_data_tools", True)
             active_tools = self._discover_tools(
                 tools,
@@ -9321,8 +9430,8 @@ JSON:"""
                 enable_python_exec=enable_python_exec,
                 enable_web_tools=enable_web_tools,
                 auto_load_document_editor=auto_load_doc_editor_flag,
-                enable_computer_use=enable_computer_use,
-                allow_computer_use=allow_computer_use,
+                enable_computer_use=resolved_computer_use,
+                allow_computer_use=resolved_computer_use,
             )
             runner = AgenticRunner(
                 context=self,
@@ -9384,12 +9493,6 @@ JSON:"""
 
         cleaned_prompt = prompt
         enable_data_tools_flag = kwargs.get("enable_data_tools", True)
-        if allow_computer_use is None:
-            allow_computer_use = kwargs.get("allow_computer_use")
-        if allow_computer_use is None and self.capabilities:
-            allow_computer_use = getattr(self.capabilities, "allow_computer_use", False) or getattr(self.capabilities, "enable_computer_use", False)
-
-        resolved_computer_use = bool(enable_computer_use or allow_computer_use)
 
         active_tools = self._discover_tools(
             tools,

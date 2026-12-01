@@ -73,6 +73,14 @@ _OFFICE_XLSX_TOOL_NAMES = {
     "tool_read_excel",
     "tool_excel_from_markdown",
 }
+# ?? Image-editing (image_editing_tools) admission ??
+# Exact-name set for the `image_editing_tools` library (auto-mounted when the
+# chat-level enable_image_editing / enable_image_generation flags are on). A
+# tool is admitted into the chat registry only if its name is in this set.
+_IMAGE_EDITING_TOOL_NAMES = {
+    "tool_edit_image",
+    "tool_inspect_image",
+}
 
 # ── Skill-editing (skill_editor) admission ──
 # Exact-name set for the `skill_editor` library. A tool is admitted into
@@ -4106,17 +4114,6 @@ class _StreamState:
                 return True
             return self._handle_synthesize_speech_tag(attrs_str, body)
 
-        # 5c. Video Editing / Music / Speech Synthesis (Intercepted during streaming)
-        elif tag_name in ("edit_video", "generate_music", "edit_music", "synthesize_speech"):
-            if not self.enable_artefacts:
-                return True
-            if tag_name == "edit_video":
-                return self._handle_edit_video_tag(attrs_str, body)
-            if tag_name == "generate_music":
-                return self._handle_generate_music_tag(attrs_str, body)
-            if tag_name == "edit_music":
-                return self._handle_edit_music_tag(attrs_str, body)
-            return self._handle_synthesize_speech_tag(attrs_str, body)
 
         # 6. Image Generation / Editing (Intercepted during streaming)
         elif tag_name in ("generate_image", "edit_image"):
@@ -5176,237 +5173,8 @@ class _StreamState:
             _cb(self.callback, failure_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
             self._processing_block_open = False
 
-    def _handle_edit_video_tag(self, tag_str: str, body: str) -> bool:
-        """Handles a closed <edit_video> tag: TTV edit → artefact persistence."""
-        try:
-            attrs = {m.group(1): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
-            source = (attrs.get("source") or attrs.get("sources") or "").strip()
-            raw_name = attrs.get("name") or attrs.get("title") or f"edited_video_{uuid.uuid4().hex[:8]}.mp4"
-            prompt = (body or "").strip()
 
-            client = getattr(self.discussion, "lollmsClient", None) or getattr(self.discussion, "lollms_client", None)
-            ttv = getattr(client, "ttv", None)
-            if ttv is None or not callable(getattr(ttv, "edit_video", None)):
-                self._emit_media_failure(
-                    "Video edit", raw_name,
-                    "no video editing engine is available in this session.",
-                )
-                return True
-            if not source:
-                self._emit_media_failure("Video edit", raw_name, "no `source` video was specified.")
-                return True
-            if not prompt:
-                self._emit_media_failure("Video edit", raw_name, "no editing instructions were provided.")
-                return True
 
-            ws_root = _resolve_tool_workspace_root(self.discussion)
-            source_path = ws_root / source.replace("\\", "/").strip().lstrip("/")
-            if not source_path.is_file():
-                self._emit_media_failure(
-                    "Video edit", raw_name,
-                    f"source video '{source}' was not found in the workspace.",
-                )
-                return True
-
-            if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                status_line = f"* 🎬 Editing video '{raw_name}' from '{source}'...\nPrompt:{prompt}\n"
-                self.ai_message.content += status_line
-                _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                self._processing_block_open = True
-
-            generation_error = None
-            video_bytes: Optional[bytes] = None
-            try:
-                result = ttv.edit_video(source_path.read_bytes(), prompt)
-                video_bytes = self._decode_media_bytes(result, "video")
-            except Exception as edit_ex:
-                trace_exception(edit_ex)
-                generation_error = _sanitize_host_paths(str(edit_ex))
-
-            if not video_bytes:
-                self._emit_media_failure(
-                    "Video edit", raw_name,
-                    generation_error or "the video editor returned no usable data.",
-                )
-                return True
-
-            self._persist_media_artifact(video_bytes, raw_name, "video", ".mp4", prompt, "🎬")
-            return True
-        except Exception as ex:
-            trace_exception(ex)
-            ASCIIColors.error(f"[edit_video] Failed to create video artefact: {ex}")
-            return True
-
-    def _handle_generate_music_tag(self, tag_str: str, body: str) -> bool:
-        """Handles a closed <generate_music> tag: TTM generate → artefact persistence."""
-        try:
-            attrs = {m.group(1): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
-            raw_name = attrs.get("name") or attrs.get("title") or f"music_{uuid.uuid4().hex[:8]}.mp3"
-            prompt = (body or "").strip()
-
-            client = getattr(self.discussion, "lollmsClient", None) or getattr(self.discussion, "lollms_client", None)
-            ttm = getattr(client, "ttm", None)
-            if ttm is None or not callable(getattr(ttm, "generate_music", None)):
-                self._emit_media_failure(
-                    "Music generation", raw_name,
-                    "no music engine is available in this session.",
-                )
-                return True
-
-            gen_kwargs: Dict[str, Any] = {}
-            for int_key in ("duration", "seed", "num_inference_steps"):
-                if int_key in attrs:
-                    try:
-                        gen_kwargs[int_key] = int(attrs[int_key])
-                    except (TypeError, ValueError):
-                        pass
-            if attrs.get("instrumental", "").lower() in ("true", "1", "yes"):
-                gen_kwargs["instrumental"] = True
-            if attrs.get("negative_prompt"):
-                gen_kwargs["negative_prompt"] = attrs["negative_prompt"]
-
-            if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                status_line = f"* 🎵 Generating music '{raw_name}'...\nPrompt:{prompt}\n"
-                self.ai_message.content += status_line
-                _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                self._processing_block_open = True
-
-            generation_error = None
-            audio_bytes: Optional[bytes] = None
-            try:
-                result = ttm.generate_music(prompt, **gen_kwargs)
-                audio_bytes = self._decode_media_bytes(result, "audio")
-            except Exception as gen_ex:
-                trace_exception(gen_ex)
-                generation_error = _sanitize_host_paths(str(gen_ex))
-
-            if not audio_bytes:
-                self._emit_media_failure(
-                    "Music generation", raw_name,
-                    generation_error or "the music engine returned no usable data.",
-                )
-                return True
-
-            self._persist_media_artifact(audio_bytes, raw_name, "audio", ".mp3", prompt, "🎵")
-            return True
-        except Exception as ex:
-            trace_exception(ex)
-            ASCIIColors.error(f"[generate_music] Failed to create audio artefact: {ex}")
-            return True
-
-    def _handle_edit_music_tag(self, tag_str: str, body: str) -> bool:
-        """Handles a closed <edit_music> tag: TTM edit → artefact persistence."""
-        try:
-            attrs = {m.group(1): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
-            source = (attrs.get("source") or attrs.get("sources") or "").strip()
-            raw_name = attrs.get("name") or attrs.get("title") or f"edited_music_{uuid.uuid4().hex[:8]}.mp3"
-            prompt = (body or "").strip()
-
-            client = getattr(self.discussion, "lollmsClient", None) or getattr(self.discussion, "lollms_client", None)
-            ttm = getattr(client, "ttm", None)
-            if ttm is None or not callable(getattr(ttm, "edit_music", None)):
-                self._emit_media_failure(
-                    "Music edit", raw_name,
-                    "no music editing engine is available in this session.",
-                )
-                return True
-            if not source:
-                self._emit_media_failure("Music edit", raw_name, "no `source` audio was specified.")
-                return True
-            if not prompt:
-                self._emit_media_failure("Music edit", raw_name, "no editing instructions were provided.")
-                return True
-
-            ws_root = _resolve_tool_workspace_root(self.discussion)
-            source_path = ws_root / source.replace("\\", "/").strip().lstrip("/")
-            if not source_path.is_file():
-                self._emit_media_failure(
-                    "Music edit", raw_name,
-                    f"source audio '{source}' was not found in the workspace.",
-                )
-                return True
-
-            if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                status_line = f"* 🎵 Editing music '{raw_name}' from '{source}'...\nPrompt:{prompt}\n"
-                self.ai_message.content += status_line
-                _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                self._processing_block_open = True
-
-            generation_error = None
-            audio_bytes: Optional[bytes] = None
-            try:
-                result = ttm.edit_music(source_path.read_bytes(), prompt)
-                audio_bytes = self._decode_media_bytes(result, "audio")
-            except Exception as edit_ex:
-                trace_exception(edit_ex)
-                generation_error = _sanitize_host_paths(str(edit_ex))
-
-            if not audio_bytes:
-                self._emit_media_failure(
-                    "Music edit", raw_name,
-                    generation_error or "the music editor returned no usable data.",
-                )
-                return True
-
-            self._persist_media_artifact(audio_bytes, raw_name, "audio", ".mp3", prompt, "🎵")
-            return True
-        except Exception as ex:
-            trace_exception(ex)
-            ASCIIColors.error(f"[edit_music] Failed to create audio artefact: {ex}")
-            return True
-
-    def _handle_synthesize_speech_tag(self, tag_str: str, body: str) -> bool:
-        """Handles a closed <synthesize_speech> tag: TTS call → artefact persistence."""
-        try:
-            attrs = {m.group(1): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
-            raw_name = attrs.get("name") or attrs.get("title") or f"speech_{uuid.uuid4().hex[:8]}.mp3"
-            text = (body or "").strip()
-
-            client = getattr(self.discussion, "lollmsClient", None) or getattr(self.discussion, "lollms_client", None)
-            tts = getattr(client, "tts", None)
-            if tts is None or not callable(getattr(tts, "generate_speech", None)):
-                self._emit_media_failure(
-                    "Speech synthesis", raw_name,
-                    "no speech synthesis engine is available in this session.",
-                )
-                return True
-            if not text:
-                self._emit_media_failure("Speech synthesis", raw_name, "no text to speak was provided.")
-                return True
-
-            gen_kwargs: Dict[str, Any] = {}
-            voice = (attrs.get("voice") or "").strip()
-            if voice:
-                gen_kwargs["voice"] = voice
-
-            if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                status_line = f"* 🔊 Synthesizing speech '{raw_name}'...\n"
-                self.ai_message.content += status_line
-                _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                self._processing_block_open = True
-
-            generation_error = None
-            audio_bytes: Optional[bytes] = None
-            try:
-                result = tts.generate_speech(text, **gen_kwargs)
-                audio_bytes = self._decode_media_bytes(result, "audio")
-            except Exception as gen_ex:
-                trace_exception(gen_ex)
-                generation_error = _sanitize_host_paths(str(gen_ex))
-
-            if not audio_bytes:
-                self._emit_media_failure(
-                    "Speech synthesis", raw_name,
-                    generation_error or "the speech engine returned no usable data.",
-                )
-                return True
-
-            self._persist_media_artifact(audio_bytes, raw_name, "audio", ".mp3", text, "🔊")
-            return True
-        except Exception as ex:
-            trace_exception(ex)
-            ASCIIColors.error(f"[synthesize_speech] Failed to create audio artefact: {ex}")
-            return True
 
     def _handle_edit_video_tag(self, tag_str: str, body: str) -> bool:
         """Handles a closed <edit_video> tag: TTV edit_video call → artefact persistence.
@@ -6685,6 +6453,8 @@ class ChatMixin:
         enable_excel: bool,
         enable_pdf: bool,
         enable_office_files: bool,
+        enable_image_generation: bool = False,
+        enable_image_editing: bool = False,
     ) -> Dict[str, Any]:
         """Merges explicit flags with file-type auto-detection into one plan.
 
@@ -6710,6 +6480,8 @@ class ChatMixin:
             "enable_excel": bool(enable_excel),
             "enable_pdf": bool(enable_pdf),
             "enable_office_files": bool(enable_office_files),
+            "enable_image_generation": bool(enable_image_generation),
+            "enable_image_editing": bool(enable_image_editing),
         }
 
         office_requests: Dict[str, str] = {}
@@ -6721,6 +6493,16 @@ class ChatMixin:
             office_requests["excel_tools"] = "enable_excel"
         if enable_pdf:
             office_requests["pdf_tools"] = "enable_pdf"
+        # Image editing/generation: the only multimodal image library shipped
+        # under default_tools is ``image_editing_tools`` (tool_edit_image).
+        # There is no separate ``image_generation_tools`` library — generation
+        # is a TTI binding concern surfaced elsewhere. Admitting the editing
+        # library whenever EITHER image flag is set lets the LLM edit images
+        # produced during the same turn.
+        if enable_image_generation or enable_image_editing:
+            office_requests["image_editing_tools"] = (
+                "enable_image_editing" if enable_image_editing else "enable_image_generation"
+            )
 
         auto_admitted: List[str] = []
         for ext, (library_stem, flag_name) in self._OFFICE_EXT_TO_LIBRARY.items():
@@ -8429,526 +8211,8 @@ class ChatMixin:
                     f"'{getattr(_rag_doc_tools_seed_binding, 'store_name', '?')}'."
                 )
 
-        # ── 🎬🎵🔊 MEDIA CALLABLE TOOLS (PER-TURN ADMISSION) ──
-        # Tool registration for the three media modalities the chat() flags opt
-        # into. Registration is admission, not execution: each callable resolves
-        # the LIVE binding at call time and degrades to a structured failure
-        # when the binding is absent, so a lazily-materialised binding cannot
-        # produce a crash mid-turn.
-        #
-        # Gating contract (mirrors the TTI doctrine gate):
-        #   • the caller asked for the tool (enable_* kwarg), AND
-        #   • the modality is configured (live binding OR profile registry).
-        # The orchestrator persona never holds executable grammar, so it is
-        # excluded from every branch.
         if not _persona_active:
             _client_for_media = getattr(self, "lollmsClient", None)
-
-            def _media_configured(binding_attr: str, registry_attr: str, method_name: str) -> bool:
-                binding = getattr(_client_for_media, binding_attr, None) if _client_for_media else None
-                if binding is not None and callable(getattr(binding, method_name, None)):
-                    return True
-                return bool(getattr(_client_for_media, registry_attr, None)) if _client_for_media else False
-
-            def _media_resolve_binding(binding_attr: str) -> Any:
-                return getattr(_client_for_media, binding_attr, None) if _client_for_media else None
-
-            def _media_missing_error(binding_attr: str, registry_attr: str, action_label: str) -> Dict[str, Any]:
-                has_profiles = bool(getattr(_client_for_media, registry_attr, None)) if _client_for_media else False
-                reason = (
-                    "the binding failed to initialize (profiles are configured — check the "
-                    "model profile configuration)"
-                    if has_profiles else
-                    "no model profiles are configured for this modality"
-                )
-                return {
-                    "success": False,
-                    "error": f"{action_label} is unavailable: {reason}.",
-                }
-
-            def _media_persist_artifact(
-                output_bytes: bytes,
-                file_name: str,
-                media_kind: str,
-                default_ext: str,
-                prompt_summary: str,
-            ) -> Dict[str, Any]:
-                """Writes bytes to the workspace and registers a metadata-card artefact.
-
-                AS-IS doctrine: the physical file is the source of truth; the DB
-                record carries only a metadata card (no embedded bytes). The
-                workspace write is the success criterion — a DB failure degrades
-                to a warning so the file is never lost.
-                """
-                safe_name = (file_name or "").replace("\\", "/").strip().lstrip("/")
-                if not safe_name:
-                    safe_name = f"{media_kind}_{uuid.uuid4().hex[:8]}{default_ext}"
-                ext = Path(safe_name).suffix.lower()
-                if not ext:
-                    safe_name = f"{safe_name}{default_ext}"
-                    ext = default_ext
-
-                ws_root = _resolve_tool_workspace_root(self)
-                disk_path = ws_root / safe_name
-                try:
-                    disk_path.parent.mkdir(parents=True, exist_ok=True)
-                    disk_path.write_bytes(output_bytes)
-                except Exception as write_ex:
-                    trace_exception(write_ex)
-                    return {
-                        "success": False,
-                        "error": _sanitize_host_paths(
-                            f"Failed to write '{safe_name}' to the workspace: {write_ex}"
-                        ),
-                    }
-
-                meta_card = (
-                    f"### {media_kind.capitalize()}: `{safe_name}`\n\n"
-                    f"Generated via the {media_kind} engine.\n"
-                    f"- **Type**: {media_kind.capitalize()} (AS-IS physical artefact)\n"
-                    f"- **Prompt**: {(prompt_summary or '')[:200]}\n"
-                    f"- **Location**: `./{safe_name}`\n\n"
-                    f"> **Action**: Reference this file directly in your answer with "
-                    f"`./{safe_name}`."
-                )
-                artefact_type = (
-                    "video" if media_kind == "video"
-                    else "audio"
-                )
-                try:
-                    self.artefacts.add(
-                        title=safe_name,
-                        artefact_type=artefact_type,
-                        content=meta_card,
-                        file_ext=ext,
-                        version=1,
-                        read_only=False,
-                    )
-                except Exception as persist_ex:
-                    ASCIIColors.warning(
-                        f"[ChatMixin] {media_kind.capitalize()} file '{safe_name}' was written to disk "
-                        f"but artefact registration failed: {persist_ex}"
-                    )
-                try:
-                    object.__setattr__(
-                        self, "_workspace_write_revision",
-                        int(getattr(self, "_workspace_write_revision", 0)) + 1,
-                    )
-                except Exception:
-                    pass
-                return {
-                    "success": True,
-                    "file_name": safe_name,
-                    "workspace_path": safe_name,
-                    "size_bytes": len(output_bytes),
-                }
-
-            # ── VIDEO TOOLS ──
-            if kwargs.get("enable_generate_video") and _media_configured(
-                "ttv", "ttv_model_profiles_registry", "generate_video"
-            ):
-                def tool_generate_video(prompt: str, name: str = "", duration: int = 0,
-                                        width: int = 0, height: int = 0, fps: int = 0,
-                                        seed: int = -1, negative_prompt: str = "") -> Dict[str, Any]:
-                    """Generates a video from a text prompt and saves it to the workspace.
-
-                    Parameters
-                    ----------
-                    prompt : str
-                        Vivid description of the video (subject, motion, camera style).
-                    name : str
-                        Optional output file name (`.mp4` appended when omitted).
-                    duration : int
-                        Optional length in seconds (0 → engine default).
-                    width, height, fps, seed : int
-                        Optional engine-specific overrides (0/-1 → engine default).
-                    negative_prompt : str
-                        Optional description of what to avoid.
-                    """
-                    binding = _media_resolve_binding("ttv")
-                    if binding is None or not callable(getattr(binding, "generate_video", None)):
-                        return _media_missing_error("ttv", "ttv_model_profiles_registry", "Video generation")
-                    gen_kwargs: Dict[str, Any] = {}
-                    for key, value in (("duration", duration), ("width", width),
-                                       ("height", height), ("fps", fps), ("seed", seed)):
-                        if isinstance(value, int) and value > 0:
-                            gen_kwargs[key] = value
-                    if negative_prompt and negative_prompt.strip():
-                        gen_kwargs["negative_prompt"] = negative_prompt.strip()
-                    try:
-                        result = binding.generate_video(prompt, **gen_kwargs)
-                    except Exception as gen_ex:
-                        trace_exception(gen_ex)
-                        return {"success": False, "error": _sanitize_host_paths(str(gen_ex))}
-                    if isinstance(result, (bytes, bytearray)):
-                        video_bytes = bytes(result)
-                    elif isinstance(result, str) and result.strip():
-                        try:
-                            video_bytes = base64.b64decode(
-                                re.sub(r'^data:video/[^;]+;base64,', '', result.strip())
-                            )
-                        except Exception:
-                            return {"success": False, "error": "The video engine returned an undecodable payload."}
-                    elif isinstance(result, dict):
-                        video_bytes = b""
-                        for key in ("video", "video_bytes", "bytes", "data", "b64"):
-                            value = result.get(key)
-                            if isinstance(value, (bytes, bytearray)):
-                                video_bytes = bytes(value)
-                                break
-                            if isinstance(value, str) and value.strip():
-                                video_bytes = base64.b64decode(
-                                    re.sub(r'^data:video/[^;]+;base64,', '', value.strip())
-                                )
-                                break
-                        if not video_bytes:
-                            return {"success": False, "error": "The video engine returned no usable data."}
-                    else:
-                        return {"success": False, "error": "The video engine returned an unsupported payload type."}
-                    return _media_persist_artifact(video_bytes, name, "video", ".mp4", prompt)
-
-                active_tools["tool_generate_video"] = {
-                    "name": "tool_generate_video",
-                    "description": (
-                        "Generates a video from a text prompt and saves it to the "
-                        "workspace. Use this for any new video/clip/animation request. "
-                        "Returns the workspace-relative file path."
-                    ),
-                    "parameters": [
-                        {"name": "prompt", "type": "string",
-                         "description": "Vivid description of the video to generate."},
-                        {"name": "name", "type": "string", "optional": True, "default": "",
-                         "description": "Optional output file name (extension appended when omitted)."},
-                        {"name": "duration", "type": "integer", "optional": True, "default": 0,
-                         "description": "Optional length in seconds (0 → engine default)."},
-                        {"name": "width", "type": "integer", "optional": True, "default": 0,
-                         "description": "Optional width in pixels (0 → engine default)."},
-                        {"name": "height", "type": "integer", "optional": True, "default": 0,
-                         "description": "Optional height in pixels (0 → engine default)."},
-                        {"name": "fps", "type": "integer", "optional": True, "default": 0,
-                         "description": "Optional frames per second (0 → engine default)."},
-                        {"name": "seed", "type": "integer", "optional": True, "default": -1,
-                         "description": "Optional deterministic seed (-1 → engine default)."},
-                        {"name": "negative_prompt", "type": "string", "optional": True, "default": "",
-                         "description": "Optional description of what to avoid."},
-                    ],
-                    "callable": tool_generate_video,
-                }
-                _dbg("[ChatMixin] Registered media tool 'tool_generate_video'.")
-
-            if kwargs.get("enable_edit_video") and _media_configured(
-                "ttv", "ttv_model_profiles_registry", "edit_video"
-            ):
-                def tool_edit_video(source: str, prompt: str, name: str = "") -> Dict[str, Any]:
-                    """Applies a content modification to an existing workspace video.
-
-                    Parameters
-                    ----------
-                    source : str
-                        Exact workspace file name of the video to modify.
-                    prompt : str
-                        Instructions describing the modification.
-                    name : str
-                        Optional output file name.
-                    """
-                    binding = _media_resolve_binding("ttv")
-                    if binding is None or not callable(getattr(binding, "edit_video", None)):
-                        return _media_missing_error("ttv", "ttv_model_profiles_registry", "Video editing")
-                    if not source or not str(source).strip():
-                        return {"success": False, "error": "`source` is required (workspace file name of the video to edit)."}
-                    if not prompt or not str(prompt).strip():
-                        return {"success": False, "error": "`prompt` is required (describe the modification)."}
-                    ws_root = _resolve_tool_workspace_root(self)
-                    source_path = ws_root / str(source).replace("\\", "/").strip().lstrip("/")
-                    if not source_path.is_file():
-                        return {"success": False, "error": f"Source video '{source}' was not found in the workspace."}
-                    source_bytes = source_path.read_bytes()
-                    try:
-                        result = binding.edit_video(source_bytes, prompt.strip())
-                    except Exception as edit_ex:
-                        trace_exception(edit_ex)
-                        return {"success": False, "error": _sanitize_host_paths(str(edit_ex))}
-                    if isinstance(result, (bytes, bytearray)):
-                        video_bytes = bytes(result)
-                    elif isinstance(result, str) and result.strip():
-                        try:
-                            video_bytes = base64.b64decode(
-                                re.sub(r'^data:video/[^;]+;base64,', '', result.strip())
-                            )
-                        except Exception:
-                            return {"success": False, "error": "The video editor returned an undecodable payload."}
-                    elif isinstance(result, dict):
-                        video_bytes = b""
-                        for key in ("video", "video_bytes", "bytes", "data", "b64"):
-                            value = result.get(key)
-                            if isinstance(value, (bytes, bytearray)):
-                                video_bytes = bytes(value)
-                                break
-                            if isinstance(value, str) and value.strip():
-                                video_bytes = base64.b64decode(
-                                    re.sub(r'^data:video/[^;]+;base64,', '', value.strip())
-                                )
-                                break
-                        if not video_bytes:
-                            return {"success": False, "error": "The video editor returned no usable data."}
-                    else:
-                        return {"success": False, "error": "The video editor returned an unsupported payload type."}
-                    out_name = name or f"{Path(str(source)).stem}_edited.mp4"
-                    return _media_persist_artifact(video_bytes, out_name, "video", ".mp4", prompt)
-
-                active_tools["tool_edit_video"] = {
-                    "name": "tool_edit_video",
-                    "description": (
-                        "Modifies an existing workspace video (trim, extend, restyle, "
-                        "add subtitles, change pacing). Returns the workspace-relative "
-                        "path of the edited file."
-                    ),
-                    "parameters": [
-                        {"name": "source", "type": "string",
-                         "description": "Exact workspace file name of the video to modify."},
-                        {"name": "prompt", "type": "string",
-                         "description": "Instructions describing the modification."},
-                        {"name": "name", "type": "string", "optional": True, "default": "",
-                         "description": "Optional output file name."},
-                    ],
-                    "callable": tool_edit_video,
-                }
-                _dbg("[ChatMixin] Registered media tool 'tool_edit_video'.")
-
-            # ── MUSIC TOOLS ──
-            if kwargs.get("enable_generate_music") and _media_configured(
-                "ttm", "ttm_model_profiles_registry", "generate_music"
-            ):
-                def tool_generate_music(prompt: str, name: str = "", duration: int = 0,
-                                        instrumental: bool = False) -> Dict[str, Any]:
-                    """Generates a music track from a text brief and saves it to the workspace.
-
-                    Parameters
-                    ----------
-                    prompt : str
-                        Musical brief (genre, mood, instrumentation, tempo, structure,
-                        and — when vocals are wanted — the lyrics).
-                    name : str
-                        Optional output file name (`.mp3` appended when omitted).
-                    duration : int
-                        Optional clip length in seconds (0 → engine default).
-                    instrumental : bool
-                        True to request an instrumental (no vocals).
-                    """
-                    binding = _media_resolve_binding("ttm")
-                    if binding is None or not callable(getattr(binding, "generate_music", None)):
-                        return _media_missing_error("ttm", "ttm_model_profiles_registry", "Music generation")
-                    gen_kwargs: Dict[str, Any] = {}
-                    if isinstance(duration, int) and duration > 0:
-                        gen_kwargs["duration"] = duration
-                    if instrumental:
-                        gen_kwargs["instrumental"] = True
-                    try:
-                        result = binding.generate_music(prompt, **gen_kwargs)
-                    except Exception as gen_ex:
-                        trace_exception(gen_ex)
-                        return {"success": False, "error": _sanitize_host_paths(str(gen_ex))}
-                    if isinstance(result, (bytes, bytearray)):
-                        audio_bytes = bytes(result)
-                    elif isinstance(result, str) and result.strip():
-                        try:
-                            audio_bytes = base64.b64decode(
-                                re.sub(r'^data:audio/[^;]+;base64,', '', result.strip())
-                            )
-                        except Exception:
-                            return {"success": False, "error": "The music engine returned an undecodable payload."}
-                    elif isinstance(result, dict):
-                        audio_bytes = b""
-                        for key in ("audio", "audio_bytes", "bytes", "data", "b64"):
-                            value = result.get(key)
-                            if isinstance(value, (bytes, bytearray)):
-                                audio_bytes = bytes(value)
-                                break
-                            if isinstance(value, str) and value.strip():
-                                audio_bytes = base64.b64decode(
-                                    re.sub(r'^data:audio/[^;]+;base64,', '', value.strip())
-                                )
-                                break
-                        if not audio_bytes:
-                            return {"success": False, "error": "The music engine returned no usable data."}
-                    else:
-                        return {"success": False, "error": "The music engine returned an unsupported payload type."}
-                    return _media_persist_artifact(audio_bytes, name, "audio", ".mp3", prompt)
-
-                active_tools["tool_generate_music"] = {
-                    "name": "tool_generate_music",
-                    "description": (
-                        "Generates a music track from a text brief and saves it to the "
-                        "workspace. Use for any new song/score/background-music request. "
-                        "Returns the workspace-relative file path."
-                    ),
-                    "parameters": [
-                        {"name": "prompt", "type": "string",
-                         "description": "Musical brief (genre, mood, instrumentation, lyrics when vocals are wanted)."},
-                        {"name": "name", "type": "string", "optional": True, "default": "",
-                         "description": "Optional output file name (extension appended when omitted)."},
-                        {"name": "duration", "type": "integer", "optional": True, "default": 0,
-                         "description": "Optional clip length in seconds (0 → engine default)."},
-                        {"name": "instrumental", "type": "boolean", "optional": True, "default": False,
-                         "description": "True to request an instrumental (no vocals)."},
-                    ],
-                    "callable": tool_generate_music,
-                }
-                _dbg("[ChatMixin] Registered media tool 'tool_generate_music'.")
-
-            if kwargs.get("enable_edit_music") and _media_configured(
-                "ttm", "ttm_model_profiles_registry", "edit_music"
-            ):
-                def tool_edit_music(source: str, prompt: str, name: str = "") -> Dict[str, Any]:
-                    """Applies a content modification to an existing workspace audio track.
-
-                    Parameters
-                    ----------
-                    source : str
-                        Exact workspace file name of the audio to modify.
-                    prompt : str
-                        Instructions describing the modification.
-                    name : str
-                        Optional output file name.
-                    """
-                    binding = _media_resolve_binding("ttm")
-                    if binding is None or not callable(getattr(binding, "edit_music", None)):
-                        return _media_missing_error("ttm", "ttm_model_profiles_registry", "Music editing")
-                    if not source or not str(source).strip():
-                        return {"success": False, "error": "`source` is required (workspace file name of the audio to edit)."}
-                    if not prompt or not str(prompt).strip():
-                        return {"success": False, "error": "`prompt` is required (describe the modification)."}
-                    ws_root = _resolve_tool_workspace_root(self)
-                    source_path = ws_root / str(source).replace("\\", "/").strip().lstrip("/")
-                    if not source_path.is_file():
-                        return {"success": False, "error": f"Source audio '{source}' was not found in the workspace."}
-                    source_bytes = source_path.read_bytes()
-                    try:
-                        result = binding.edit_music(source_bytes, prompt.strip())
-                    except Exception as edit_ex:
-                        trace_exception(edit_ex)
-                        return {"success": False, "error": _sanitize_host_paths(str(edit_ex))}
-                    if isinstance(result, (bytes, bytearray)):
-                        audio_bytes = bytes(result)
-                    elif isinstance(result, str) and result.strip():
-                        try:
-                            audio_bytes = base64.b64decode(
-                                re.sub(r'^data:audio/[^;]+;base64,', '', result.strip())
-                            )
-                        except Exception:
-                            return {"success": False, "error": "The music editor returned an undecodable payload."}
-                    elif isinstance(result, dict):
-                        audio_bytes = b""
-                        for key in ("audio", "audio_bytes", "bytes", "data", "b64"):
-                            value = result.get(key)
-                            if isinstance(value, (bytes, bytearray)):
-                                audio_bytes = bytes(value)
-                                break
-                            if isinstance(value, str) and value.strip():
-                                audio_bytes = base64.b64decode(
-                                    re.sub(r'^data:audio/[^;]+;base64,', '', value.strip())
-                                )
-                                break
-                        if not audio_bytes:
-                            return {"success": False, "error": "The music editor returned no usable data."}
-                    else:
-                        return {"success": False, "error": "The music editor returned an unsupported payload type."}
-                    out_name = name or f"{Path(str(source)).stem}_edited.mp3"
-                    return _media_persist_artifact(audio_bytes, out_name, "audio", ".mp3", prompt)
-
-                active_tools["tool_edit_music"] = {
-                    "name": "tool_edit_music",
-                    "description": (
-                        "Modifies an existing workspace audio track (extend, remix, "
-                        "change instrumentation, adjust tempo). Returns the "
-                        "workspace-relative path of the edited file."
-                    ),
-                    "parameters": [
-                        {"name": "source", "type": "string",
-                         "description": "Exact workspace file name of the audio to modify."},
-                        {"name": "prompt", "type": "string",
-                         "description": "Instructions describing the modification."},
-                        {"name": "name", "type": "string", "optional": True, "default": "",
-                         "description": "Optional output file name."},
-                    ],
-                    "callable": tool_edit_music,
-                }
-                _dbg("[ChatMixin] Registered media tool 'tool_edit_music'.")
-
-            # ── SPEECH SYNTHESIS TOOL ──
-            if kwargs.get("enable_synthesize_speech") and _media_configured(
-                "tts", "tts_model_profiles_registry", "generate_speech"
-            ):
-                def tool_synthesize_speech(text: str, name: str = "", voice: str = "") -> Dict[str, Any]:
-                    """Converts text to spoken audio and saves it to the workspace.
-
-                    Parameters
-                    ----------
-                    text : str
-                        The exact text to be spoken aloud.
-                    name : str
-                        Optional output file name (`.mp3` appended when omitted).
-                    voice : str
-                        Optional engine-specific voice name or id (empty → engine default).
-                    """
-                    binding = _media_resolve_binding("tts")
-                    if binding is None or not callable(getattr(binding, "generate_speech", None)):
-                        return _media_missing_error("tts", "tts_model_profiles_registry", "Speech synthesis")
-                    if not text or not str(text).strip():
-                        return {"success": False, "error": "`text` is required (the text to speak)."}
-                    gen_kwargs: Dict[str, Any] = {}
-                    if voice and str(voice).strip():
-                        gen_kwargs["voice"] = str(voice).strip()
-                    try:
-                        result = binding.generate_speech(text.strip(), **gen_kwargs)
-                    except Exception as gen_ex:
-                        trace_exception(gen_ex)
-                        return {"success": False, "error": _sanitize_host_paths(str(gen_ex))}
-                    if isinstance(result, (bytes, bytearray)):
-                        audio_bytes = bytes(result)
-                    elif isinstance(result, str) and result.strip():
-                        try:
-                            audio_bytes = base64.b64decode(
-                                re.sub(r'^data:audio/[^;]+;base64,', '', result.strip())
-                            )
-                        except Exception:
-                            return {"success": False, "error": "The speech engine returned an undecodable payload."}
-                    elif isinstance(result, dict):
-                        audio_bytes = b""
-                        for key in ("audio", "audio_bytes", "bytes", "data", "b64"):
-                            value = result.get(key)
-                            if isinstance(value, (bytes, bytearray)):
-                                audio_bytes = bytes(value)
-                                break
-                            if isinstance(value, str) and value.strip():
-                                audio_bytes = base64.b64decode(
-                                    re.sub(r'^data:audio/[^;]+;base64,', '', value.strip())
-                                )
-                                break
-                        if not audio_bytes:
-                            return {"success": False, "error": "The speech engine returned no usable data."}
-                    else:
-                        return {"success": False, "error": "The speech engine returned an unsupported payload type."}
-                    return _media_persist_artifact(audio_bytes, name, "audio", ".mp3", text)
-
-                active_tools["tool_synthesize_speech"] = {
-                    "name": "tool_synthesize_speech",
-                    "description": (
-                        "Converts text to spoken audio and saves it to the workspace. "
-                        "Use for narration, voice-over, or any text-to-speech request. "
-                        "Returns the workspace-relative file path."
-                    ),
-                    "parameters": [
-                        {"name": "text", "type": "string",
-                         "description": "The exact text to be spoken aloud."},
-                        {"name": "name", "type": "string", "optional": True, "default": "",
-                         "description": "Optional output file name (extension appended when omitted)."},
-                        {"name": "voice", "type": "string", "optional": True, "default": "",
-                         "description": "Optional engine-specific voice name or id."},
-                    ],
-                    "callable": tool_synthesize_speech,
-                }
-                _dbg("[ChatMixin] Registered media tool 'tool_synthesize_speech'.")
 
         if personality and hasattr(personality, "skills_manager") and personality.skills_manager and not _persona_active:
             sm = personality.skills_manager
@@ -9110,6 +8374,8 @@ class ChatMixin:
             # extensions. The resulting session_flags dict is delivered to the
             # LCP binding so its fail-closed gate admits every library we plan
             # to mount later this turn.
+            _enable_image_generation = bool(kwargs.get("enable_image_generation", False))
+            _enable_image_editing = bool(kwargs.get("enable_image_editing", False))
             _admission_plan = self._resolve_toolset_admission(
                 workspace_dir=workspace_dir,
                 enable_powerpoint=enable_powerpoint,
@@ -9117,6 +8383,8 @@ class ChatMixin:
                 enable_excel=enable_excel,
                 enable_pdf=enable_pdf,
                 enable_office_files=enable_office_files,
+                enable_image_generation=_enable_image_generation,
+                enable_image_editing=_enable_image_editing,
             )
             object.__setattr__(self, "_turn_toolset_admission", _admission_plan)
 
@@ -9245,200 +8513,6 @@ class ChatMixin:
                     "tool was admitted — check that the 'git_manager' LCP library is "
                     "discoverable by the LCP binding."
                 )
-
-        # ── 🎬🎵🗣️ MEDIA GENERATION TOOLS (FLAG + CAPABILITY GATED) ──
-        # Each flag registers ONE callable tool wired to the corresponding
-        # client binding method. The tool is only added when the binding method
-        # is callable OR when a model profile is configured (doctrine/gating
-        # parity with the prompt injection). Tools resolve the binding at
-        # call time; a missing binding surfaces a structured error to the LLM.
-        enable_generate_video = bool(kwargs.get("enable_generate_video", False))
-        enable_edit_video = bool(kwargs.get("enable_edit_video", False))
-        enable_generate_music = bool(kwargs.get("enable_generate_music", False))
-        enable_edit_music = bool(kwargs.get("enable_edit_music", False))
-        enable_synthesize_speech = bool(kwargs.get("enable_synthesize_speech", False))
-
-        _client_for_media = self.lollmsClient
-
-        def _resolve_binding_b64(method_owner: Any, method_name: str, invoke: Callable[[], Any]) -> Dict[str, Any]:
-            method = getattr(method_owner, method_name, None) if method_owner is not None else None
-            if not callable(method):
-                return {"success": False, "error": f"No engine exposes '{method_name}' in this session."}
-            try:
-                result = invoke()
-            except Exception as exc:
-                trace_exception(exc)
-                return {"success": False, "error": _sanitize_host_paths(str(exc))}
-            if isinstance(result, (bytes, bytearray)):
-                return {"success": True, "bytes_b64": base64.b64encode(bytes(result)).decode("ascii"), "format": "raw_bytes"}
-            if isinstance(result, str) and result.strip():
-                return {"success": True, "bytes_b64": re.sub(r'^data:[^;]+;base64,', '', result.strip()), "format": "base64_string"}
-            if isinstance(result, dict):
-                for key in ("video", "audio", "image", "bytes", "data", "b64", "b64_json"):
-                    value = result.get(key)
-                    if isinstance(value, (bytes, bytearray)):
-                        return {"success": True, "bytes_b64": base64.b64encode(bytes(value)).decode("ascii"), "format": "dict_bytes"}
-                    if isinstance(value, str) and value.strip():
-                        return {"success": True, "bytes_b64": re.sub(r'^data:[^;]+;base64,', '', value.strip()), "format": "dict_b64"}
-            return {"success": False, "error": f"'{method_name}' returned no usable payload."}
-
-        if enable_generate_video:
-            def _tool_generate_video(prompt: str, name: str = "", duration: int = 0, width: int = 0, height: int = 0, fps: int = 0, seed: int = 0, negative_prompt: str = "") -> Dict[str, Any]:
-                """Generates a NEW video from a text prompt. Writes to the workspace and returns the file path."""
-                ttv = getattr(_client_for_media, "ttv", None)
-                kwargs_in: Dict[str, Any] = {}
-                if duration: kwargs_in["duration"] = int(duration)
-                if width: kwargs_in["width"] = int(width)
-                if height: kwargs_in["height"] = int(height)
-                if fps: kwargs_in["fps"] = int(fps)
-                if seed: kwargs_in["seed"] = int(seed)
-                if negative_prompt: kwargs_in["negative_prompt"] = negative_prompt
-                payload = _resolve_binding_b64(ttv, "generate_video", lambda: ttv.generate_video(prompt, **kwargs_in))
-                if not payload.get("success"):
-                    return payload
-                return _persist_media_tool_output(payload, name or "generated_video.mp4", ".mp4", "video")
-
-            active_tools["tool_generate_video"] = {
-                "name": "tool_generate_video",
-                "description": "Generate a NEW video from a text prompt via the TTV engine. Writes the result to the workspace and returns its path.",
-                "parameters": [
-                    {"name": "prompt", "type": "string", "description": "Descriptive prompt for the video."},
-                    {"name": "name", "type": "string", "description": "Output file name (mp4/webm). Optional.", "optional": True, "default": ""},
-                    {"name": "duration", "type": "int", "description": "Duration in seconds. Optional.", "optional": True, "default": 0},
-                    {"name": "width", "type": "int", "description": "Frame width in pixels. Optional.", "optional": True, "default": 0},
-                    {"name": "height", "type": "int", "description": "Frame height in pixels. Optional.", "optional": True, "default": 0},
-                    {"name": "fps", "type": "int", "description": "Frames per second. Optional.", "optional": True, "default": 0},
-                    {"name": "seed", "type": "int", "description": "Random seed for reproducibility. Optional.", "optional": True, "default": 0},
-                    {"name": "negative_prompt", "type": "string", "description": "What to avoid in the video. Optional.", "optional": True, "default": ""},
-                ],
-                "callable": _tool_generate_video,
-            }
-
-        if enable_edit_video:
-            def _tool_edit_video(source: str, prompt: str, name: str = "", duration: int = 0, width: int = 0, height: int = 0, fps: int = 0, seed: int = 0) -> Dict[str, Any]:
-                """Edits an EXISTING workspace video. Returns the edited file path."""
-                ttv = getattr(_client_for_media, "ttv", None)
-                ws_root = _resolve_tool_workspace_root(self)
-                src_candidate = (ws_root / (source or "").replace("\\", "/").lstrip("/")).resolve()
-                if not str(src_candidate).startswith(str(ws_root)) or not src_candidate.is_file():
-                    return {"success": False, "error": f"Source video '{source}' not found in the workspace."}
-                kwargs_in: Dict[str, Any] = {}
-                if duration: kwargs_in["duration"] = int(duration)
-                if width: kwargs_in["width"] = int(width)
-                if height: kwargs_in["height"] = int(height)
-                if fps: kwargs_in["fps"] = int(fps)
-                if seed: kwargs_in["seed"] = int(seed)
-                payload = _resolve_binding_b64(
-                    ttv, "edit_video", lambda: ttv.edit_video(video=str(src_candidate), prompt=prompt, **kwargs_in)
-                )
-                if not payload.get("success"):
-                    return payload
-                return _persist_media_tool_output(payload, name or f"edited_{Path(source).name}", ".mp4", "video")
-
-            active_tools["tool_edit_video"] = {
-                "name": "tool_edit_video",
-                "description": "Edit an EXISTING workspace video via the TTV engine. Writes the edited result to the workspace and returns its path.",
-                "parameters": [
-                    {"name": "source", "type": "string", "description": "Exact workspace file name of the video to edit."},
-                    {"name": "prompt", "type": "string", "description": "Instructions describing the edit."},
-                    {"name": "name", "type": "string", "description": "Output file name. Optional.", "optional": True, "default": ""},
-                    {"name": "duration", "type": "int", "description": "Duration in seconds (overrides source). Optional.", "optional": True, "default": 0},
-                    {"name": "width", "type": "int", "description": "Frame width. Optional.", "optional": True, "default": 0},
-                    {"name": "height", "type": "int", "description": "Frame height. Optional.", "optional": True, "default": 0},
-                    {"name": "fps", "type": "int", "description": "Frames per second. Optional.", "optional": True, "default": 0},
-                    {"name": "seed", "type": "int", "description": "Random seed. Optional.", "optional": True, "default": 0},
-                ],
-                "callable": _tool_edit_video,
-            }
-
-        if enable_generate_music:
-            def _tool_generate_music(prompt: str, name: str = "", duration: int = 0, genre: str = "", mood: str = "", seed: int = 0, negative_prompt: str = "") -> Dict[str, Any]:
-                """Generates NEW music from a text prompt. Returns the audio file path."""
-                ttm = getattr(_client_for_media, "ttm", None)
-                kwargs_in: Dict[str, Any] = {}
-                if duration: kwargs_in["duration"] = int(duration)
-                if genre: kwargs_in["genre"] = genre
-                if mood: kwargs_in["mood"] = mood
-                if seed: kwargs_in["seed"] = int(seed)
-                if negative_prompt: kwargs_in["negative_prompt"] = negative_prompt
-                payload = _resolve_binding_b64(ttm, "generate_music", lambda: ttm.generate_music(prompt, **kwargs_in))
-                if not payload.get("success"):
-                    return payload
-                return _persist_media_tool_output(payload, name or "generated_music.wav", ".wav", "audio")
-
-            active_tools["tool_generate_music"] = {
-                "name": "tool_generate_music",
-                "description": "Generate NEW music from a text prompt via the TTM engine. Writes the result to the workspace and returns its path.",
-                "parameters": [
-                    {"name": "prompt", "type": "string", "description": "Descriptive prompt for the music."},
-                    {"name": "name", "type": "string", "description": "Output file name (wav/mp3). Optional.", "optional": True, "default": ""},
-                    {"name": "duration", "type": "int", "description": "Duration in seconds. Optional.", "optional": True, "default": 0},
-                    {"name": "genre", "type": "string", "description": "Musical genre. Optional.", "optional": True, "default": ""},
-                    {"name": "mood", "type": "string", "description": "Musical mood. Optional.", "optional": True, "default": ""},
-                    {"name": "seed", "type": "int", "description": "Random seed. Optional.", "optional": True, "default": 0},
-                    {"name": "negative_prompt", "type": "string", "description": "What to avoid. Optional.", "optional": True, "default": ""},
-                ],
-                "callable": _tool_generate_music,
-            }
-
-        if enable_edit_music:
-            def _tool_edit_music(source: str, prompt: str, name: str = "", duration: int = 0, seed: int = 0) -> Dict[str, Any]:
-                """Edits an EXISTING workspace audio file. Returns the edited file path."""
-                ttm = getattr(_client_for_media, "ttm", None)
-                ws_root = _resolve_tool_workspace_root(self)
-                src_candidate = (ws_root / (source or "").replace("\\", "/").lstrip("/")).resolve()
-                if not str(src_candidate).startswith(str(ws_root)) or not src_candidate.is_file():
-                    return {"success": False, "error": f"Source audio '{source}' not found in the workspace."}
-                kwargs_in: Dict[str, Any] = {}
-                if duration: kwargs_in["duration"] = int(duration)
-                if seed: kwargs_in["seed"] = int(seed)
-                payload = _resolve_binding_b64(
-                    ttm, "edit_music", lambda: ttm.edit_music(audio=str(src_candidate), prompt=prompt, **kwargs_in)
-                )
-                if not payload.get("success"):
-                    return payload
-                return _persist_media_tool_output(payload, name or f"edited_{Path(source).name}", ".wav", "audio")
-
-            active_tools["tool_edit_music"] = {
-                "name": "tool_edit_music",
-                "description": "Edit an EXISTING workspace audio via the TTM engine. Writes the edited result to the workspace and returns its path.",
-                "parameters": [
-                    {"name": "source", "type": "string", "description": "Exact workspace file name of the audio to edit."},
-                    {"name": "prompt", "type": "string", "description": "Instructions describing the edit."},
-                    {"name": "name", "type": "string", "description": "Output file name. Optional.", "optional": True, "default": ""},
-                    {"name": "duration", "type": "int", "description": "Duration in seconds. Optional.", "optional": True, "default": 0},
-                    {"name": "seed", "type": "int", "description": "Random seed. Optional.", "optional": True, "default": 0},
-                ],
-                "callable": _tool_edit_music,
-            }
-
-        if enable_synthesize_speech:
-            def _tool_synthesize_speech(text: str, name: str = "", voice: str = "", language: str = "", speed: float = 0.0, pitch: float = 0.0) -> Dict[str, Any]:
-                """Synthesizes TEXT to spoken audio via the TTS engine. Returns the audio file path."""
-                tts = getattr(_client_for_media, "tts", None)
-                kwargs_in: Dict[str, Any] = {}
-                if voice: kwargs_in["voice"] = voice
-                if language: kwargs_in["language"] = language
-                if speed: kwargs_in["speed"] = float(speed)
-                if pitch: kwargs_in["pitch"] = float(pitch)
-                payload = _resolve_binding_b64(tts, "generate_speech", lambda: tts.generate_speech(text, **kwargs_in))
-                if not payload.get("success"):
-                    return payload
-                return _persist_media_tool_output(payload, name or "speech.wav", ".wav", "audio")
-
-            active_tools["tool_synthesize_speech"] = {
-                "name": "tool_synthesize_speech",
-                "description": "Convert TEXT to spoken audio via the TTS engine. Writes the result to the workspace and returns its path.",
-                "parameters": [
-                    {"name": "text", "type": "string", "description": "The exact text to be spoken."},
-                    {"name": "name", "type": "string", "description": "Output file name (wav/mp3). Optional.", "optional": True, "default": ""},
-                    {"name": "voice", "type": "string", "description": "Voice identifier. Optional.", "optional": True, "default": ""},
-                    {"name": "language", "type": "string", "description": "Language code (e.g. 'en'). Optional.", "optional": True, "default": ""},
-                    {"name": "speed", "type": "float", "description": "Speech rate multiplier. Optional.", "optional": True, "default": 0.0},
-                    {"name": "pitch", "type": "float", "description": "Pitch multiplier. Optional.", "optional": True, "default": 0.0},
-                ],
-                "callable": _tool_synthesize_speech,
-            }
 
         if debug:
             if active_tools:
@@ -9728,6 +8802,242 @@ class ChatMixin:
         )
         return _admitted
 
+    # ── 🔧 EXTRACTED HELPERS (from monolithic chat() — behavior-identical) ──
+
+    def _digest_params(self, params: Dict[str, Any]) -> str:
+        """Compact, stringified rendering of tool params for digest lines."""
+        try:
+            rendered = json.dumps(params, ensure_ascii=False, default=str)
+        except Exception:
+            rendered = str(params)
+        if len(rendered) > 160:
+            rendered = rendered[:157] + "..."
+        return rendered
+
+    def _current_workspace_revision(self) -> int:
+        """Current workspace write revision counter (used for loop-guard epochs)."""
+        return int(getattr(self, "_workspace_write_revision", 0))
+
+    def _active_llm_has_vision(self) -> bool:
+        """True when the active LLM binding has vision capability (direct or via child)."""
+        active_llm = getattr(self.lollmsClient, "llm", None)
+        if not active_llm:
+            return False
+        if getattr(active_llm, "vision_enabled", False):
+            return True
+        if hasattr(active_llm, "child_bindings"):
+            for child in active_llm.child_bindings.values():
+                if getattr(child, "vision_enabled", False):
+                    return True
+        return False
+
+    @staticmethod
+    def _split_rounds(virtual_history: List[Any]) -> List[List[Any]]:
+        """Splits virtual_history into 'rounds' delimited by user messages."""
+        rounds: List[List[Any]] = []
+        current: List[Any] = []
+        for vh in virtual_history:
+            current.append(vh)
+            if vh.sender_type == "user":
+                rounds.append(current)
+                current = []
+        if current:
+            rounds.append(current)
+        return rounds
+
+    def _drop_round_from_virtual_history(self, virtual_history: List[Any], round_id: int) -> None:
+        """Removes one action round (identified by its 1-based index) from
+        `virtual_history` in-place. The list object identity is preserved
+        (slice assignment), matching the original closure's mutation contract.
+        """
+        rounds = self._split_rounds(virtual_history)
+        kept: List[Any] = []
+        for i, msgs in enumerate(rounds, start=1):
+            if i == round_id:
+                continue
+            kept.extend(msgs)
+        virtual_history[:] = kept
+
+    @staticmethod
+    def _snapshot_workspace(root: Path) -> Dict[str, Any]:
+        """Fast workspace snapshot for artifact diffing.
+
+        Uses `os.scandir`-based recursion with `stat()` only — it
+        NEVER reads file contents. The change-detection key is
+        `(size, mtime_ns)`, the same O(1)-per-file technique used by
+        rsync / git-status / watchman. This makes the snapshot cost
+        proportional to the NUMBER of files, not their total byte
+        size — the previous `read_text()` approach loaded every
+        multi-MB screenshot or artifact into memory on every tool
+        call, which is the dominant latency source in computer-use
+        loops.
+
+        Internal directories (`.versions`, `_debug_dumps`) are
+        skipped: they are artifact-version mirrors and debug dumps,
+        never tool-produced workspace files.
+
+        The returned dict preserves the previous shape
+        (`{rel_path: {"hash", "mtime", "path", "content"}}`) so all
+        downstream consumers keep working unchanged. `content` is
+        always `None` (never read); `hash` is the `(size, mtime_ns)`
+        tuple, which is exactly what the diff needs.
+        """
+        snap: Dict[str, Any] = {}
+        if not root.exists():
+            return snap
+
+        _SKIP_DIR_NAMES = frozenset({".versions", "_debug_dumps"})
+        _stack: List[Path] = [root]
+        while _stack:
+            current = _stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name in _SKIP_DIR_NAMES:
+                                    continue
+                                _stack.append(Path(entry.path))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            rel = Path(entry.path).relative_to(root)
+                            snap[rel] = {
+                                "hash": (st.st_size, st.st_mtime_ns),
+                                "mtime": st.st_mtime,
+                                "path": Path(entry.path),
+                                "content": None,
+                            }
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return snap
+
+    @staticmethod
+    def _extract_leading_preamble(text: str) -> str:
+        """Returns the leading preamble sentence/word-block used for repetition matching.
+
+        The repetition is a *preamble* phenomenon: the model opens each round
+        with the same intent sentence ('I have all the information I need. Let
+        me now...') and only then (if ever) diverges. We therefore compare a
+        fixed-length prefix of the assistant's text, whitespace-normalised, so
+        minor trailing differences do not defeat detection.
+        """
+        normalised = re.sub(r'\s+', ' ', (text or '').strip())
+        return normalised[:200]
+
+    def _maybe_sync_active_artifacts_to_disk(self) -> None:
+        """Syncs active artifacts to disk UNLESS they are already synced
+        at the current workspace revision. Safe to call before every
+        tool execution — the debounce makes it O(1) on repeat calls.
+        """
+        current_rev = self._current_workspace_revision()
+        if getattr(self, "_last_full_artefact_sync_revision", -1) == current_rev:
+            return
+        try:
+            self.artefacts.sync_all_active_to_disk()
+            object.__setattr__(self, "_last_full_artefact_sync_revision", current_rev)
+        except Exception as sync_ex:
+            trace_exception(sync_ex)
+
+    def _count_msg_tokens_cached(self, text_val: str) -> int:
+        """Memoised token count for a single message text.
+
+        The cache is stored on `self._chat_token_cache` keyed by
+        `f"{len(text)}:{hash(text)}"` — a stable, content-aware key that
+        avoids expensive re-tokenisation across rounds (the same system
+        prompt and unchanged history blocks are counted ONCE per turn).
+        Falls back to `len(text) // 4` when `lollmsClient.count_tokens` is
+        unavailable.
+        """
+        if not text_val:
+            return 0
+        if not hasattr(self, "_chat_token_cache"):
+            object.__setattr__(self, "_chat_token_cache", {})
+        ckey = f"{len(text_val)}:{hash(text_val)}"
+        hit = self._chat_token_cache.get(ckey)
+        if hit is not None:
+            return hit
+        c_val = self.lollmsClient.count_tokens(text_val) or (len(text_val) // 4)
+        self._chat_token_cache[ckey] = c_val
+        return c_val
+
+    @staticmethod
+    def _wrap_telemetry_callback(user_cb: Callable, telemetry: Any) -> Callable:
+        """Wraps a user streaming callback to feed chunks into a GenerationTelemetry.
+
+        The wrapped callback forwards the ORIGINAL (chunk, msg_type, meta)
+        triple to `user_cb` and returns its return value — the telemetry tap
+        is a pure side observer that never alters the callback contract.
+        Returns `user_cb` unchanged when `user_cb` is None.
+        """
+        if user_cb is None:
+            return user_cb
+
+        def _telemetry_stream_callback(chunk, msg_type=None, meta=None):
+            try:
+                if isinstance(chunk, str) and telemetry is not None:
+                    telemetry.on_chunk(chunk)
+            except Exception:
+                pass
+            return user_cb(chunk, msg_type, meta)
+
+        return _telemetry_stream_callback
+
+    @staticmethod
+    def _previous_round_was_artifact_only_or_empty(virtual_history: List[Any]) -> bool:
+        """True when the last assistant round in virtual history carried no
+        prose — only functional tags (artifact/image) or nothing at all.
+
+        This is the mimicry-risk condition: a model that just saw an
+        artifact-only assistant turn tends to imitate that empty-prose shape
+        on the follow-up request instead of emitting the required action tag.
+        """
+        last_assistant = None
+        for vh in reversed(virtual_history):
+            if getattr(vh, "sender_type", "") == "assistant":
+                last_assistant = vh
+                break
+        if last_assistant is None:
+            return False
+        content = (getattr(last_assistant, "content", "") or "").strip()
+        if not content:
+            return True
+        stripped = re.sub(
+            r'<(?:artifact|artefact|generate_image|edit_image)\b[^>]*>.*?</(?:artifact|artefact|generate_image|edit_image)>',
+            '', content, flags=re.DOTALL | re.IGNORECASE,
+        )
+        stripped = re.sub(
+            r'<(?:artifact|artefact|generate_image|edit_image)\b[^>]*/?>',
+            '', stripped, flags=re.IGNORECASE,
+        )
+        stripped = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', stripped)
+        return not stripped.strip()
+
+    def _build_digest_line(self, action: Dict[str, Any]) -> str:
+        """Narrative digest line for one expired action (dropped from virtual_history)."""
+        kind = action.get("kind", "tool")
+        if kind == "tool":
+            name = action.get("name", "unknown")
+            params = self._digest_params(action.get("params", {}))
+            verdict = "succeeded" if action.get("success") else "failed"
+            return (
+                f"- (round {action.get('round', '?')}) Executed tool '{name}' "
+                f"with parameters {params} — the call {verdict}."
+            )
+        if kind == "artifact":
+            title = action.get("title", "untitled")
+            op = action.get("op", "updated")
+            version = action.get("version")
+            version_str = f" (now v{version})" if version else ""
+            return (
+                f"- (round {action.get('round', '?')}) {op} artifact '{title}'{version_str} "
+                f"in the workspace; its current content is loaded in the Active Artifacts zone."
+            )
+        return f"- (round {action.get('round', '?')}) Performed action: {action.get('detail', 'unknown action')}."
+
     def chat(
         self,
         user_message: str,
@@ -9755,8 +9065,6 @@ class ChatMixin:
         enable_inline_widgets:        bool = False,
         enable_forms:                 bool = False,
         remove_thinking_blocks:       bool = True,
-        enable_image_generation:      bool = True,
-        enable_image_editing:         bool = True,
         auto_activate_artefacts:      bool = True,
         enable_notes:                 bool = True,
         enable_skills:                bool = True,
@@ -9801,13 +9109,9 @@ class ChatMixin:
         enable_skill_editing:         bool = False,
         skill_editing_paths:          Optional[List[str]] = None,
 
-        enable_generate_video:        bool = False,
-        enable_edit_video:            bool = False,
-        enable_generate_music:        bool = False,
-        enable_edit_music:            bool = False,
-        enable_synthesize_speech:     bool = False,
-
-        **kwargs
+        enable_image_generation:      bool = True,
+        enable_image_editing:         Optional[bool] = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         """
         Runs the conversational loop, resolving RAG, tiered memories, and tool calls.
@@ -9821,8 +9125,7 @@ class ChatMixin:
             images: Optional list of image paths/base64 for multimodal input.
             streaming_callback: Optional callable to receive events like streamed chunks.
             remove_thinking_blocks (bool): If True, strips <think>...</think> blocks from output. Default True.
-            enable_image_generation (bool): Enable image generation capabilities. Default True.
-            enable_image_editing (bool): Enable image editing capabilities. Default True.
+
             auto_activate_artefacts (bool): Automatically activate created artifacts. Default True.
             enable_inline_widgets (bool): Enable inline widget support. Default False.
             enable_notes (bool): Enable note-taking functionality. Default True.
@@ -10047,42 +9350,6 @@ class ChatMixin:
             )
 
         callback = streaming_callback
-
-        if orchestrator_mode:
-            from ..lollms_agentic.runner import AgenticRunner
-            active_tools = self._resolve_active_tools(
-                personality=personality,
-                tools=tools,
-                enable_data_tools=enable_data_tools,
-                enable_code_execution=enable_code_execution,
-                debug=debug,
-                user_message=user_message,
-                suppress_images=suppress_images,
-                images=images,
-                orchestrator_mode=orchestrator_mode,
-                shell_autonomy_level=shell_autonomy_level,
-                python_autonomy_level=python_autonomy_level,
-                auto_approve_python=auto_approve_python,
-                confirm_handler=confirm_handler,
-                enable_computer_use=enable_computer_use,
-                allow_computer_use=allow_computer_use,
-                enable_generate_video=enable_generate_video,
-                enable_edit_video=enable_edit_video,
-                enable_generate_music=enable_generate_music,
-                enable_edit_music=enable_edit_music,
-                enable_synthesize_speech=enable_synthesize_speech,
-                **kwargs,
-            )
-            runner = AgenticRunner(
-                discussion=self,
-                tools_registry=active_tools,
-                callback=callback,
-                event_mode=event_mode,
-                max_orchestrator_rounds=resolved_max_rounds,
-                max_worker_rounds=max(2, resolved_max_rounds // 2),
-            )
-            return runner.run(user_message=user_message)
-
         debug_enabled = bool(debug_export) or bool(getattr(self, "_debug_mode", False))
 
         # ── 🤫 VERBOSE TELEMETRY GATE ──
@@ -10104,15 +9371,6 @@ class ChatMixin:
         object.__setattr__(self, "allow_dynamic_tools", allow_dynamic_tools)
         object.__setattr__(self, "remove_thinking_blocks", remove_thinking_blocks)
         object.__setattr__(self, "_orchestrator_mode", orchestrator_mode)
-
-        # ── 🌳 WORKSPACE TREE COMPACTION (ON-DEMAND TREE VIA TOOL) ──
-        # When True, the full recursive workspace tree is NOT inlined into the
-        # system prompt. Instead, the model receives a one-line stub and can
-        # summon the tree on demand via `tool_show_workspace_tree(...)`. This is
-        # the mitigation for huge/git-polluted workspaces (hundreds of files,
-        # .versions bloat), where inlining the tree trashes the context budget
-        # and confuses the LLM. Small sessions (few files) SHOULD keep the flag
-        # False (the default) so the tree stays inline — it is genuinely useful.
         object.__setattr__(self, "compact_workspace_tree", bool(compact_workspace_tree))
 
         # 🛡️ SECURITY: Store the arbitrary code execution flag.
@@ -10291,322 +9549,6 @@ class ChatMixin:
         # Dynamic Reasoning Effort Instructions
         if dynamic_effort:
             extra_instructions += self._build_dynamic_effort_instructions()
-
-        # Image Generation Instructions (only if image generation/editing is enabled AND TTI capability exists)
-        # ── 🛡️ HARDENED TTI GATE (FAIL-CLOSED DOCTRINE) ──
-        # A non-empty tti_model_profiles_registry is NOT sufficient: the binding
-        # may have failed to initialize (client.tti is None) while profiles remain
-        # configured. Injecting image doctrine into context without a usable
-        # binding teaches the model to emit <generate_image>/<edit_image> tags
-        # that are guaranteed to fail at dispatch time. The gate therefore
-        # requires a LIVE binding with the required callable(s).
-        _tti_binding = getattr(self.lollmsClient, 'tti', None)
-        _tti_live = (
-            _tti_binding is not None
-            and callable(getattr(_tti_binding, 'generate_image', None))
-        )
-        # ── 🖼️ TTI AVAILABILITY GATE (PROFILE-AWARE, FAIL-CLOSED ON CAPABILITY) ──
-        # A registered TTI model profile in `tti_model_profiles_registry` is the
-        # user's explicit declaration that image generation is configured. The
-        # `client.tti` binding is created LAZILY and may legitimately be None on
-        # the first turn (or when the profile is present but the binding factory
-        # has not yet materialized it). Gating doctrine solely on a live callable
-        # therefore SILENTLY WITHHOLDS the image-generation/editing instructions
-        # even though the user configured a TTI model — the model never learns
-        # the tag vocabulary and image tools "disappear" from the discussion.
-        # We therefore treat EITHER signal as sufficient:
-        #   • a live binding with a callable generate_image (strongest), OR
-        #   • a non-empty TTI model profile registry (user-declared intent).
-        # The dispatcher in _StreamState remains authoritative at dispatch time:
-        # if the binding is truly unusable it degrades to a warning, never a crash.
-        _tti_registry = getattr(self.lollmsClient, 'tti_model_profiles_registry', None)
-        _tti_profile_configured = bool(_tti_registry)
-        _has_tti = _tti_live or _tti_profile_configured
-        _has_tti_edit = _has_tti and (
-            not _tti_live
-            or callable(getattr(_tti_binding, 'edit_image', None))
-        )
-
-        # ── 🎬🎵🔊 MEDIA MODALITY GATES (VIDEO / MUSIC / SPEECH) ──
-        # Mirrors the TTI gate contract: a modality is "configured" when EITHER
-        # a live binding exposes the required callable OR a non-empty model
-        # profile registry declares the user's intent. The dispatcher stays
-        # authoritative at execution time; the gate only governs doctrine and
-        # tool registration, so a lazily-created binding is not misread as
-        # "unavailable" on the first turn.
-        _ttv_binding = getattr(self.lollmsClient, 'ttv', None)
-        _ttv_live = _ttv_binding is not None and callable(
-            getattr(_ttv_binding, 'generate_video', None)
-        )
-        _has_ttv = _ttv_live or bool(
-            getattr(self.lollmsClient, 'ttv_model_profiles_registry', None)
-        )
-        _has_ttv_edit = _has_ttv and (
-            not _ttv_live
-            or callable(getattr(_ttv_binding, 'edit_video', None))
-        )
-
-        _ttm_binding = getattr(self.lollmsClient, 'ttm', None)
-        _ttm_live = _ttm_binding is not None and callable(
-            getattr(_ttm_binding, 'generate_music', None)
-        )
-        _has_ttm = _ttm_live or bool(
-            getattr(self.lollmsClient, 'ttm_model_profiles_registry', None)
-        )
-        _has_ttm_edit = _has_ttm and (
-            not _ttm_live
-            or callable(getattr(_ttm_binding, 'edit_music', None))
-        )
-
-        _tts_binding = getattr(self.lollmsClient, 'tts', None)
-        _tts_live = _tts_binding is not None and callable(
-            getattr(_tts_binding, 'generate_speech', None)
-        )
-        _has_tts = _tts_live or bool(
-            getattr(self.lollmsClient, 'tts_model_profiles_registry', None)
-        )
-
-        # ── 🎬 VIDEO GENERATION / EDITING DOCTRINE ──
-        # Only injected when the caller opted in AND the modality is configured.
-        # A flag on an unconfigured modality would teach tag vocabulary that is
-        # guaranteed to fail at dispatch time.
-        if enable_generate_video and _has_ttv and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== VIDEO GENERATION PROTOCOL (CRITICAL) ===\n"
-                "You can create videos ONLY with the `<generate_video>` tag. An "
-                "`<artifact>` tag is a TEXT channel and can NEVER produce video bytes.\n\n"
-                "SYNTAX:\n"
-                "  <generate_video name=\"descriptive_name.mp4\" duration=\"3\">\n"
-                "  A vivid, cinematic description of the video to create.\n"
-                "  </generate_video>\n\n"
-                "RULES:\n"
-                "1. `name` (RECOMMENDED): a descriptive kebab-case file name with a "
-                "video extension (`.mp4` is appended when omitted). You MAY include a "
-                "subfolder path (e.g. `clips/sunset.mp4`); subfolders are created "
-                "automatically.\n"
-                "2. `duration` (OPTIONAL): video length in seconds. Omit it to use the "
-                "engine's default.\n"
-                "3. OPTIONAL ATTRIBUTES: `width`, `height`, `fps`, `seed`, "
-                "`negative_prompt`. Malformed values are dropped (never silently "
-                "coerced to a default that changes the user's intent).\n"
-                "4. The TAG BODY is the prompt — describe motion, subjects, camera "
-                "style. Do not put dimensions or format directives in the body; use "
-                "the attributes.\n"
-                "5. After dispatch, the video is saved to the workspace. Reference it "
-                "in your answer with `[video](./name.mp4)` (markdown link) or "
-                "`./name.mp4` (plain path).\n"
-                "6. NEVER emit `<artifact type=\"video\">` — it will be rejected.\n"
-                "=== END VIDEO GENERATION PROTOCOL ===\n"
-            )
-        if enable_edit_video and _has_ttv_edit and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== VIDEO EDITING PROTOCOL (CRITICAL) ===\n"
-                "To MODIFY an existing video, use the `<edit_video>` tag. Do NOT "
-                "regenerate from scratch — that destroys the user's original content.\n\n"
-                "DECISION RULE: When the user references an EXISTING video (by file "
-                "name, artefact title, 'this video', 'the video you made') or uses a "
-                "transform verb (trim, extend, restyle, slow down, add subtitles, "
-                "recolor), you MUST use `<edit_video>`.\n\n"
-                "SYNTAX:\n"
-                "  <edit_video name=\"output.mp4\" source=\"input.mp4\">\n"
-                "  Instructions describing the modification.\n"
-                "  </edit_video>\n\n"
-                "RULES:\n"
-                "1. `source` (REQUIRED): the exact workspace file name of the video to "
-                "modify.\n"
-                "2. `name`: the output file name for the edited result.\n"
-                "3. The TAG BODY describes the CONTENT edit only.\n"
-                "=== END VIDEO EDITING PROTOCOL ===\n"
-            )
-
-        # ── 🎵 MUSIC GENERATION / EDITING DOCTRINE ──
-        if enable_generate_music and _has_ttm and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== MUSIC GENERATION PROTOCOL (CRITICAL) ===\n"
-                "You can create music ONLY with the `<generate_music>` tag. An "
-                "`<artifact>` tag is a TEXT channel and can NEVER produce audio bytes.\n\n"
-                "SYNTAX:\n"
-                "  <generate_music name=\"descriptive_name.mp3\" duration=\"30\">\n"
-                "  A detailed musical brief: genre, mood, instrumentation, tempo, "
-                "structure, and — when vocals are wanted — the lyrics.\n"
-                "  </generate_music>\n\n"
-                "RULES:\n"
-                "1. `name` (RECOMMENDED): a descriptive kebab-case file name with an "
-                "audio extension (`.mp3` is appended when omitted). Subfolders are "
-                "allowed.\n"
-                "2. `duration` (OPTIONAL): clip length in seconds.\n"
-                "3. OPTIONAL: `genre`, `mood`, `tempo`, `instrumental` (true/false), "
-                "`seed`, `negative_prompt`. Malformed values are dropped.\n"
-                "4. The TAG BODY describes the music. Put LYRICS in the body only when "
-                "vocals are wanted; otherwise describe instrumentation only.\n"
-                "5. After dispatch, reference the result with `[music](./name.mp3)` or "
-                "`./name.mp3`.\n"
-                "6. NEVER emit `<artifact type=\"audio\">` — it will be rejected.\n"
-                "=== END MUSIC GENERATION PROTOCOL ===\n"
-            )
-        if enable_edit_music and _has_ttm_edit and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== MUSIC EDITING PROTOCOL (CRITICAL) ===\n"
-                "To MODIFY existing music, use the `<edit_music>` tag. Do NOT "
-                "regenerate — that discards the user's original track.\n\n"
-                "SYNTAX:\n"
-                "  <edit_music name=\"output.mp3\" source=\"input.mp3\">\n"
-                "  Instructions describing the modification (extend, remix, change "
-                "instrumentation, adjust tempo, etc.).\n"
-                "  </edit_music>\n\n"
-                "RULES:\n"
-                "1. `source` (REQUIRED): the exact workspace file name of the audio "
-                "to modify.\n"
-                "2. `name`: the output file name.\n"
-                "3. The TAG BODY describes the CONTENT edit only.\n"
-                "=== END MUSIC EDITING PROTOCOL ===\n"
-            )
-
-        # ── 🔊 SPEECH SYNTHESIS (TTS) DOCTRINE ──
-        if enable_synthesize_speech and _has_tts and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== SPEECH SYNTHESIS PROTOCOL (CRITICAL) ===\n"
-                "To convert TEXT to spoken audio, use the `<synthesize_speech>` tag. An "
-                "`<artifact>` tag cannot produce audio bytes.\n\n"
-                "SYNTAX:\n"
-                "  <synthesize_speech name=\"narration.mp3\" voice=\"default\">\n"
-                "  The exact text to be spoken aloud.\n"
-                "  </synthesize_speech>\n\n"
-                "RULES:\n"
-                "1. `name` (RECOMMENDED): a descriptive file name with an audio "
-                "extension (`.mp3` is appended when omitted).\n"
-                "2. `voice` (OPTIONAL): engine-specific voice name or id. Omit it to "
-                "use the engine's default voice.\n"
-                "3. OPTIONAL: `language`, `speed`, `pitch` where the engine supports "
-                "them. Malformed values are dropped.\n"
-                "4. The TAG BODY is the text to be spoken — verbatim. Do not wrap it "
-                "in quotes and do not add stage directions; the engine reads exactly "
-                "what you provide.\n"
-                "5. After dispatch, reference the result with `[audio](./name.mp3)` or "
-                "`./name.mp3`.\n"
-                "=== END SPEECH SYNTHESIS PROTOCOL ===\n"
-            )
-
-        if (enable_image_generation or (enable_image_editing and _has_tti_edit)) and _has_tti and not orchestrator_persona:
-            extra_instructions += self._build_image_generation_instructions()
-            # ── 🖼️ IMAGE EDIT DOCTRINE (EDIT vs GENERATE DECISION) ──
-            # Teaches the model WHEN to edit an existing image instead of
-            # generating a fresh one, and HOW to pass the source reference
-            # plus explicit dimensions for size/aspect-ratio requests.
-            # Only injected when the binding actually supports edit_image.
-            if enable_image_editing and _has_tti_edit:
-                extra_instructions += (
-                    "\n=== IMAGE EDITING PROTOCOL (EDIT vs GENERATE — CRITICAL) ===\n"
-                    "1. **DECISION RULE**: When the user references an EXISTING image (a filename, an "
-                    "artefact title, 'this image', 'the image you made', or any transform verb such as "
-                    "resize, crop, restyle, extend, recolor, upscale, or modify), you MUST use "
-                    "`<edit_image>` — NEVER `<generate_image>`. Generating a fresh image for a "
-                    "modification request destroys the user's original content and is a CRITICAL ERROR.\n"
-                    "2. **SYNTAX**: `<edit_image name=\"OUTPUT_NAME.png\" sources=\"SOURCE.png\" "
-                    "width=\"W\" height=\"H\">editing instruction</edit_image>`\n"
-                    "   - `sources` (REQUIRED): the exact workspace file name(s) of the image(s) to edit, "
-                    "comma-separated for multiple inputs (e.g. `sources=\"ai_is_gonna_kill_us_all.png\"`).\n"
-                    "   - `name`: the output file name for the edited result (kebab-case, descriptive).\n"
-                    "   - `width`/`height` (OPTIONAL): the target dimensions. When omitted, the engine "
-                    "edits at the SOURCE image's native dimensions (pass-through). Provide them only when "
-                    "you need to force a specific size or aspect ratio.\n"
-                    "3. **ASPECT-RATIO TABLE** (emit explicit width/height ONLY when you must force a "
-                    "specific output size):\n"
-                    "   - 16:9 → width=\"1920\" height=\"1080\"\n"
-                    "   - 9:16 → width=\"1080\" height=\"1920\"\n"
-                    "   - 1:1 → width=\"1024\" height=\"1024\"\n"
-                    "   - 4:3 → width=\"1024\" height=\"768\"\n"
-                    "   - 21:9 → width=\"2560\" height=\"1080\"\n"
-                    "4. **EXAMPLE** — user asks: 'resize ai_is_gonna_kill_us_all.png to be 16:9':\n"
-                    "<edit_image name=\"ai_is_gonna_kill_us_all_16x9.png\" "
-                    "sources=\"ai_is_gonna_kill_us_all.png\" width=\"1920\" height=\"1080\">\n"
-                    "Resize this image to a 16:9 aspect ratio, preserving the original content and composition.\n"
-                    "</edit_image>\n"
-                    "5. **PROMPT FOCUS**: The tag body describes the CONTENT edit only. Dimensions belong "
-                    "in the attributes, never in the prompt text.\n"
-                    "6. **GENERATION IS ONLY FOR NEW IMAGES**: `<generate_image>` is exclusively for "
-                    "brand-new images from a text prompt with NO source file. If a source image exists, "
-                    "it is an edit — always.\n"
-                    "=== END IMAGE EDITING PROTOCOL ===\n"
-                )
-
-        # ── 🎬 VIDEO GENERATION/EDITING DOCTRINE (FLAG + CAPABILITY GATED) ──
-        _ttv_binding = getattr(self.lollmsClient, "ttv", None)
-        _ttv_gen_live = _ttv_binding is not None and callable(getattr(_ttv_binding, "generate_video", None))
-        _ttv_edit_live = _ttv_binding is not None and callable(getattr(_ttv_binding, "edit_video", None))
-        _ttv_profile_configured = bool(getattr(self.lollmsClient, "ttv_model_profiles_registry", None))
-        _has_ttv_gen = _ttv_gen_live or _ttv_profile_configured
-        _has_ttv_edit = _ttv_edit_live or (_ttv_profile_configured and _ttv_edit_live)
-        if enable_generate_video and _has_ttv_gen and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== VIDEO GENERATION PROTOCOL ===\n"
-                "Create a NEW video from a text prompt by emitting exactly:\n"
-                '  <generate_video name="OUTPUT.mp4" duration="N">descriptive prompt</generate_video>\n'
-                "- `name`: workspace file name (mp4/webm/mov/gif; a '.mp4' extension is added if absent).\n"
-                "- `duration`: seconds (optional, provider default otherwise).\n"
-                "- Optional attributes: `width`, `height`, `fps`, `seed`, `negative_prompt`.\n"
-                "- The tag body is the PROMPT ONLY. Attributes carry numeric parameters.\n"
-                "- `<artifact type=\"video\">` can NEVER produce video bytes — always use `<generate_video>`.\n"
-                "- Reference the result with `[video](./OUTPUT.mp4)` or `./OUTPUT.mp4`.\n"
-                "=== END VIDEO GENERATION PROTOCOL ===\n"
-            )
-        if enable_edit_video and _has_ttv_edit and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== VIDEO EDITING PROTOCOL ===\n"
-                "Edit an EXISTING workspace video by emitting exactly:\n"
-                '  <edit_video name="OUTPUT.mp4" source="SOURCE.mp4">editing instruction</edit_video>\n'
-                "- `source`: the exact workspace file name of the video to edit (REQUIRED).\n"
-                "- `name`: output file name for the edited result.\n"
-                "- `duration`/`width`/`height`/`fps`/`seed` (optional) override the source's values.\n"
-                "- NEVER use `<generate_video>` for a modification request — that discards the source.\n"
-                "=== END VIDEO EDITING PROTOCOL ===\n"
-            )
-
-        # ── 🎵 MUSIC GENERATION/EDITING DOCTRINE (FLAG + CAPABILITY GATED) ──
-        _ttm_binding = getattr(self.lollmsClient, "ttm", None)
-        _ttm_gen_live = _ttm_binding is not None and callable(getattr(_ttm_binding, "generate_music", None))
-        _ttm_edit_live = _ttm_binding is not None and callable(getattr(_ttm_binding, "edit_music", None))
-        _ttm_profile_configured = bool(getattr(self.lollmsClient, "ttm_model_profiles_registry", None))
-        _has_ttm_gen = _ttm_gen_live or _ttm_profile_configured
-        _has_ttm_edit = _ttm_edit_live or (_ttm_profile_configured and _ttm_edit_live)
-        if enable_generate_music and _has_ttm_gen and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== MUSIC GENERATION PROTOCOL ===\n"
-                "Create NEW music from a text prompt by emitting exactly:\n"
-                '  <generate_music name="OUTPUT.wav">descriptive prompt</generate_music>\n'
-                "- `name`: workspace file name (wav/mp3/flac/ogg/m4a; a '.wav' extension is added if absent).\n"
-                "- Optional attributes: `duration` (sec), `genre`, `mood`, `seed`, `negative_prompt`.\n"
-                "- `<artifact type=\"audio\">` can NEVER produce audio bytes — always use `<generate_music>`.\n"
-                "- Reference the result with `[audio](./OUTPUT.wav)` or `./OUTPUT.wav`.\n"
-                "=== END MUSIC GENERATION PROTOCOL ===\n"
-            )
-        if enable_edit_music and _has_ttm_edit and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== MUSIC EDITING PROTOCOL ===\n"
-                "Edit an EXISTING workspace audio file by emitting exactly:\n"
-                '  <edit_music name="OUTPUT.wav" source="SOURCE.wav">editing instruction</edit_music>\n'
-                "- `source`: the exact workspace file name of the audio to edit (REQUIRED).\n"
-                "- `name`: output file name for the edited result.\n"
-                "- NEVER use `<generate_music>` for a modification request — that discards the source.\n"
-                "=== END MUSIC EDITING PROTOCOL ===\n"
-            )
-
-        # ── 🗣️ SPEECH SYNTHESIS DOCTRINE (FLAG + CAPABILITY GATED) ──
-        _tts_binding = getattr(self.lollmsClient, "tts", None)
-        _tts_live = _tts_binding is not None and callable(getattr(_tts_binding, "generate_speech", None))
-        _tts_profile_configured = bool(getattr(self.lollmsClient, "tts_model_profiles_registry", None))
-        _has_tts = _tts_live or _tts_profile_configured
-        if enable_synthesize_speech and _has_tts and not orchestrator_persona:
-            extra_instructions += (
-                "\n=== SPEECH SYNTHESIS PROTOCOL ===\n"
-                "Convert TEXT to spoken audio by emitting exactly:\n"
-                '  <synthesize_speech name="OUTPUT.wav">the text to speak</synthesize_speech>\n'
-                "- The tag body IS the text to be spoken (verbatim).\n"
-                "- `name`: workspace file name (wav/mp3/flac/ogg/m4a; a '.wav' extension is added if absent).\n"
-                "- Optional attributes: `voice`/`voice_id`/`speaker`, `language`, `speed`/`rate`, `pitch`.\n"
-                "- Reference the result with `[audio](./OUTPUT.wav)` or `./OUTPUT.wav`.\n"
-                "=== END SPEECH SYNTHESIS PROTOCOL ===\n"
-            )
 
         # Vision Capability Instructions (only when the active model profile is vision-capable)
         _turn_has_vision = False
@@ -10832,12 +9774,6 @@ class ChatMixin:
             enable_excel=enable_excel,
             enable_pdf=enable_pdf,
             enable_office_files=enable_office_files,
-            allow_computer_use=allow_computer_use,
-            enable_generate_video=enable_generate_video,
-            enable_edit_video=enable_edit_video,
-            enable_generate_music=enable_generate_music,
-            enable_edit_music=enable_edit_music,
-            enable_synthesize_speech=enable_synthesize_speech,
             **kwargs,
         )
 
@@ -10944,22 +9880,11 @@ class ChatMixin:
             )
 
         # ── 6. Mount VLM Query Tool (Conditional Fallback) ──
+        # `_active_llm_has_vision` is now a class-level method.
         if enable_vlm_query and lcp_binding and hasattr(lcp_binding, "mount_tool_library"):
-            def _active_llm_has_vision() -> bool:
-                active_llm = getattr(self.lollmsClient, "llm", None)
-                if not active_llm:
-                    return False
-                if getattr(active_llm, "vision_enabled", False):
-                    return True
-                if hasattr(active_llm, "child_bindings"):
-                    for child in active_llm.child_bindings.values():
-                        if getattr(child, "vision_enabled", False):
-                            return True
-                return False
-
-            if not _active_llm_has_vision():
+            if not self._active_llm_has_vision():
                 has_vlm_fallback = any(
-                    getattr(b, "vision_enabled", False) 
+                    getattr(b, "vision_enabled", False)
                     for b in getattr(self.lollmsClient, "llms", {}).values()
                 )
                 if has_vlm_fallback:
@@ -10992,71 +9917,6 @@ class ChatMixin:
             "tool_computer_cursor_position",
         )
 
-        if allow_computer_use is None:
-            allow_computer_use = kwargs.get("allow_computer_use")
-        if allow_computer_use is None and personality and hasattr(personality, "capabilities"):
-            allow_computer_use = getattr(personality.capabilities, "allow_computer_use", False) or getattr(personality.capabilities, "enable_computer_use", False)
-
-        computer_use_requested = bool(enable_computer_use or allow_computer_use)
-        computer_use_mounted = False
-
-        if computer_use_requested:
-            _computer_use_vision_ready = False
-            if self.lollmsClient and hasattr(self.lollmsClient, "has_vision_capability"):
-                try:
-                    _computer_use_vision_ready = bool(self.lollmsClient.has_vision_capability())
-                except Exception:
-                    _computer_use_vision_ready = False
-            if not _computer_use_vision_ready and self.lollmsClient:
-                active_llm = getattr(self.lollmsClient, "llm", None)
-                _computer_use_vision_ready = bool(getattr(active_llm, "vision_enabled", False))
-                if not _computer_use_vision_ready and active_llm and hasattr(active_llm, "child_bindings"):
-                    _computer_use_vision_ready = any(
-                        getattr(child, "vision_enabled", False)
-                        for child in active_llm.child_bindings.values()
-                    )
-
-            if _computer_use_vision_ready and lcp_binding and hasattr(lcp_binding, "mount_tool_library"):
-                # ── PRE-AUTHORIZATION (GATE-CONTAINER WRITES) ──
-                # The computer_use library declares TOOL_LIBRARY_LOAD_FLAG =
-                # "enable_computer_use". The LCP gate reads that flag from
-                # tools_binding_config[flag] and host_tool_configs[stem][flag] —
-                # NOT from the chat() kwargs. Without these writes the mount
-                # silently produces 0 tools (fail-closed). Enable the flag in
-                # BOTH containers before mounting; also deliver it via
-                # set_session_flags for consistency with the office-family gate.
-                try:
-                    _cu_cfg = getattr(lcp_binding, "tools_binding_config", None)
-                    if isinstance(_cu_cfg, dict):
-                        _cu_cfg["enable_computer_use"] = True
-                    _cu_htc = getattr(lcp_binding, "host_tool_configs", None)
-                    if isinstance(_cu_htc, dict):
-                        _cu_htc.setdefault("computer_use", {})["enable_computer_use"] = True
-                except Exception:
-                    pass  # Best-effort; the load will warn if the gate blocks
-                if hasattr(lcp_binding, "set_session_flags"):
-                    lcp_binding.set_session_flags({"enable_computer_use": True})
-
-                lcp_binding.mount_tool_library("computer_use")
-                try:
-                    lcp_tools = lcp_binding.to_chat_tool_specs(discussion_instance=self, lollms_client_instance=self.lollmsClient)
-                    for t_name, t_spec in lcp_tools.items():
-                        if t_name in _computer_use_tool_names:
-                            active_tools[t_name] = t_spec
-                    ASCIIColors.success(
-                        f"[ChatMixin] Mounted 'computer_use' toolset "
-                        f"({len([n for n in _computer_use_tool_names if n in active_tools])} tools, vision model active)."
-                    )
-                    computer_use_mounted = True
-                except Exception as ex:
-                    trace_exception(ex)
-            else:
-                ASCIIColors.warning(
-                    "[ChatMixin] allow_computer_use is True, but no vision-capable "
-                    "model is active or no LCP binding is available — computer use "
-                    "toolset NOT mounted."
-                )
-
         # ── 7. Mount Office Toolsets (Unconditional, Per-Software) ──
         # Office file building (.pptx/.docx/.xlsx) is a text-only workflow
         # (recipe code in → markdown inventory out): no vision capability is
@@ -11081,6 +9941,14 @@ class ChatMixin:
             _office_mount_requests.append(("word_tools", _OFFICE_WORD_TOOL_NAMES))
         if enable_excel:
             _office_mount_requests.append(("excel_tools", _OFFICE_XLSX_TOOL_NAMES))
+        # Image editing toolset: opt-in via enable_image_editing (falls back to
+        # enable_image_generation when the caller left it as None). The library
+        # declares no load-flag so once mounted its tool_edit_image is exposed.
+        _image_editing_active = enable_image_editing
+        if _image_editing_active is None:
+            _image_editing_active = bool(enable_image_generation)
+        if _image_editing_active:
+            _office_mount_requests.append(("image_editing_tools", _IMAGE_EDITING_TOOL_NAMES))
         if not _office_mount_requests and (lcp_binding and hasattr(lcp_binding, "set_session_flags")):
             # No office flags set: clear any stale office-family session flags
             # so the fail-closed gate stays closed for this turn.
@@ -11119,6 +9987,7 @@ class ChatMixin:
                             "enable_powerpoint": enable_powerpoint,
                             "enable_word": enable_word,
                             "enable_excel": enable_excel,
+                            "enable_image_editing": bool(_image_editing_active),
                         })
                     ASCIIColors.info(
                         "[ChatMixin] Bootstrapped default LCPBinding on demand because "
@@ -11141,6 +10010,7 @@ class ChatMixin:
                 "enable_powerpoint": enable_powerpoint,
                 "enable_word": enable_word,
                 "enable_excel": enable_excel,
+                "enable_image_editing": bool(_image_editing_active),
             })
         if _office_mount_requests and not _lcp_available:
             ASCIIColors.info(
@@ -11368,12 +10238,8 @@ class ChatMixin:
                 "\n=== ACTION EXECUTION & TERMINATION PROTOCOL (CRITICAL) ===\n"
                 "1. **INTENT ≠ EXECUTION (SAME-RESPONSE EXECUTION MANDATE)**: Stating 'I will search...', 'Let me analyze...', 'I am now writing...', or any equivalent declaration in ANY language (English, Arabic, Chinese, French, Spanish, etc.) DOES NOT execute the action. Conversational text is completely inert.\n"
                 "   - You MUST emit the corresponding functional XML tag (`<tool>`, `<artifact>`, `<skill>`, `<note>`, `<unlock_file>`, `<generate_image>`, etc.) IN THE EXACT SAME RESPONSE immediately following your brief statement of intent.\n"
-                "   - **IMAGES ARE NEVER `<artifact>` TAGS**: Images are created ONLY with `<generate_image name=\"...\">prompt</generate_image>` and modified ONLY with `<edit_image name=\"...\">instructions</edit_image>`. NEVER emit `<artifact type=\"image\">` — it cannot create pixels and will be rejected. To show an existing image in your answer, reference its workspace path directly: `![](./images/my_image.png)` (markdown) or `./images/my_image.png` (plain path). NEVER use `<artefact_image ...>` anchors — they are legacy and will be stripped.\n"
-                "   - **VIDEOS ARE NEVER `<artifact>` TAGS**: Videos are created ONLY with `<generate_video name=\"...\" duration=\"N\">prompt</generate_video>`. NEVER emit `<artifact type=\"video\">` — it cannot create video bytes and will be rejected. When the user asks you to generate, create, or produce a video/clip/animation, you MUST emit a `<generate_video>` tag in the SAME response — describing the video in prose performs NOTHING. Optional attributes: `duration` (seconds, default 3), `width`, `height`, `fps`, `seed`, `negative_prompt`. Reference the result in your answer with `[video](./name.mp4)` or `./name.mp4`.\n"
-                "   - **IMAGE NAMING DOCTRINE**: Always give generated images a descriptive, kebab-case file name via the `name` attribute — e.g. `<generate_image name=\"white_rabbit_dali.png\">`. You MAY include a subfolder path to organize images — e.g. `name=\"images/white_rabbit_dali.png\"` saves the file into the `images/` subfolder of the workspace (subfolders are created automatically). Never use `generated_image_xxxx` placeholders: pick a name that describes the content.\n"
                 "   - **VIEWING GENERATED IMAGES**: After `<generate_image>` succeeds, the image's real pixels are automatically attached to your context on the next round (if your model has vision) — look at them and verify the result. To view an image in a LATER turn, emit `<unlock_file>path/to/image.png</unlock_file>`. NEVER use `<artifact type=\"image\">` to view, reference, or 'load' an image — it cannot attach pixels and will be rejected.\n"
                 "   - **NEVER SPLIT INTENT AND TAGS**: Never announce what you are going to do and then stop without emitting the tag. If you state intent without outputting the XML tag in the same response, the turn will end with nothing done.\n"
-                "   - **OFFICE FILES ARE NEVER `<artifact>` TAGS**: Real .pptx/.docx/.xlsx files are binary OOXML containers. An `<artifact>` tag writes plain text and can NEVER produce them. Build Office files ONLY with the office tools: `tool_office_build` (create), `tool_office_edit` (modify), `tool_office_read` (inspect). Never emit `<artifact name=\"...pptx\">` — it will be rejected.\n"
                 "   - **DESTRUCTIVE VS CONSTRUCTIVE OPERATIONS**:\n"
                 "     • If an action is risky, destructive, or irreversible (e.g. deleting files, force-pushing git branches, dropping database tables), explicitly ask the user for confirmation and wait for their reply before emitting destructive tags.\n"
                 "     • For ALL normal, constructive tasks (creating/editing files, querying data, reading files, searching memories), output the functional tag IMMEDIATELY in the same turn without asking or waiting.\n"
@@ -11398,29 +10264,6 @@ class ChatMixin:
                 "4. **EMPTY FILES**: If a file is listed as empty, do NOT pretend to have read content from it. Acknowledge that it's empty and move on.\n"
             )
 
-        # Tool Calling Discipline (only if tools are available)
-        if active_tools and not orchestrator_persona:
-            feature_rules += (
-                "\n=== TOOL CALLING DISCIPLINE (CRITICAL) ===\n"
-                "1. **Tool Results ≠ Tool Calls**: When a tool returns JSON output (e.g., {\"success\": true, \"output\": ...}), "
-                "this is a **RESULT**, NOT a new tool call. Do **NOT** re-execute or re-emit the same tool call.\n"
-                "2. **One Call Per Task**: Once a tool executes successfully, the data is retrieved. Your job is to **ANALYZE** and **ANSWER**, not to call the tool again.\n"
-                "3. **Loop Prevention**: Repeating a successful tool call with identical parameters is a **CRITICAL ERROR**. "
-                "The system will block duplicate calls. If you see a tool result, move on to the next step.\n"
-                "4. **File Outputs**: When a tool successfully returns a file (image, plot, screenshot, PDF, audio, etc.), "
-                "the file is ALREADY saved to the workspace by the tool. Do NOT call the same tool "
-                "again with the same parameters to regenerate it. Instead, reference the produced "
-                "file URL in your final answer (e.g. <img src=\"/api/workspace_files/filename.png\" /> "
-                "for images) and STOP generating.\n"
-                "5. **NO VERBATIM RETRIES OF FAILED CALLS**: If a tool fails or its output contains a non-zero "
-                "return code (e.g. 'RC: 1'), re-running the SAME tool with the SAME parameters is a LOOP ERROR and "
-                "WILL be blocked — cosmetic options ('force', 'raw', 'verbose', 'full', 'window', 'max_tokens') are "
-                "ignored by the loop guard. Escalate instead: (a) MUTATE the inputs (fix the offending SOURCE FILE "
-                "with a SEARCH/REPLACE patch — a compiler error lives in the source, not the compiler), (b) SWITCH "
-                "tools (grep/read the error log to locate the defect), or (c) STOP and report the failure to the "
-                "user with the suggested fix.\n"
-            )
-
         # Sub-Agent Delegation Grammar (single canonical teacher)
         if enable_artefacts and not orchestrator_persona:
             feature_rules += (
@@ -11443,25 +10286,6 @@ class ChatMixin:
                 "=== END SUB-AGENT DELEGATION ===\n"
             )
 
-        # Thinking & Reasoning Directive
-        if (enable_artefacts or active_tools or enable_memory) and not orchestrator_persona:
-            is_thinking_off = (think is False and reasoning_effort is None) or reasoning_effort in ("none", "off", "disabled", "false", "0")
-            if is_thinking_off:
-                feature_rules += (
-                    "\n=== THINKING / REASONING MODE: DISABLED ===\n"
-                    "Reasoning and chain-of-thought is strictly DEACTIVATED.\n"
-                    "Do NOT output any <think> tags, internal monologue, planning, or reasoning traces.\n"
-                    "Answer directly and immediately with the final response.\n"
-                    "=== END THINKING MODE ===\n"
-                )
-            else:
-                feature_rules += (
-                    "\n=== THINKING & REASONING CONSTRAINT ===\n"
-                    "If you decide to output a thought process enclosed in <think> tags, "
-                    "you MUST output all functional XML tags (such as <artifact>, <tool>, or <mem_new>) "
-                    "on a NEW LINE strictly AFTER the closing </think> tag. "
-                    "NEVER place functional tags inside the reasoning block.\n"
-                )
 
         # Anti-Mimicry Protocol (only if agentic features are enabled)
         if (enable_artefacts or active_tools) and not orchestrator_persona:
@@ -11469,32 +10293,6 @@ class ChatMixin:
                 "\n=== ACTION INTEGRITY PROTOCOL (CRITICAL) ===\n"
                 "1. **USE REAL TAGS**: To create artifacts, you MUST use `<artifact name=\"...\">` XML tags. To call tools, use `<tool>`. Saying you will do something in text without emitting tags produces NO changes.\n"
                 "2. **TAG ISOLATION**: Functional tags (`<artifact>`, `<tool>`) MUST NEVER appear inside midt blocks. They must ONLY appear in the final response body AFTER the closing 亢 tag.\n"
-            )
-
-        if computer_use_mounted and not orchestrator_persona:
-            feature_rules += (
-                "\n=== COMPUTER USE PROTOCOL (CRITICAL) ===\n"
-                "Desktop automation follows an OBSERVE → ACT → VERIFY loop:\n"
-                "1. **OBSERVE**: Call `tool_computer_screenshot` (no parameters) to see the current screen. "
-                "The captured image is attached to your next turn as REAL pixels — look at it, do not guess.\n"
-                "2. **ACT**: Use `tool_computer_click`, `tool_computer_type`, `tool_computer_key`, "
-                "`tool_computer_scroll`, or `tool_computer_drag` to interact with the screen.\n"
-                "3. **VERIFY**: After EVERY action, take a fresh screenshot to confirm the result before "
-                "proceeding. Never assume an action succeeded without visual confirmation.\n"
-                "4. **WAIT (CRITICAL — use this when the UI is still transitioning)**: If your last action "
-                "triggered a slow transition (app launch, page load, menu animation, dialog fade-in) and the "
-                "current screenshot does NOT yet show the expected change, DO NOT re-click the same target. "
-                "Instead call `tool_computer_wait` with a delay of 2–3 seconds. It returns a FRESH, "
-                "grid-annotated screenshot of the settled state in the SAME result — no second "
-                "`tool_computer_screenshot` call is needed. Repeating the same click on an unchanged "
-                "(stale) screenshot is a LOOP ERROR: the underlying UI may already be transitioning, "
-                "and a second click can land on the wrong element or dismiss the menu you were waiting for.\n"
-                "The screenshot file `computer_use_screenshot.png` is OVERWRITTEN on every recapture — "
-                "each new screenshot shows the CURRENT screen state. Re-screenshotting is ALWAYS allowed "
-                "and is never a duplicate-call error.\n"
-                "Optionally pass `file_name` to `tool_computer_screenshot` to KEEP a specific frame "
-                "(e.g. `photo.png`) instead of overwriting the default.\n"
-                "=== END COMPUTER USE PROTOCOL ===\n"
             )
 
         # ── 🌳 COMPACT WORKSPACE TREE DOCTRINE ──
@@ -11554,9 +10352,6 @@ class ChatMixin:
                 "=== END TASK COMPLETION PROTOCOL ===\n"
             )
 
-
-
-
         # ── 🔬 SCIENTIFIC RESOLUTION: Clear FailureMemory at start of turn ──
         if not hasattr(self, "_failure_memory") or not isinstance(self._failure_memory, FailureMemory) or not hasattr(self._failure_memory, "_signatures"):
             fm = FailureMemory()
@@ -11569,14 +10364,6 @@ class ChatMixin:
             ASCIIColors.info("[ChatMixin] FailureMemory cleared for new turn.")
 
         # ── 🛠️ NATIVE TOOL-CALLING CAPABILITY PROBE ──
-        # The chat mixin opts into the binding's native tool-calling loop when
-        # the active binding overrides generate_from_messages. In that mode the
-        # binding drives the tool sub-loop internally (KV-cache preserving),
-        # and _inline_relay executes each tool call inline, returning
-        # {"tool_results": [...]} to let the binding re-invoke the model.
-        # All OTHER functional XML tags (<artifact>, <agent>, <unlock_file>,
-        # <generate_image>, memory searches, …) remain owned by the mixin's
-        # outer loop — the native path only accelerates tool calls.
         _active_llm_binding = getattr(self.lollmsClient, "llm", None) if self.lollmsClient else None
         native_tools_enabled = (
             _binding_supports_native_tools(_active_llm_binding)
@@ -11607,32 +10394,7 @@ class ChatMixin:
         _t_branch_end = time.perf_counter()
         _dbg(f"[Trace] Branch retrieved in {(_t_branch_end - _t_branch_start)*1000:.2f} ms ({len(branch)} messages).")
 
-        # ── 🧠 VIRTUAL HISTORY & KV-CACHE PROTOCOL ──
-        # 1. `virtual_history` is managed by `export()` in `UtilsMixin`.
-        # 2. During agentic rounds, we append RAW assistant text (including <tool> tags) and
-        #    structured tool results to this list. This preserves the LLM's KV-cache.
-        # 3. `ai_msg.content` is the UI/DB buffer. It only receives conversational text and
-        #    <processing> blocks. We track `conversational_gist` separately to avoid polluting
-        #    the final message with raw XML or execution logs.
-        # 4. 🛑 CRITICAL: virtual_history MUST start empty. The user's prompt is already
-        #    part of the real historical branch (added via add_message). If we append it
-        #    here, export() produces two consecutive user messages, which breaks strict
-        #    alternation rules (e.g., llama.cpp Jinja templates) and causes KV-cache
-        #    poisoning. virtual_history strictly tracks the NEW assistant answers and
-        #    tool results generated during the agentic loop.
-        #
-        # 5. 🔄 ROLLING WINDOW PROTOCOL (NEW):
-        #    - The LLM must ALWAYS see its own actions and responses from recent rounds.
-        #    - We maintain a rolling window of the last N rounds (default: 4) in full detail.
-        #    - Older rounds are compressed into summaries to prevent context bloat.
-        #    - This ensures the LLM has full situational awareness without overwhelming the context.
-
         virtual_history = []
-        # ── GENERATION PROVENANCE + TIMING TELEMETRY ──────────────────────
-        # Capture which personality/model/profile produced this turn and its
-        # timing stats (TTFT, generation time, tokens/sec). A discussion may
-        # mix personas and models, so stats are attached per assistant message
-        # via `_persist_round_state` → ai_msg.metadata["generation"].
         try:
             from ._generation_telemetry import GenerationTelemetry
             _tel = GenerationTelemetry(
@@ -11642,27 +10404,13 @@ class ChatMixin:
             )
             _tel.begin_round()
             object.__setattr__(self, "_active_generation_telemetry", _tel)
-            _user_stream_cb = streaming_callback
-            if _user_stream_cb is not None:
-                def _telemetry_stream_callback(chunk, msg_type=None, meta=None):
-                    try:
-                        if isinstance(chunk, str):
-                            _tel.on_chunk(chunk)
-                    except Exception:
-                        pass
-                    return _user_stream_cb(chunk, msg_type, meta)
-                streaming_callback = _telemetry_stream_callback
+            streaming_callback = self._wrap_telemetry_callback(
+                streaming_callback, _tel
+            )
         except Exception as _tel_init_err:
             ASCIIColors.warning(f"[LOLLMS_DEBUG] generation telemetry init failed: {_tel_init_err}")
         object.__setattr__(self, "_vh_append", virtual_history.append)
 
-        # ── 🔄 ACTION-WINDOW RECOLLECTION PROTOCOL (Placeholder-Free) ──
-        # The compression window counts ACTIONS (successful tool calls and
-        # artifact dispatches), not raw message count. When the window
-        # overflows, the oldest action round is removed from virtual_history
-        # entirely and a deterministic narrative digest entry is recorded in
-        # the system-zone digest log instead. No stub tokens, no
-        # status="superseded" anchors, no synthetic history entries.
         action_window = max(1, int(getattr(self, "history_compression_window", 4) or 4))
         turn_digest_log: List[str] = []
         object.__setattr__(self, "_turn_digest_log", turn_digest_log)
@@ -11675,13 +10423,6 @@ class ChatMixin:
         conversational_gist = ""  # Accumulates only the conversational text for the final DB message
         worker_turn = not (orchestrator_mode or orchestrator_persona)
 
-        # ── ENVIRONMENT EPOCH: TRUE REPETITION GATING ────────────────────────────
-        # A repetition exists ONLY when the LLM re-issues the exact same call
-        # with the exact same parameters AND the observable environment
-        # (workspace files, artifacts, context) is unchanged since the last
-        # identical call. ANY intervening action — a different tool call, an
-        # artifact build/patch, a context unlock, a tool that wrote files —
-        # increments the epoch and legitimately re-enables the call.
         environment_epoch = 0
         _last_failure_epoch = -1
         successful_tool_signatures: set = set()
@@ -11689,18 +10430,11 @@ class ChatMixin:
         last_executed_action_key: Optional[str] = None
         noncompliance_streak = 0
 
-        def _current_workspace_revision() -> int:
-            return int(getattr(self, "_workspace_write_revision", 0))
+        # `_current_workspace_revision` is now a class-level method (self._current_workspace_revision()).
 
         # ── 📊 TURN PROGRESS TRACKER ──
-        # Tracks all actions taken during this turn so the LLM can see what it has accomplished.
-        # This prevents infinite loops where the LLM forgets it already performed an action.
         turn_actions_log = []
 
-        # Make it accessible to _StreamState via the discussion object.
-        # Alias immediately so producer sites never depend on the lazy loop-head
-        # alias: both self and self.discussion reference the SAME list the
-        # consumer (_round_had_artifact_action) reads.
         object.__setattr__(self, '_turn_actions_log', turn_actions_log)
         if getattr(self, 'discussion', None) is not None:
             object.__setattr__(self.discussion, '_turn_actions_log', turn_actions_log)
@@ -11711,160 +10445,42 @@ class ChatMixin:
         object.__setattr__(self, '_executed_memory_searches', executed_memory_searches)
 
         # ── 🔄 ACTION-WINDOW RECOLLECTION COMPRESSION (Placeholder-Free) ──
-        def _digest_params(params: Dict[str, Any]) -> str:
-            try:
-                rendered = json.dumps(params, ensure_ascii=False, default=str)
-            except Exception:
-                rendered = str(params)
-            if len(rendered) > 160:
-                rendered = rendered[:157] + "..."
-            return rendered
-
-        def _split_rounds() -> List[List[Any]]:
-            rounds: List[List[Any]] = []
-            current: List[Any] = []
-            for vh in virtual_history:
-                current.append(vh)
-                if vh.sender_type == "user":
-                    rounds.append(current)
-                    current = []
-            if current:
-                rounds.append(current)
-            return rounds
+        # `_digest_params`, `_split_rounds`, and `_build_digest_line` are now
+        # class-level methods — used here as self._digest_params() etc.
 
         def _register_completed_action(action: Dict[str, Any]) -> None:
+            """Records one completed action, expires the oldest when the action
+            window overflows, and digests the expired round into the narrative
+            system-zone log.
+
+            DELIBERATE NESTING: mutates `nonlocal total_actions_this_turn` and
+            `nonlocal digested_action_count`. Extracting to a class method
+            would require returning both counters and re-assigning them at
+            each call site — higher-risk than the size savings justify.
+            """
             nonlocal total_actions_this_turn, digested_action_count
             total_actions_this_turn += 1
             completed_actions.append(action)
             if len(completed_actions) > action_window:
                 expired = completed_actions.pop(0)
                 expired_round = expired["round"]
-                digest_line = _build_digest_line(expired)
+                digest_line = self._build_digest_line(expired)
                 if digest_line:
                     turn_digest_log.append(digest_line)
                 _drop_round_from_virtual_history(expired_round)
                 digested_action_count += 1
 
-        def _build_digest_line(action: Dict[str, Any]) -> str:
-            kind = action.get("kind", "tool")
-            if kind == "tool":
-                name = action.get("name", "unknown")
-                params = _digest_params(action.get("params", {}))
-                verdict = "succeeded" if action.get("success") else "failed"
-                return (
-                    f"- (round {action.get('round', '?')}) Executed tool '{name}' "
-                    f"with parameters {params} — the call {verdict}."
-                )
-            if kind == "artifact":
-                title = action.get("title", "untitled")
-                op = action.get("op", "updated")
-                version = action.get("version")
-                version_str = f" (now v{version})" if version else ""
-                return (
-                    f"- (round {action.get('round', '?')}) {op} artifact '{title}'{version_str} "
-                    f"in the workspace; its current content is loaded in the Active Artifacts zone."
-                )
-            return f"- (round {action.get('round', '?')}) Performed action: {action.get('detail', 'unknown action')}."
-
         def _drop_round_from_virtual_history(round_id: int) -> None:
-            rounds = _split_rounds()
-            kept: List[Any] = []
-            for i, msgs in enumerate(rounds, start=1):
-                if i == round_id:
-                    continue
-                kept.extend(msgs)
-            virtual_history[:] = kept
+            # Delegates to the class-level method; the nested closure form is
+            # kept as a thin wrapper because existing callers pass just the round id.
+            self._drop_round_from_virtual_history(virtual_history, round_id)
 
-        def _extract_leading_preamble(text: str) -> str:
-            """Returns the leading preamble sentence/word-block used for repetition matching.
+        # `_extract_leading_preamble` is now a class-level @staticmethod —
+        # exposed locally as an alias so existing call sites are unchanged.
+        _extract_leading_preamble = self._extract_leading_preamble
 
-            The repetition is a *preamble* phenomenon: the model opens each round
-            with the same intent sentence ("I have all the information I need. Let
-            me now...") and only then (if ever) diverges. We therefore compare a
-            fixed-length prefix of the assistant's text, whitespace-normalised, so
-            minor trailing differences do not defeat detection.
-            """
-            normalised = re.sub(r'\s+', ' ', (text or '').strip())
-            return normalised[:200]
-
-        def _prune_repeated_preamble_tail() -> int:
-            """Removes the trailing run of assistant entries that repeat the SAME
-            leading preamble. Returns the number of assistant rounds pruned.
-
-            Contract:
-            - Compare the leading preamble of the most recent assistant entry
-              against earlier assistant entries.
-            - Find the OLDEST assistant entry in the trailing run that shares the
-              identical preamble (the *first* hallucinated entry of the streak).
-            - Drop that entry and everything after it — along with any user
-              (tool-result / correction) entries interleaved with them — so the
-              model can no longer "see itself" and copy the preamble again.
-            - If fewer than 2 assistant entries share the preamble, do nothing
-              (one occurrence is not yet a repetition).
-            """
-            assistant_idx = [
-                i for i, vh in enumerate(virtual_history)
-                if getattr(vh, "sender_type", "") == "assistant"
-            ]
-            if len(assistant_idx) < 2:
-                return 0
-
-            last_text = getattr(virtual_history[assistant_idx[-1]], "content", "")
-            last_preamble = _extract_leading_preamble(last_text)
-            if len(last_preamble) < 30:
-                # Too short to be a reliable repetition signature.
-                return 0
-
-            first_repeat_idx = None
-            for idx in assistant_idx:
-                entry_text = getattr(virtual_history[idx], "content", "")
-                if _extract_leading_preamble(entry_text) == last_preamble:
-                    first_repeat_idx = idx
-                    break
-
-            if first_repeat_idx is None:
-                return 0
-
-            pruned_rounds = 0
-            for idx in assistant_idx:
-                if idx >= first_repeat_idx:
-                    pruned_rounds += 1
-            del virtual_history[first_repeat_idx:]
-            return pruned_rounds
-
-        def _previous_round_was_artifact_only_or_empty() -> bool:
-            """True when the last assistant round in virtual history carried no
-            prose — only functional tags (artifact/image) or nothing at all.
-
-            This is the mimicry-risk condition: a model that just saw an
-            artifact-only assistant turn tends to imitate that empty-prose
-            shape on the follow-up request instead of emitting the required
-            action tag.
-            """
-            last_assistant = None
-            for vh in reversed(virtual_history):
-                if getattr(vh, "sender_type", "") == "assistant":
-                    last_assistant = vh
-                    break
-            if last_assistant is None:
-                return False
-            content = (getattr(last_assistant, "content", "") or "").strip()
-            if not content:
-                return True
-            stripped = re.sub(
-                r'<(?:artifact|artefact|generate_image|edit_image)\b[^>]*>.*?</(?:artifact|artefact|generate_image|edit_image)>',
-                '',
-                content,
-                flags=re.DOTALL | re.IGNORECASE,
-            )
-            stripped = re.sub(
-                r'<(?:artifact|artefact|generate_image|edit_image)\b[^>]*/?>',
-                '',
-                stripped,
-                flags=re.IGNORECASE,
-            )
-            stripped = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', stripped)
-            return not stripped.strip()
+        # `_previous_round_was_artifact_only_or_empty` is now a class-level
+        # @staticmethod — used below as self._previous_round_was_artifact_only_or_empty(virtual_history).
 
         def _inject_empty_round_mimicry_correction(tool_context: Optional[str] = None) -> None:
             """Records the empty-round attempt and injects the correction nudge
@@ -11919,7 +10535,7 @@ class ChatMixin:
                 return
             while len(completed_actions) > action_window:
                 expired = completed_actions.pop(0)
-                digest_line = _build_digest_line(expired)
+                digest_line = self._build_digest_line(expired)
                 if digest_line:
                     turn_digest_log.append(digest_line)
                 _drop_round_from_virtual_history(expired["round"])
@@ -12007,16 +10623,10 @@ class ChatMixin:
         # Index 1 = empty-round mimicry class (artifact-only shape imitation).
         object.__setattr__(self, "_mimicry_attempt_counts", [0, 0])
 
-        # CRITICAL FIX: Persistent set to track dispatched tags across all reasoning rounds.
-        # This prevents the LLM from re-dispatching the same artifact in a subsequent round,
-        # which causes infinite loops and unwanted version bumps.
         persistent_processed_tags = set()
         consecutive_connection_errors = 0
         last_connection_error_desc = ""
         # ── 🎯 TOOL CONTEXT: Unified handle for tool execution ──
-        # Bundles client, discussion, personality, callback, and event mode into a
-        # single object that tools can introspect for progress streaming, multi-model
-        # access, memory queries, and workspace resolution.
         _tool_context = ToolContext(
             client=self.lollmsClient,
             discussion=self,
@@ -12038,47 +10648,34 @@ class ChatMixin:
         object.__setattr__(self, "_scratchpad_block_count", 0)
 
         def _bump_environment_epoch() -> None:
+            """Advances the failing-call guard epoch AND bumps the workspace
+            write revision. Kept as a nested closure because every call site
+            relies on the `nonlocal environment_epoch` binding — extracting it
+            to a class method would require returning the new value and
+            re-assigning `environment_epoch` at each of the ~10 call sites,
+            which is higher-risk than the size savings are worth.
+            """
             nonlocal environment_epoch
             environment_epoch += 1
             object.__setattr__(
-                self, "_workspace_write_revision", _current_workspace_revision() + 1
+                self, "_workspace_write_revision", self._current_workspace_revision() + 1
             )
 
         object.__setattr__(self, "_bump_environment_epoch", _bump_environment_epoch)
 
         # ── 🚀 ARTIFACT SYNC DEBOUNCING ──
-        # `self.artefacts.sync_all_active_to_disk()` re-materializes EVERY
-        # FULL-visibility artifact to the workspace on disk. On a project
-        # workspace with hundreds of FULL artifacts, this is a multi-second
-        # IO hit — and the previous code called it before EVERY tool
-        # execution (both the LCP path and the direct-callable path). Since
-        # the artifact store and the disk twins are only invalidated when
-        # an artifact is created, updated, or its visibility changes — all
-        # of which bump `_workspace_write_revision` — we can skip the sync
-        # entirely when the revision has not changed since the last full
-        # sync in this turn. A single sync per turn-revision is sufficient.
-        def _maybe_sync_active_artifacts_to_disk() -> None:
-            """Syncs active artifacts to disk UNLESS they are already synced
-            at the current workspace revision. Safe to call before every
-            tool execution — the debounce makes it O(1) on repeat calls."""
-            current_rev = _current_workspace_revision()
-            if getattr(self, "_last_full_artefact_sync_revision", -1) == current_rev:
-                return
-            try:
-                self.artefacts.sync_all_active_to_disk()
-                object.__setattr__(self, "_last_full_artefact_sync_revision", current_rev)
-            except Exception as sync_ex:
-                trace_exception(sync_ex)
-
-        object.__setattr__(self, "_maybe_sync_active_artifacts_to_disk", _maybe_sync_active_artifacts_to_disk)
+        # `_maybe_sync_active_artifacts_to_disk` is now a class-level method,
+        # already bound to `self`. Keep the object-attribute binding so any
+        # downstream code that consults `self._maybe_sync_active_artifacts_to_disk`
+        # (a historical hook) sees the same callable.
+        object.__setattr__(
+            self,
+            "_maybe_sync_active_artifacts_to_disk",
+            self._maybe_sync_active_artifacts_to_disk,
+        )
 
         round_event_state = {"last_status": None}
         # ── 🔁 REPETITION REWIND MARKER ──────────────────────────────────────
-        # Snapshot of virtual_history length taken WHEN the first repetition
-        # is detected (noncompliance_streak == 1). If the streak escalates to
-        # shake_active (>= 2), we prune virtual_history back to this snapshot
-        # so the model cannot keep imitating its own repeated output.
-        # None means "no prune needed this round".
         repetition_rewind_marker: Optional[int] = None
         if dynamic_effort:
             if reasoning_effort:
@@ -12092,6 +10689,14 @@ class ChatMixin:
             active_think_flag = think
 
         def _emit_round_event(msg_type: MSG_TYPE, status: Optional[str] = None, round_id: Optional[int] = None) -> None:
+            """Emits round lifecycle events (STRUCTURED MODE, TAG MODE, and UI).
+
+            DELIBERATE NESTING: reads `event_mode`, `round_event_state`
+            (mutable dict), `ai_msg`, `callback`, `round_count`,
+            `is_infinite_rounds`, `resolved_max_rounds` — all in-flight
+            state of the running chat() call. Parameterizing all 7 would be
+            worse than the current closure form.
+            """
             effective_round_id = round_id if round_id is not None else round_count
             display_max = "∞" if is_infinite_rounds else resolved_max_rounds
             if msg_type == MSG_TYPE.MSG_TYPE_ROUND_START:
@@ -12120,14 +10725,6 @@ class ChatMixin:
 
             shake_active = noncompliance_streak >= 2
             # ── 🔁 REPETITION PRUNE (ANTI-SELF-IMITATION) ──
-            # When a repetition streak is active, instead of accumulating the
-            # repeated round(s) in virtual_history (which the model then copies
-            # verbatim, feeding the loop), we REWIND virtual_history back to the
-            # state BEFORE the first repeated round — so the model sees only
-            # everything up to (and including) the last genuinely productive
-            # message. Round counter is rewound to match. This is far more
-            # effective than temperature shaking alone: the model can no longer
-            # imitate its own prior (identical) output.
             if shake_active and repetition_rewind_marker is not None:
                 _rewind_to = repetition_rewind_marker
                 _dropped = 0
@@ -12156,10 +10753,6 @@ class ChatMixin:
             else:
                 round_temperature = temperature
 
-            # Make round count + action log accessible to _StreamState for logging.
-            # Producer sites inside _StreamState read them off `self.discussion`, and
-            # the repetition guard consumes `self._turn_actions_log`; both must see the
-            # same round value and the same list object.
             object.__setattr__(self, '_current_round', round_count)
             _disc = getattr(self, 'discussion', None)
             if _disc is not None:
@@ -12183,8 +10776,6 @@ class ChatMixin:
                 pass
 
             # ── 📊 INJECT TURN PROGRESS TRACKER ──
-            # If any actions have been taken in this turn, inject a progress summary
-            # so the LLM can see what it has already accomplished and avoid repeating actions.
             if turn_actions_log:
                 _obs_in_log = any(
                     a.get("action") == "tool_call" and a.get("tool_name") in _REPEATABLE_OBSERVATION_TOOLS
@@ -12234,10 +10825,6 @@ class ChatMixin:
                 current_system_prompt += "\n" + progress_summary
 
             # ── 📜 COMPLETED ACTIONS DIGEST (System Zone, Placeholder-Free) ──
-            # Action rounds that aged out of the window are recalled here as a
-            # plain-language narrative. This lives in the system zone only: it
-            # is never rendered as a history message, so the model cannot learn
-            # to reproduce it as conversational output.
             if turn_digest_log:
                 digest_block = "\n[COMPLETED ACTIONS DIGEST — earlier rounds of this turn]\n"
                 digest_block += "The following actions were completed in earlier rounds. Their raw transcripts were released to reclaim context; the facts and re-execution recipes are preserved here, and current file contents remain visible in the Active Artifacts zone:\n\n"
@@ -12314,11 +10901,6 @@ class ChatMixin:
                     ASCIIColors.warning(f"[ChatMixin] Failed to write prompt debug logs: {debug_err}")
 
             # ── 🎨 DYNAMIC VISION HYDRATION ──
-            # Retrieve all images generated or modified during previous rounds of this turn
-            # and append their base64 pixels to the active vision context so the LLM can "see" them!
-            # CRITICAL FIX: Only hydrate images that are explicitly in FULL visibility context.
-            # Injecting pixels for [U] (TREE_UNLOCKABLE) images crashes non-vision LLMs.
-            # Auto-suppress raw images if active LLM profile lacks vision capabilities
             has_vision = True
             if self.lollmsClient and hasattr(self.lollmsClient, "has_vision_capability"):
                 has_vision = self.lollmsClient.has_vision_capability()
@@ -12351,9 +10933,6 @@ class ChatMixin:
                                 round_images.append(img_b64)
                                 _dbg(f"[Vision Sync] Hydrated LLM context with generated plot: '{art['title']}'")
                 # ── 🖼️ AS-IS GENERATED IMAGE PIXELS ──
-                # Images generated via <generate_image>/<edit_image> this turn are
-                # attached directly from the stream state (disk is the source of
-                # truth; no DB pixel persistence). Vision-capable models see them.
                 if ss is not None and getattr(ss, "generated_image_pixels", None):
                     for gen_title, gen_b64 in ss.generated_image_pixels:
                         if gen_b64 not in round_images:
@@ -12390,24 +10969,19 @@ class ChatMixin:
             )
 
             # ── 🛠️ NATIVE TOOL-CALL EXECUTION CORE ──
-            # Compact executor used ONLY by the native tool-calling path
-            # (_inline_relay). It mirrors the essential behavior of the outer
-            # loop's XML <tool> handler — LCP/direct-callable dispatch, artifact
-            # sync, source extraction, bookkeeping — WITHOUT the outer-loop
-            # guards (repetition, environment epoch, mimicry detection). Those
-            # guards are unnecessary here: the binding's internal loop is
-            # bounded by MAX_TOOL_ROUNDS, and each tool call arrives exactly
-            # once per round from the server.
-            #
-            # The XML <tool> handler in the outer loop is intentionally kept
-            # untouched for backward compatibility with bindings that do not
-            # override generate_from_messages.
             def _execute_native_tool_call(
                 tool_name: str,
                 tool_params: Dict[str, Any],
                 tool_call_id: str,
             ) -> Dict[str, Any]:
                 """Execute one native tool call and return ``{"tool_results": [...]}``.
+
+                DELIBERATE NESTING: captures active_tools, tool_context,
+                _tool_context, event_mode, callback, round_count, ai_msg,
+                collected_sources, tool_calls_this_turn, turn_actions_log,
+                self, and the gate helpers — in-flight state of the running
+                chat() call. Extracting would require an ~12-argument
+                method whose parameter list dwarfs the body.
 
                 PROCESSING-TAG PARITY: in PROCESSING_TAG_MODE / MIXED_MODE this
                 helper writes a full ``<processing type="tool">`` block into
@@ -12495,7 +11069,7 @@ class ChatMixin:
                                 os.chdir(str(_ws.resolve()))
                                 # Debounced: no-op if artifacts were already
                                 # materialized at the current workspace revision.
-                                _maybe_sync_active_artifacts_to_disk()
+                                self._maybe_sync_active_artifacts_to_disk()
                                 _files_before = (
                                     _snapshot_workspace(Path(_ws.resolve()))
                                     if _tool_may_write_files(tool_name) else {}
@@ -12528,7 +11102,7 @@ class ChatMixin:
                             }
                     else:
                         # Direct-callable execution
-                        _maybe_sync_active_artifacts_to_disk()
+                        self._maybe_sync_active_artifacts_to_disk()
                         _old_cwd = os.getcwd()
                         if getattr(self, "workspace_data_path", None):
                             _ws = Path(self.workspace_data_path)
@@ -12656,63 +11230,20 @@ class ChatMixin:
                     "content": clean_result_str,
                 }]}
 
-            def _snapshot_workspace(root: Path) -> Dict[str, Any]:
-                """Fast workspace snapshot for artifact diffing.
-
-                Uses `os.scandir`-based recursion with `stat()` only — it
-                NEVER reads file contents. The change-detection key is
-                `(size, mtime_ns)`, the same O(1)-per-file technique used by
-                rsync / git-status / watchman. This makes the snapshot cost
-                proportional to the NUMBER of files, not their total byte
-                size — the previous `read_text()` approach loaded every
-                multi-MB screenshot or artifact into memory on every tool
-                call, which is the dominant latency source in computer-use
-                loops.
-
-                Internal directories (`.versions`, `_debug_dumps`) are
-                skipped: they are artifact-version mirrors and debug dumps,
-                never tool-produced workspace files.
-
-                The returned dict preserves the previous shape
-                (`{rel_path: {"hash", "mtime", "path", "content"}}`) so all
-                downstream consumers keep working unchanged. `content` is
-                always `None` (never read); `hash` is the `(size, mtime_ns)`
-                tuple, which is exactly what the diff needs.
-                """
-                snap: Dict[str, Any] = {}
-                if not root.exists():
-                    return snap
-
-                _SKIP_DIR_NAMES = frozenset({".versions", "_debug_dumps"})
-                _stack: List[Path] = [root]
-                while _stack:
-                    current = _stack.pop()
-                    try:
-                        with os.scandir(current) as it:
-                            for entry in it:
-                                try:
-                                    if entry.is_dir(follow_symlinks=False):
-                                        if entry.name in _SKIP_DIR_NAMES:
-                                            continue
-                                        _stack.append(Path(entry.path))
-                                        continue
-                                    if not entry.is_file(follow_symlinks=False):
-                                        continue
-                                    st = entry.stat(follow_symlinks=False)
-                                    rel = Path(entry.path).relative_to(root)
-                                    snap[rel] = {
-                                        "hash": (st.st_size, st.st_mtime_ns),
-                                        "mtime": st.st_mtime,
-                                        "path": Path(entry.path),
-                                        "content": None,
-                                    }
-                                except OSError:
-                                    continue
-                    except OSError:
-                        continue
-                return snap
+            # `_snapshot_workspace` is now a class-level @staticmethod —
+            # exposed locally as an alias so existing call sites are unchanged.
+            _snapshot_workspace = self._snapshot_workspace
 
             def _inline_relay(chunk, msg_type=None, meta=None):
+                """Streaming relay — the LIVE tap between the LLM binding and
+                the StreamState parser.
+
+                DELIBERATE NESTING: captures ss (StreamState), native_tools_enabled,
+                debug_enabled, raw_llm_output_buffer, _t_gen_start, _execute_native_tool_call,
+                and self. These are per-round, per-turn mutable render targets that
+                cannot be passed through a static method without duplicating the
+                work the binding's streaming protocol already does at every chunk.
+                """
                 # Check cancellation on EVERY token chunk
                 if self.is_generation_cancelled():
                     return False  # Signal to stop generation
@@ -12729,13 +11260,6 @@ class ChatMixin:
                         object.__setattr__(self, "_ttft_logged", True)
 
                     # ── 🛠️ NATIVE TOOL-CALL INTERCEPTION ──
-                    # When the binding translates a native tool_call into
-                    # <tool>{json}</tool> XML and dispatches it with
-                    # meta={"tool_call_id":...}, we execute it inline and return
-                    # {"tool_results": [...]} so the binding can continue its
-                    # own multi-round loop. The mixin's outer loop does NOT see
-                    # this tool call (no ss.feed, no tool_trigger, no
-                    # _action_dispatched) — the binding owns the history.
                     tool_call_id = (meta or {}).get("tool_call_id") if isinstance(meta, dict) else None
                     if native_tools_enabled and tool_call_id:
                         stripped = chunk.strip()
@@ -12813,28 +11337,14 @@ class ChatMixin:
             try:
                 total_tokens = 0
                 if self.lollmsClient:
-                    if not hasattr(self, "_chat_token_cache"):
-                        object.__setattr__(self, "_chat_token_cache", {})
-
-                    def _count_msg_tokens_cached(text_val: str) -> int:
-                        if not text_val:
-                            return 0
-                        ckey = f"{len(text_val)}:{hash(text_val)}"
-                        hit = self._chat_token_cache.get(ckey)
-                        if hit is not None:
-                            return hit
-                        c_val = self.lollmsClient.count_tokens(text_val) or (len(text_val) // 4)
-                        self._chat_token_cache[ckey] = c_val
-                        return c_val
-
                     for msg in messages_list:
                         content = msg.get("content", "") if isinstance(msg, dict) else ""
                         if isinstance(content, str):
-                            total_tokens += _count_msg_tokens_cached(content)
+                            total_tokens += self._count_msg_tokens_cached(content)
                         elif isinstance(content, list):
                             for part in content:
                                 if isinstance(part, dict) and part.get("type") == "text":
-                                    total_tokens += _count_msg_tokens_cached(part.get("text", ""))
+                                    total_tokens += self._count_msg_tokens_cached(part.get("text", ""))
 
                 max_ctx = 4096
                 if self.lollmsClient and hasattr(self.lollmsClient, "get_ctx_size"):
@@ -12848,13 +11358,6 @@ class ChatMixin:
                     thresh_pct = norm_thresh * 100.0
 
                     # ── 🛡️ MIMICRY-RETRY COMPACTION GATE ──
-                    # When a recent round was a mimicry correction, the retry
-                    # round MUST execute with the correction message intact. The
-                    # compactor would otherwise wipe virtual_history (including
-                    # the correction) before the retry can act on it, causing the
-                    # retry to be swallowed and the turn to terminate empty.
-                    # Scan the last few entries (not just the last) so an
-                    # intervening empty-round correction does not defeat the gate.
                     _last_vh_is_mimicry_correction = False
                     try:
                         for _vh_entry in virtual_history[-3:]:
@@ -12952,19 +11455,6 @@ class ChatMixin:
                     _native_call_kwargs["tools"] = native_tools_schema
                     _native_call_kwargs["tool_choice"] = "auto"
                     # ── 🔁 FORWARD THE CHAT-LEVEL ROUND BUDGET TO THE NATIVE LOOP ──
-                    # The binding's internal tool loop (openai, lollms, and any
-                    # other binding that overrides generate_from_messages) is
-                    # bounded by resolve_max_tool_rounds(...). Without this
-                    # forward, the binding falls back to MAX_TOOL_ROUNDS = 8 —
-                    # the exact reason computer-use turns stopped mid-task even
-                    # though the outer chat() loop allows 50 rounds.
-                    #
-                    # The chat budget is `resolved_max_rounds` (from
-                    # max_nb_rounds / max_reasoning_steps, default 20). When the
-                    # user requested infinite rounds (<=0 or float('inf')),
-                    # forward the binding-side hard ceiling instead: a truly
-                    # infinite native loop cannot be honored inside a binding,
-                    # and resolve_max_tool_rounds clamps to that ceiling anyway.
                     if is_infinite_rounds:
                         _native_call_kwargs["max_tool_rounds"] = _MAX_TOOL_ROUNDS_CEILING
                     else:
@@ -12980,12 +11470,6 @@ class ChatMixin:
                 )
 
                 # ── TTI ARTEFACT PERSISTENCE & STREAMING GATE (REVISED) ──
-                # TTI bindings return binary data via 'image_bytes' or 'images_b64'.
-                # This is a fallback path for bindings that return structured dicts
-                # (e.g., smart_router with TTI profiles). Most TTI bindings generate via
-                # the <generate_image> stream tag handled by _StreamState, not here.
-                # This gate remains for future-proofing and dict-returning providers.
-
                 detected_artefact_id = None
 
                 # Normalize response (handle both dict and string wrappers)
@@ -13072,12 +11556,6 @@ class ChatMixin:
                         round_connection_error = conn_reason_dict
 
                 # ── 🛠️ HARVEST NATIVE TOOL CALLS FROM THE BINDING RESPONSE ──
-                # When the binding runs its own tool loop (or forwards tools to a
-                # server that does), the executed calls do NOT surface as XML
-                # <tool> tags in the stream. They arrive in the structured
-                # response as `tool_calls` (OpenAI Chat Completions shape) or
-                # under `choices[0].message.tool_calls`. Record them for the UI
-                # and turn telemetry so the user sees what actually ran.
                 if native_tools_enabled and isinstance(gen_res, dict):
                     _native_tcs: List[Dict[str, Any]] = []
                     _direct_tcs = gen_res.get("tool_calls")
@@ -13246,7 +11724,7 @@ class ChatMixin:
                 #     always a generation fluke; a corrective nudge usually fixes it.
                 # Non-recoverable empties (no tools, prose-previous round) keep the
                 # legacy warn+break behavior.
-                _mimicry_risk = _previous_round_was_artifact_only_or_empty()
+                _mimicry_risk = self._previous_round_was_artifact_only_or_empty(virtual_history)
                 _tools_present = bool(active_tools)
                 if (_mimicry_risk or _tools_present) and self._mimicry_attempt_counts[1] < 2:
                     _tool_context = None
@@ -14502,11 +12980,11 @@ class ChatMixin:
                     if current_file_hashes:
                         context_token = (
                             f"epoch:{environment_epoch}:"
-                            f"rev:{_current_workspace_revision()}:"
+                            f"rev:{self._current_workspace_revision()}:"
                             f"files:" + json.dumps(current_file_hashes, sort_keys=True)
                         )
                     else:
-                        context_token = f"epoch:{environment_epoch}:rev:{_current_workspace_revision()}"
+                        context_token = f"epoch:{environment_epoch}:rev:{self._current_workspace_revision()}"
                     context_aware_signature = f"{full_signature}::{context_token}"
 
                     _dbg(
@@ -14749,7 +13227,7 @@ class ChatMixin:
 
                                 # Debounced: no-op if artifacts were already
                                 # materialized at the current workspace revision.
-                                _maybe_sync_active_artifacts_to_disk()
+                                self._maybe_sync_active_artifacts_to_disk()
 
                                 # ── Take BEFORE Snapshot (LCP Path) ──
                                 # Skipped entirely for tools with no file side
@@ -14880,7 +13358,7 @@ class ChatMixin:
                         elif active_tools and tool_name in active_tools and "callable" in active_tools[tool_name]:
                             # Sync active artifacts to disk BEFORE tool execution
                             # (debounced: no-op if already synced at current revision).
-                            _maybe_sync_active_artifacts_to_disk()
+                            self._maybe_sync_active_artifacts_to_disk()
 
                             old_cwd = os.getcwd()
 

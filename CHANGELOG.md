@@ -290,6 +290,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-01 14:50]
+
+- refactor: improve lcp tool handling, update documentation, and remove debug script
+
 ## [2026-11-29 23:46]
 
 - Fix: Update version in `__init__.py` for minor patch release.

@@ -375,6 +375,208 @@ For a fully working end-to-end example, see [`examples/handbag_agent_example.py`
 
 ---
 
+## 6a. Inspecting a personality's tools (`get_tools_structured`)
+
+Once a personality is built (`LollmsPersonality.from_handbag(...)` or programmatically), you can introspect **every tool it exposes to the LLM** in a single structured call — without parsing prompt strings or reverse-engineering the tool binding.
+
+```python
+for tool in personality.get_tools_structured():
+    print(f"[{tool['source']:>14}] {tool['name']:40s} {tool['category']}")
+    print(f"    {tool['description']}")
+    print(f"    handbag: {tool['is_handbag']}  params: {list(tool['parameters'].keys())}")
+```
+
+### API
+
+`get_tools_structured()` is a thin, self-documenting alias for the canonical `list_tools_structured()`:
+
+| Method | Behaviour |
+| :--- | :--- |
+| `list_tools_structured()` | Returns the full categorized tool inventory (canonical implementation). |
+| `get_tools_structured()` | Alias — returns `list_tools_structured()`. |
+| `list_tools()` | Alias — returns `list_tools_structured()`. |
+
+All three return the **same** `List[Dict[str, Any]]` with no side effects and never raise. It reflects exactly what the agent can invoke on the next turn, including tools contributed by the handbag, LCP defaults, multimodal bindings, RAG sources, skills, and sub-agent spinoffs.
+
+### Returned record schema
+
+Each tool is a flat dictionary:
+
+| Key | Type | Meaning |
+| :--- | :--- | :--- |
+| `name` | `str` | The tool's callable name (e.g. `tool_echo`). |
+| `description` | `str` | The human/LLM-facing description the model sees in the prompt. |
+| `parameters` | `Dict[str, Any]` | The JSON-schema-style parameter declaration (`{param: {...}}`). Empty `{}` for zero-argument tools. |
+| `source` | `str` | Provenance label — where the tool came from (see taxonomy below). |
+| `category` | `str` | Coarse functional grouping (see taxonomy below). |
+| `is_handbag` | `bool` | `True` iff the tool is provided by the active handbag's `tools/` folder. `False` for LCP defaults, bindings, RAG, skills, sub-agent, and custom tools. |
+
+### `source` taxonomy
+
+| `source` | Origin |
+| :--- | :--- |
+| `handbag` | A toolset living under the handbag's `tools/` folder (see Section 4). |
+| `lcp_default` | A built-in tool shipped with the LCP binding. |
+| `multimodal` | Provided by an attached multimodal binding (image/video/music/TTS). |
+| `rag` | Generated from a RAG source (`tool_query_rag`, `tool_list_rag_documents`, …). |
+| `skills` | Mounted skill tools (`tool_load_skill`, `tool_search_skills`, …). |
+| `sub_agent` | Sub-agent spawn/spinoff tools (`tool_spawn_sub_agent`, `tool_spinoff_*`). |
+| `custom` | Anything not matched above (dynamically registered or app-injected tools). |
+
+### `category` taxonomy
+
+`category` mirrors `source` where it makes sense (`handbag_tools`, `lcp_default_tools`, `rag_tools`, `skills`, `sub_agent`, `custom_tools`) plus a dedicated `multimodal` bucket. It is intended for UI grouping (e.g., collapsible sections in a tool browser) rather than for dispatch decisions — always dispatch by `name`.
+
+### Common uses
+
+- **Building a tool browser UI** — group by `source`/`category`, render `description` and expand `parameters`.
+- **Debugging "why is my tool missing?"** — if a handbag tool doesn't appear, confirm its folder is under `tools/` and has a `TOOLS.py` entry point (see Sections 4 & 8).
+- **Auditing handbag-vs-builtin surface** — filter `[t for t in tools if t["is_handbag"]]` to see exactly what the handbag adds.
+- **Programmatic gating** — check `name` membership before proposing a tool call.
+
+---
+
+## 6b. Inspecting a personality's datastores (`get_rag_databases_info`)
+
+Just as Section 6a lets you introspect every **tool**, the personality exposes a matching read-only inventory of every **datastore / RAG source** it is wired to — split into **handbag-provided** and **extra (caller-supplied)** buckets, exactly mirroring the skills/tools provenance model.
+
+### API
+
+| Method | Returns | Behaviour |
+| :--- | :--- | :--- |
+| `list_data_sources()` | `List[Dict[str, Any]]` | Flat list of every attached `RAGDataSource`, serialized via `RAGDataSource.to_dict()`. No bucketing. |
+| `get_data_source(name)` | `Optional[Dict[str, Any]]` | Case-insensitive single lookup by source name. `None` if absent. |
+| `get_rag_databases_info()` | `Dict[str, Any]` | Structured, **bucketed** report of all RAG databases (internal vs extra). The canonical introspection entry point. |
+| `has_rag_databases` (property) | `bool` | `True` iff at least one datastore is attached. |
+| `has_data` (property) | `bool` | `True` iff any RAG source is attached (legacy alias). |
+
+### Usage
+
+```python
+personality = LollmsPersonality.from_handbag(
+    "./my_agent_handbag",
+    data_sources=["./app_extra_corpus/"],   # extra datastores the app injects
+)
+
+info = personality.get_rag_databases_info()
+
+for db in info["internal"]:
+    print(f"[handbag] {db['name']:28s} auto_query={db.get('auto_query')}  {db.get('description','')}")
+
+for db in info["extra"]:
+    print(f"[extra]   {db['name']:28s} auto_query={db.get('auto_query')}  {db.get('description','')}")
+
+print("total:", info.get("count"))
+```
+
+### Returned record schema (`get_rag_databases_info`)
+
+The report carries two bucket lists (each item is a `RAGDataSource.to_dict()` record) plus a `count`:
+
+| Key | Type | Meaning |
+| :--- | :--- | :--- |
+| `internal` | `List[Dict]` | Datastores that originate from the **handbag** — `handbag.yaml:extra_knowledge_bases`, `rag/` files promoted to sources, `extra_safe_stores`, or otherwise declared by the handbag itself. |
+| `extra` | `List[Dict]` | Datastores supplied **outside** the handbag — the `data_sources=` argument to `from_handbag()`, `add_data_source()` calls, or any source not rooted in the handbag. |
+| `count` | `int` | Total number of datastores across both buckets. |
+
+Each per-datastore record (`RAGDataSource.to_dict()`) is flat:
+
+| Key | Type | Meaning |
+| :--- | :--- | :--- |
+| `name` | `str` | Unique source name used by `tool_query_rag` and `query_data()`. |
+| `description` | `str` | Human/LLM-facing description injected into the RAG system block. |
+| `auto_query` | `bool` | When `True`, the source is pre-hydrated on every turn start; otherwise queried on demand. |
+| `metadata` | `Dict[str, Any]` | Arbitrary provenance/metadata (store identity, file path, etc.). |
+
+### The two-bucket contract (identical to skills/tools)
+
+```
+{
+    "internal": [ {name, description, auto_query, metadata}, ... ],   # handbag-owned
+    "extra":    [ {name, description, auto_query, metadata}, ... ],   # caller-supplied
+    "count":    int,
+}
+```
+
+- **`"internal"`** — datastores declared by the handbag (`extra_knowledge_bases`, `rag/`, `extra_safe_stores`). These travel with the handbag folder.
+- **`"extra"`** — datastores the host app injects via `data_sources=` on `from_handbag`, or that are added later via `add_data_source()`. They live outside the handbag tree.
+
+Both keys are **always present** (possibly empty lists) so callers can iterate unconditionally — the same guarantee as `get_skills_by_source()` and `list_tools_structured()`.
+
+### Handbag-side view
+
+The raw handbag attributes back this report and can be inspected directly on `personality.handbag`:
+
+| Attribute | Type | Meaning |
+| :--- | :--- | :--- |
+| `extra_knowledge_bases` | `List[Path]` | Plain-path knowledge bases from `handbag.yaml` (non-`.db` entries). |
+| `extra_safe_stores` | `List[Any]` | Opened safe-store datastores (`.db` entries in `extra_knowledge_bases`). |
+| `rag_files` | `List[Path]` | Files discovered under `rag/` (see Section 4). |
+
+> To **add** or **remove** datastores at runtime, use `personality.add_data_source(...)` / `personality.remove_data_source(name)`; both keep the buckets returned by `get_rag_databases_info()` in sync.
+
+---
+
+## 6c. Built-in tools exposure
+
+A personality built from a handbag starts **strictly contained**: only the handbag's own tools (`tools/`) and skills (`skills/`) are exposed to the LLM. No internal LCP library — `execute_python`, `system_shell`, `workspace_tools`, `git_manager`, `vlm_query`, `computer_use`, `document_editor`, `excel_tools`, `word_tools`, `powerpoint_tools`, `markdown_tools`, `websearch`, … — is auto-mounted by default. This isolates the handbag's tool surface from the host system: a handbag author cannot assume the persona will silently inherit capabilities they never requested.
+
+> Direct construction — `LollmsPersonality(...)` without going through `from_handbag` — is **unchanged**. In that path each capability flag resolves to its normal auto-mount, and `builtin_tools_allowlist` stays `None` (meaning "no restriction").
+
+### Enumerating hookable internal tools
+
+`list_hookable_tools()` returns a read-only catalogue of every internal LCP library tool that a handbag-built personality could opt into. The call is side-effect-free — nothing is mounted and the persona's current tool set is not mutated.
+
+```python
+inventory = personality.list_hookable_tools()
+
+# Each entry: {"library", "name", "description", "hookable": True, "hooked": bool}
+# e.g. {"library": "execute_python", "name": "execute_python",
+#       "description": "Execute Python code in a sandboxed kernel.",
+#       "hookable": True, "hooked": False}
+```
+
+`library` is the LCP library slug — the value accepted by `expose_builtin_tools` / `attach_tools_by_name`. Multiple tools that live in the same library folder share one slug. `hooked` is meaningful only when the persona has an explicit allowlist (`True` iff that library is currently exposed). Pass `category="<library>"` to filter the result to a single library:
+
+```python
+workspace_only = personality.list_hookable_tools(category="workspace_tools")
+```
+
+### Opting specific internals in at build time
+
+```python
+personality = LollmsPersonality.from_handbag(
+    handbag_path=path,
+    lollms_client=client,
+    expose_builtin_tools=["execute_python", "workspace_tools"],
+)
+```
+
+Names passed to `expose_builtin_tools` are resolved to their LCP library slug (a name like `execute_python` maps to the `execute_python` library; a name like `tool_write_file` maps to whichever library owns it, e.g. `workspace_tools`). Multiple tool names that resolve to the same library collapse into a single mount. Unknown names are silently ignored and logged at debug level so typos never break the build.
+
+An empty list — or omitting the argument entirely — keeps the strict containment contract (`builtin_tools_allowlist == []`).
+
+### Opting internals in after construction
+
+```python
+final_allowlist = personality.attach_tools_by_name(["system_shell"])
+```
+
+`attach_tools_by_name()` extends the persona's allowlist in place and returns the final, deduplicated allowlist. Mounting is deferred: the newly allowed libraries become visible to the LLM on the **next** `chat()` call, not the current turn. Calling it repeatedly with the same name is idempotent.
+
+### Introspection API cross-reference
+
+Two enumerations exist and serve different purposes:
+
+| API | Scope | Use when |
+| :--- | :--- | :--- |
+| `list_builtin_tools()` | The **personality-level** built-in surface (weather, computer_use, postponed tasks, list/ui/user_input helpers). | You need to know what the personality contributes *outside* the LCP binding — the things `LollmsPersonality` itself synthesizes. |
+| `list_hookable_tools()` | Every **LCP library tool** currently on disk, ready to be hooked into this persona. | You are deciding which host-system capabilities to grant a handbag-built persona. This is the one to use for "hook a built-in tool into my agent". |
+
+They are orthogonal: `list_hookable_tools()` will never list a weather/computer_use personality-level tool, and `list_builtin_tools()` will never list an LCP library tool. Use both when auditing the full grant surface of a persona.
+
+---
+
 ## 7. Declaring extra knowledge bases (`handbag.yaml`)
 
 The `handbag.yaml` manifest can declare additional knowledge bases that live **outside** the Handbag folder. The `Handbag` class splits them into two categories:

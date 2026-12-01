@@ -68,7 +68,7 @@ Consolidated walkthrough: [enable_media_generation.md](enable_media_generation.m
 | Flag | Default | Parent | Gate | Page |
 |---|---|---|---|---|
 | `enable_image_generation` | `True` | `enable_artefacts` | **TTI** | [enable_image_generation.md](enable_image_generation.md) |
-| `enable_image_editing` | `True` | `enable_artefacts` | **TTI** | [enable_image_editing.md](enable_image_editing.md) |
+| `enable_image_editing` | `False` | `enable_artefacts` | **TTI** | [enable_image_editing.md](enable_image_editing.md) |
 | `enable_generate_video` | `False` | — | **TTV** | [enable_media_generation.md](enable_media_generation.md) |
 | `enable_edit_video` | `False` | — | **TTV** | [enable_media_generation.md](enable_media_generation.md) |
 | `enable_generate_music` | `False` | — | **TTM** | [enable_media_generation.md](enable_media_generation.md) |

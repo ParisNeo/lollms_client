@@ -835,6 +835,107 @@ sub-attributes must be feature-checked for None.
                     return candidate_alt
         return None
 
+    def iter_library_slugs(self) -> List[str]:
+        """Returns sorted library folder names under ``tools_folder_path``.
+
+        Read-only: no filesystem mutation, no mounting, no state change on
+        ``self``. Each returned string is a "library slug" — the exact value
+        accepted by :meth:`mount_tool_library` and by the persona-level
+        ``builtin_tools_allowlist``.
+
+        Both the configured ``tools_folder_path`` and the packaged
+        ``default_tools`` folder are scanned so the caller sees the true
+        catalogue (config folders first, sorted, deduplicated).
+        """
+        slugs: set = set()
+        search_dirs: List[Path] = []
+        primary = self.tools_folder_path
+        if primary is not None and primary.is_dir():
+            search_dirs.append(primary)
+        default_dir = Path(__file__).parent / "default_tools"
+        if default_dir not in search_dirs and default_dir.is_dir():
+            search_dirs.append(default_dir)
+
+        for folder in search_dirs:
+            try:
+                for entry in folder.iterdir():
+                    try:
+                        if entry.is_dir() and not entry.name.startswith("."):
+                            slugs.add(entry.name)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return sorted(slugs)
+
+    def enumerate_tool_inventory(self, enable_office_flags: bool = True) -> List[Dict[str, Any]]:
+        """Returns a read-only catalogue of every tool discoverable from disk.
+
+        Each entry: ``{"name", "description", "library", "parameters"}`` where
+        ``library`` is the immediate parent-folder slug (``"TOOLS.py"``-style
+        layout) or the file stem (legacy flat layout). ``parameters`` is the
+        ``input_schema.properties`` mapping (empty dict when absent).
+
+        No mounting and no persistent mutation of ``self``: a temporary flag
+        map is injected only when ``enable_office_flags`` is True so office
+        toolsets appear in the inventory even before their gate is opened.
+        Both ``session_flags`` AND ``discovered_tools`` are restored in the
+        ``finally`` block so a mid-chat call cannot pollute the live persona
+        tool set with the office-flag-injected snapshot.
+        """
+        prev_flags = self.session_flags
+        prev_tools = self.discovered_tools
+        try:
+            if enable_office_flags:
+                merged = dict(prev_flags or {})
+                for gates in _PER_SOFTWARE_GATES.values():
+                    for gate in gates:
+                        merged.setdefault(gate, True)
+                merged.setdefault("enable_office_files", True)
+                self.session_flags = merged
+            self._discover_local_tools()
+            snapshot = list(self.discovered_tools)
+        finally:
+            self.session_flags = prev_flags
+            self.discovered_tools = prev_tools
+
+        inventory: List[Dict[str, Any]] = []
+        for tool in snapshot:
+            src = tool.get("_python_file_path")
+            library = tool.get("_library_name")
+            if not library and src:
+                p = Path(src)
+                library = p.parent.name if p.name == TOOLS_ENTRYPOINT else p.stem
+            inventory.append({
+                "name": tool.get("name"),
+                "description": tool.get("description") or "",
+                "library": library or "",
+                "parameters": (tool.get("input_schema") or {}).get("properties", {}),
+            })
+        inventory.sort(key=lambda d: (d["library"], d["name"] or ""))
+        return inventory
+
+    def resolve_tool_to_library(self, tool_name: str) -> Optional[str]:
+        """Returns the library slug for a single tool, or None when unknown.
+
+        Read-only: tries the existing ``find_library_for_tool`` fast path, then
+        falls back to a full :meth:`enumerate_tool_inventory` scan. Never
+        mounts, never mutates ``self``.
+        """
+        clean = (tool_name or "").strip()
+        if not clean:
+            return None
+        try:
+            direct = self.find_library_for_tool(clean)
+            if direct:
+                return direct
+        except Exception:
+            pass
+        for entry in self.enumerate_tool_inventory():
+            if entry.get("name") == clean and entry.get("library"):
+                return entry["library"]
+        return None
+
     def find_library_for_tool(self, tool_name: str) -> Optional[str]:
         """Finds which library directory or file provides the specified tool or library name."""
         clean_name = tool_name.strip()

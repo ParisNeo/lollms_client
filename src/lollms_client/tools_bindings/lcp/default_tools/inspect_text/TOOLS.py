@@ -24,7 +24,7 @@ TOOL_LIBRARY_ICON = "🔍"
 _DEFAULT_CONTEXT_LINES = 3
 _MAX_CONTEXT_LINES = 50
 _MAX_RETURN_CHARS = 20000
-_HIDDEN_PART_RE = re.compile(r"(?:^|/)(?:\.versions|__pycache__|\.git)(?:/|$)")
+_HIDDEN_PART_RE = re.compile(r"(?:^|/)(?:\.versions|__pycache__|\.git)(?:/|$)", re.IGNORECASE)
 
 
 def init_tools_library(config: dict = None) -> None:
@@ -33,12 +33,14 @@ def init_tools_library(config: dict = None) -> None:
 
 def _get_workspace_root() -> Path:
     """
-    Resolves the sandbox root. The orchestrator chdirs into the workspace
-    before invoking tools, so CWD is authoritative; standalone execution
-    falls back to ./data_workspace.
+    Resolves the sandbox root. The orchestrator chdirs into the active
+    workspace (whatever directory the user selected for the discussion)
+    immediately before invoking any tool, so CWD is authoritative regardless
+    of its name. Standalone execution (no orchestrator) falls back to
+    ./data_workspace.
     """
     cwd = Path.cwd()
-    if cwd.name in ("workspace_data", "data_workspace") or (cwd / "data_workspace").exists():
+    if cwd.is_dir():
         return cwd
     return Path("./data_workspace").resolve()
 
@@ -67,6 +69,23 @@ def _resolve_workspace_path(file_name: str) -> Optional[Path]:
     if not candidate.is_file():
         return None
     return candidate
+
+
+def _not_found_error(file_name: str) -> Dict[str, Any]:
+    """
+    Builds a structured 'not found / refused' error that names the sandbox
+    root actually used, so failures are diagnosable without inspecting CWD.
+    """
+    root = _get_workspace_root()
+    return {
+        "success": False,
+        "error": (
+            f"File '{file_name}' not found under workspace root '{root}'. "
+            f"The path may be missing, or it was refused because it escapes "
+            f"the sandbox or targets a hidden directory (.git, .versions, "
+            f"__pycache__)."
+        ),
+    }
 
 
 def _safe_read_text(path: Path) -> str:
@@ -109,13 +128,7 @@ def tool_read_lines(
     """
     resolved = _resolve_workspace_path(file_name)
     if resolved is None:
-        return {
-            "success": False,
-            "error": (
-                f"File '{file_name}' not found in the workspace or the path was "
-                f"refused (traversal/hidden directories are blocked)."
-            ),
-        }
+        return _not_found_error(file_name)
 
     try:
         text = _safe_read_text(resolved)
@@ -158,13 +171,7 @@ def tool_read_chars(
     """
     resolved = _resolve_workspace_path(file_name)
     if resolved is None:
-        return {
-            "success": False,
-            "error": (
-                f"File '{file_name}' not found in the workspace or the path was "
-                f"refused (traversal/hidden directories are blocked)."
-            ),
-        }
+        return _not_found_error(file_name)
 
     try:
         text = _safe_read_text(resolved)
@@ -206,13 +213,7 @@ def tool_grep_file(
     """
     resolved = _resolve_workspace_path(file_name)
     if resolved is None:
-        return {
-            "success": False,
-            "error": (
-                f"File '{file_name}' not found in the workspace or the path was "
-                f"refused (traversal/hidden directories are blocked)."
-            ),
-        }
+        return _not_found_error(file_name)
 
     if not pattern or not isinstance(pattern, str):
         return {"success": False, "error": "The 'pattern' parameter is empty. Provide a regular expression to search for."}
