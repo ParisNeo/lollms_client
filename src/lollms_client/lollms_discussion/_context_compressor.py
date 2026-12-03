@@ -39,8 +39,9 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 # ── Tunable defaults (all overridable per-call) ────────────────────────────
 DEFAULT_CONTEXT_THRESHOLD_CHARS = 180_000     # trigger compression above this
@@ -121,6 +122,70 @@ class CompressionPlan:
 
 
 @dataclass
+class CompressionMarker:
+    """
+    Persisted record of an applied compression.
+
+    Stored in discussion metadata so that:
+      - a branch created/modified *before* the compression point can be detected
+        (the protected prefix is no longer an ancestor of the active tip), and
+      - the runtime can explain what was folded without replaying the plan.
+
+    `branch_tip_id` is the active leaf at compression time. `protected_prefix`
+    is the list of message ids (root → tip) that were KEPT verbatim; any later
+    branch whose ancestor-chain does not contain this prefix invalidates the
+    fold (the compressed note no longer represents the same conversation).
+    """
+
+    applied_at: float = field(default_factory=lambda: time.time())
+    branch_tip_id: Optional[int] = None
+    protected_prefix: List[Any] = field(default_factory=list)
+    folded_message_indices: List[int] = field(default_factory=list)
+    dropped_file_names: List[str] = field(default_factory=list)
+    dropped_image_names: List[str] = field(default_factory=list)
+    note: str = ""
+    source_message_count: int = 0
+    chunk_count: int = 0
+    strategy: str = "history"
+    original_chars: int = 0
+    projected_chars: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "applied_at": self.applied_at,
+            "branch_tip_id": self.branch_tip_id,
+            "protected_prefix": list(self.protected_prefix),
+            "folded_message_indices": list(self.folded_message_indices),
+            "dropped_file_names": list(self.dropped_file_names),
+            "dropped_image_names": list(self.dropped_image_names),
+            "note": self.note,
+            "source_message_count": self.source_message_count,
+            "chunk_count": self.chunk_count,
+            "strategy": self.strategy,
+            "original_chars": self.original_chars,
+            "projected_chars": self.projected_chars,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "CompressionMarker":
+        data = data or {}
+        return cls(
+            applied_at=float(data.get("applied_at") or time.time()),
+            branch_tip_id=data.get("branch_tip_id"),
+            protected_prefix=list(data.get("protected_prefix") or []),
+            folded_message_indices=list(data.get("folded_message_indices") or []),
+            dropped_file_names=list(data.get("dropped_file_names") or []),
+            dropped_image_names=list(data.get("dropped_image_names") or []),
+            note=str(data.get("note") or ""),
+            source_message_count=int(data.get("source_message_count") or 0),
+            chunk_count=int(data.get("chunk_count") or 0),
+            strategy=str(data.get("strategy") or "history"),
+            original_chars=int(data.get("original_chars") or 0),
+            projected_chars=int(data.get("projected_chars") or 0),
+        )
+
+
+@dataclass
 class AppliedCompression:
     """A plan resolved into concrete keep/drop sets the caller can enact."""
 
@@ -131,6 +196,7 @@ class AppliedCompression:
     folded_message_indices: List[int] = field(default_factory=list)
     fold_note_insert_before: Optional[int] = None
     projected_chars: int = 0
+    fold_note: Optional[str] = None
 
 
 class ContextCompressor:
@@ -385,6 +451,123 @@ class ContextCompressor:
         )
         return -freed
 
+    # ── Chunked history compression (LLM-assisted, caller-supplied) ────────
+
+    def _extract_compressible_span(
+        self, messages: Sequence[HistoryMessage],
+    ) -> List[HistoryMessage]:
+        """Return the leading contiguous run of non-system, non-tool messages
+        that live before the `keep_recent_messages` cutoff. Shared by the pure
+        planner and the chunked compressor so both agree on the span."""
+        msgs = list(messages)
+        if not msgs:
+            return []
+        cutoff = max(0, len(msgs) - self.keep_recent_messages)
+        start = 0
+        while start < cutoff and msgs[start].role == "system":
+            start += 1
+        span: List[HistoryMessage] = []
+        for m in msgs[start:cutoff]:
+            if m.is_tool_structure:
+                break
+            span.append(m)
+        return span
+
+    def compress_history_chunked(
+        self,
+        messages: Sequence[HistoryMessage],
+        plan: CompressionPlan,
+        current: int,
+        summarize_fn: Callable[[str, int, int], str],
+        *,
+        max_chunk_chars: int = 6_000,
+        chunk_text_resolver: Optional[Callable[[HistoryMessage], str]] = None,
+    ) -> Optional[str]:
+        """
+        Compress an oversized history span in *chunks*, then compress the merged
+        chunk-notes. The caller supplies `summarize_fn(text, index, total)` which
+        returns a short note for the given text (index==-1 signals the final
+        merge pass over the combined notes).
+
+        `chunk_text_resolver(msg)` maps a HistoryMessage to its raw text; when
+        omitted, a placeholder of `msg.size_chars` characters is synthesized
+        (useful for pure char-budget simulation and tests).
+
+        On success: appends ONE `compress_span` action to `plan`, stores the
+        produced note on it (`detail["note"]`), returns the note. On any guard
+        failure (empty span, non-positive budget, chunking yields nothing),
+        returns None and mutates nothing.
+        """
+        span = self._extract_compressible_span(messages)
+        if not span:
+            return None
+
+        span_chars = sum(m.size_chars for m in span)
+        note_chars = min(2_000, max(200, span_chars // 10))
+        freed = span_chars - note_chars
+        if freed <= 0:
+            return None
+
+        max_chunk_chars = max(500, int(max_chunk_chars))
+        resolver = chunk_text_resolver or (
+            lambda m: ("x" * m.size_chars) if m.size_chars > 0 else ""
+        )
+
+        # ── split the span into sub-chunks respecting max_chunk_chars ──────
+        chunks: List[str] = []
+        buf: List[str] = []
+        buf_chars = 0
+        for m in span:
+            text = resolver(m) or ""
+            if not text:
+                continue
+            # A single message larger than the chunk cap is emitted alone.
+            if buf and buf_chars + len(text) > max_chunk_chars:
+                chunks.append("".join(buf))
+                buf, buf_chars = [], 0
+            buf.append(text)
+            buf_chars += len(text)
+        if buf:
+            chunks.append("".join(buf))
+
+        if not chunks:
+            return None
+
+        # ── summarize each chunk, then merge the notes ─────────────────────
+        total = len(chunks)
+        sub_notes: List[str] = []
+        for i, chunk in enumerate(chunks):
+            chunk_note = summarize_fn(chunk, i, total) or ""
+            sub_notes.append(chunk_note)
+
+        merged_input = "\n".join(n for n in sub_notes if n)
+        final_note = summarize_fn(merged_input, -1, 0) if merged_input else ""
+        final_note = final_note or merged_input
+        if not final_note:
+            return None
+
+        plan.actions.append(
+            CompressionAction(
+                kind="compress_span",
+                detail={
+                    "start_index": span[0].index,
+                    "end_index": span[-1].index,
+                    "message_count": len(span),
+                    "original_chars": span_chars,
+                    "note_chars": len(final_note),
+                    "freed_chars": max(0, span_chars - len(final_note)),
+                    "note": final_note,
+                    "chunk_count": total,
+                },
+            )
+        )
+        plan.rationale.append(
+            f"Chunked history compression: messages [{span[0].index}.."
+            f"{span[-1].index}] ({len(span)} msgs, {span_chars} chars) → "
+            f"{total} chunk(s) → merged note ({len(final_note)} chars)."
+        )
+        return final_note
+
 
 def estimate_overhead_chars(prompt_parts: Sequence[str]) -> int:
     """Convenience: sum the char length of fixed prompt scaffolding strings."""
@@ -395,14 +578,23 @@ def apply_plan(
     plan: CompressionPlan,
     pinned_files: Sequence[PinnedFile],
     images: Sequence[ImageRef],
+    note_text: Optional[str] = None,
 ) -> AppliedCompression:
-    """Resolve a plan's actions into concrete keep/drop sets (pure)."""
+    """
+    Resolve a plan's actions into concrete keep/drop sets (pure).
+
+    `note_text` (optional) overrides the placeholder fold note with the actual
+    LLM-produced (possibly chunk-compressed) note. When None, the fold marker
+    is still resolved but `fold_note` stays None and callers fall back to their
+    own summary/placeholder behaviour — preserving pre-existing semantics.
+    """
     kept_files = list(pinned_files)
     dropped_file_names: List[str] = []
     kept_images = list(images)
     dropped_image_names: List[str] = []
     folded: List[int] = []
     insert_before: Optional[int] = None
+    resolved_note: Optional[str] = note_text
 
     for action in plan.actions:
         if action.kind == "unload_file":
@@ -420,6 +612,10 @@ def apply_plan(
                 folded.extend(range(start, end + 1))
                 if insert_before is None:
                     insert_before = start
+            # If the caller didn't pass an explicit note_text, adopt the note
+            # the chunked compressor stored on the action (if any).
+            if resolved_note is None:
+                resolved_note = action.detail.get("note")
 
     return AppliedCompression(
         kept_files=kept_files,
@@ -429,6 +625,7 @@ def apply_plan(
         folded_message_indices=sorted(folded),
         fold_note_insert_before=insert_before,
         projected_chars=plan.projected_chars,
+        fold_note=resolved_note,
     )
 
 
@@ -436,6 +633,7 @@ __all__ = [
     "ContextCompressor",
     "CompressionPlan",
     "CompressionAction",
+    "CompressionMarker",
     "AppliedCompression",
     "apply_plan",
     "PinnedFile",

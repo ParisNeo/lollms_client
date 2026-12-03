@@ -39,8 +39,9 @@ from ._mixin_utils  import UtilsMixin
 from ._mixin_branch import BranchMixin, BranchInfo, MessageNode
 from ._mixin_memory import MemoryMixin
 from ._mixin_history import HistoryMixin
+from ._mixin_compression import CompressionMixin, DEFAULT_COMPRESSION_THRESHOLD
 
-class LollmsDiscussion(CoreMixin, PromptMixin, ChatMixin, HistoryMixin, UtilsMixin, BranchMixin, MemoryMixin, FileImportMixin, InternetImportMixin, ExportMixin):
+class LollmsDiscussion(CoreMixin, PromptMixin, ChatMixin, HistoryMixin, UtilsMixin, BranchMixin, CompressionMixin, MemoryMixin, FileImportMixin, InternetImportMixin, ExportMixin):
     """
     Represents and manages a single discussion.
 
@@ -117,6 +118,9 @@ __all__ = [
     # Branch management
     "BranchInfo",
     "MessageNode",
+    # Context compression
+    "CompressionMixin",
+    "DEFAULT_COMPRESSION_THRESHOLD",
     "MemoryMixin",
     "FileImportMixin",
     "InternetImportMixin",

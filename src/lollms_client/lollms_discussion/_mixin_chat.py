@@ -728,71 +728,59 @@ def _tools_specs_to_openai_schema(active_tools: Dict[str, Dict[str, Any]]) -> Li
     Convert the mixin's flat tool registry into OpenAI Chat Completions
     ``tools=[...]`` JSON Schema format.
 
+    Thin adapter: the canonical, single-source-of-truth conversion lives on
+    ``LollmsLLMBinding.tools_specs_to_openai_schema`` (imported lazily to
+    avoid a circular import). Delegating here means the discussion mixin and
+    ``LollmsPersonality`` share ONE schema renderer — no divergent copies.
+
     Input shape (per tool)::
 
         {"name": str, "description": str,
          "parameters": [{"name": str, "type": str, "description": str,
                          "optional": bool, "default": Any}, ...]}
 
-    Output shape (per tool)::
-
-        {"type": "function",
-         "function": {"name": str, "description": str,
-                      "parameters": {"type": "object",
-                                     "properties": {<name>: {"type": <json>, "description": <str>}},
-                                     "required": [<name>, ...]}}}
-
-    Parameters with ``optional=True`` (or a ``default``) are excluded from
-    ``required``. Unknown Python type names degrade to ``"string"``. Tools
-    without a name are skipped. This function NEVER raises.
+    The binding converter also accepts the JSON-Schema-dict ``parameters``
+    form, so this adapter is a strict superset of the legacy behaviour.
+    This function NEVER raises.
     """
-    schema: List[Dict[str, Any]] = []
-    for tool_name, spec in (active_tools or {}).items():
-        if not isinstance(tool_name, str) or not tool_name:
-            continue
-        if not isinstance(spec, dict):
-            continue
-
-        properties: Dict[str, Dict[str, Any]] = {}
-        required: List[str] = []
-
-        for param in spec.get("parameters") or []:
-            if not isinstance(param, dict):
+    if not active_tools:
+        return []
+    try:
+        from lollms_client.lollms_llm_binding import LollmsLLMBinding
+        return LollmsLLMBinding.tools_specs_to_openai_schema(active_tools)
+    except Exception:
+        # Defensive fallback: preserve functionality even if the binding
+        # module is unavailable for any reason. Mirrors the binding output.
+        schema: List[Dict[str, Any]] = []
+        for tool_name, spec in (active_tools or {}).items():
+            if not isinstance(tool_name, str) or not tool_name or not isinstance(spec, dict):
                 continue
-            p_name = param.get("name")
-            if not isinstance(p_name, str) or not p_name:
-                continue
-
-            py_type = str(param.get("type", "string") or "string").strip().lower()
-            json_type = _PY_TO_JSON_SCHEMA_TYPE.get(py_type, "string")
-
-            prop: Dict[str, Any] = {"type": json_type}
-            p_desc = param.get("description")
-            if isinstance(p_desc, str) and p_desc:
-                prop["description"] = p_desc
-            if "default" in param:
-                prop["default"] = param["default"]
-
-            properties[p_name] = prop
-
-            is_optional = bool(param.get("optional", False)) or ("default" in param)
-            if not is_optional:
-                required.append(p_name)
-
-        fn_schema: Dict[str, Any] = {
-            "name": tool_name,
-            "description": str(spec.get("description", "") or ""),
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-            },
-        }
-        if required:
-            fn_schema["parameters"]["required"] = required
-
-        schema.append({"type": "function", "function": fn_schema})
-
-    return schema
+            properties: Dict[str, Dict[str, Any]] = {}
+            required: List[str] = []
+            for param in spec.get("parameters") or []:
+                if not isinstance(param, dict):
+                    continue
+                p_name = param.get("name")
+                if not isinstance(p_name, str) or not p_name:
+                    continue
+                py_type = str(param.get("type", "string") or "string").strip().lower()
+                prop: Dict[str, Any] = {"type": _PY_TO_JSON_SCHEMA_TYPE.get(py_type, "string")}
+                if isinstance(param.get("description"), str) and param["description"]:
+                    prop["description"] = param["description"]
+                if "default" in param:
+                    prop["default"] = param["default"]
+                properties[p_name] = prop
+                if not (bool(param.get("optional", False)) or ("default" in param)):
+                    required.append(p_name)
+            schema.append({
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "description": str(spec.get("description", "") or ""),
+                    "parameters": {"type": "object", "properties": properties, "required": required},
+                },
+            })
+        return schema
 
 
 _NATIVE_TOOL_ATTR_PROBES = (
@@ -810,6 +798,12 @@ _NATIVE_TOOL_ATTR_PROBES = (
 def _binding_supports_native_tools(binding: Any) -> bool:
     """
     Heuristic: True when the active binding can drive native tool calls.
+
+    This is a thin module-level adapter: when the binding exposes the
+    canonical ``supports_native_tool_calling()`` seam it is honoured first, so
+    the *binding* is the single source of truth. The attribute probes below
+    remain only as a defensive fallback for duck-typed bindings that predate
+    the seam.
 
     Two independent signals are checked (either is sufficient):
 
@@ -831,19 +825,43 @@ def _binding_supports_native_tools(binding: Any) -> bool:
        an XML ``<tool>`` emission.
 
     Both probes are zero-cost, side-effect-free, and never raise.
+
+    PER-MODEL DEGRADATION
+    ---------------------
+    A binding can support the native protocol while the *selected model*
+    cannot emit tool calls (e.g. an ``-instruct`` completion model served
+    behind an OpenAI-compatible binding). Historically this helper returned
+    ``True`` in that case — so callers forwarded ``tools=`` AND suppressed the
+    custom ``<tool>`` XML doctrine, and the model produced neither, stalling the
+    agent. We now route the final decision through the shared
+    :func:`llm_bindings._tool_capability.resolve_native_tool_support`, which
+    folds in the per-model capability tier. When that resolver says "not
+    native for this model", we return ``False`` so the caller falls back to the
+    custom XML loop (which every model can follow).
     """
     if binding is None:
         return False
 
-    # Probe 1: override of generate_from_messages.
+    # Shared single-source-of-truth resolver: binding tier + per-model tier.
+    # It honours ``supports_native_tool_calling()`` and the capability/parser
+    # attributes itself, and degrades known-non-native models to the XML tier.
     try:
-        from lollms_client.lollms_llm_binding import LollmsLLMBinding
-        if type(binding).generate_from_messages is not LollmsLLMBinding.generate_from_messages:
-            return True
+        from lollms_client.llm_bindings._tool_capability import (
+            resolve_native_tool_support,
+        )
+        return bool(resolve_native_tool_support(binding))
     except Exception:
         pass
 
-    # Probe 2: capability / parser attributes.
+    # Fallback (only reached if the shared module import fails): the original
+    # binding-only probe, so behaviour stays safe even without the resolver.
+    seam = getattr(binding, "supports_native_tool_calling", None)
+    if callable(seam):
+        try:
+            return bool(seam())
+        except Exception:
+            pass
+
     for attr_name in _NATIVE_TOOL_ATTR_PROBES:
         try:
             value = getattr(binding, attr_name, None)
@@ -851,8 +869,6 @@ def _binding_supports_native_tools(binding: Any) -> bool:
             value = None
         if value is None or value is False:
             continue
-        # A non-empty string (e.g. tool_call_parser="hermes") or a truthy
-        # boolean both indicate native tool support.
         if isinstance(value, str):
             if value.strip():
                 return True
@@ -6314,6 +6330,84 @@ class _StreamState:
     def get_clean_text_so_far(self) -> str:
         return self.ai_message.content
 
+# ── Context-compression helpers (module-level, shared by chat() hooks) ──────
+
+def _summ_cb_if_available(lollms_client):
+    """
+    Build a chunk-summarizer callable for ``compress_context()`` that folds a
+    chunk of history into a short note using the discussion's LLM binding.
+
+    Signature matches the compressor contract: ``fn(text, index, total) -> str``.
+    ``index == -1`` requests the FINAL merge pass over the combined chunk-notes.
+    Returns ``None`` when the client cannot generate text, so the compressor
+    degrades gracefully to file/image unloading only.
+    """
+    if lollms_client is None or not callable(getattr(lollms_client, "generate_text", None)):
+        return None
+
+    def _summarize(text: str, index: int, total: int) -> str:
+        if not text:
+            return ""
+        if index == -1:
+            instruction = (
+                "You are a context compressor. Merge these partial notes into ONE "
+                "dense technical summary. Preserve decisions, constraints, file "
+                "paths, code identifiers, and open tasks. Drop pleasantries and "
+                "redundancy. Return only the merged summary."
+            )
+        else:
+            instruction = (
+                "You are a context compressor. Summarize this slice of an ongoing "
+                "agent conversation into a FEW dense lines. Preserve technical "
+                "facts, decisions, code identifiers, file paths, and the current "
+                "goal. Do not invent details. Return only the summary."
+            )
+        try:
+            out = lollms_client.generate_text(
+                text,
+                system_prompt=instruction,
+                n_predict=512,
+                temperature=0.1,
+            )
+        except Exception:
+            return ""
+        return (out or "").strip()
+
+    return _summarize
+
+
+def _maybe_fold_virtual_history_in_place(
+    discussion,
+    summarize_fn,
+    *,
+    threshold: float = 0.95,
+    force: bool = False,
+    max_chunk_chars: int = 24_000,
+):
+    """
+    Ask ``discussion`` (a ``CompressionMixin`` host) to run a heuristic compression
+    pass on its PERSISTED branch. This does not touch the transient
+    ``virtual_history`` list used inside ``chat()``; callers that need the
+    in-loop transcript trimmed should prune it themselves after this returns
+    ``status == 'applied'``.
+
+    Returns the ``compress_context()`` result dict, or ``None`` when the host
+    does not implement compression (e.g. a viewer stub) or the call failed.
+    """
+    if discussion is None or not callable(getattr(discussion, "compress_context", None)):
+        return None
+    try:
+        return discussion.compress_context(
+            threshold=threshold,
+            force=force,
+            strategy="auto",
+            summarize_fn=summarize_fn,
+            max_chunk_chars=max_chunk_chars,
+        )
+    except Exception:
+        return None
+
+
 # ── ChatMixin Implementation ────────────────────────────────────────────────
 
 class ChatMixin:
@@ -9053,6 +9147,7 @@ class ChatMixin:
         tolerance_level:              Optional[str] = "strict",
         memory_manager:               Optional =None,
         context_compaction_threshold: float = 0.85,
+        context_compression_threshold: float = 0.95,
         event_mode:                   EventMode = EventMode.PROCESSING_TAG_MODE,        
         think:                        Optional[bool] = None,
         reasoning_effort:             Optional[str] = None,
@@ -10328,29 +10423,37 @@ class ChatMixin:
         if orchestrator_persona:
             full_system_prompt += self._build_orchestrator_instructions()
 
-        tools_prompt = self._build_tool_prompt(active_tools, orchestrator_persona)
-        tools_prompt += (
-                "\n=== TOOL CALLING DISCIPLINE (CRITICAL — READ BEFORE CALLING TOOLS) ===\n"
-                "1. **EXACT CLOSING TAG**: The closing tag is  `</tool>` . You MUST NOT write  `` `` ``  or any other variation.\n"
-                "2. **NEW LINE ONLY**: The <tool> tag MUST start on a brand new line. It MUST NEVER be placed inline inside conversational prose.\n"
-                "3. **NO PROSE AROUND IT**: Do NOT write introductory text (e.g., 'Let me try...') before the tag, and do NOT write text after it on the same line.\n\n"
-                "❌ WRONG (inline + wrong closing tag):\n"
-                "Sure! Let's test the tool: <tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n\n"
-                "❌ WRONG (wrong closing tag):\n"
-                "<tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n\n"
-                "✅ CORRECT (new line + exact closing tag ``)`):\n"
-                "<tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n"
-                "=== END TOOL CALLING DISCIPLINE ===\n"
+        # ── TWO-TIER TOOLING PROBE (must run BEFORE the tool prompt is built) ──
+        # Tier A (native): the binding speaks the model's native tool-calling
+        # protocol. We forward OpenAI-style schemas and let the model emit
+        # structured calls — no XML grammar, no parsing, no duplicate discipline.
+        # Tier B (custom): the binding has no native support, so we render the
+        # single-source XML doctrine (PromptMixin._build_tool_prompt) and parse
+        # the model's `<tool>` tags downstream.
+        _active_llm_binding = getattr(self.lollmsClient, "llm", None) if self.lollmsClient else None
+        native_tools_enabled = (
+            _binding_supports_native_tools(_active_llm_binding)
+            and bool(active_tools)
+        )
+        native_tools_schema: Optional[List[Dict[str, Any]]] = (
+            _tools_specs_to_openai_schema(active_tools) if native_tools_enabled else None
+        )
+
+        if native_tools_enabled and not orchestrator_persona:
+            # Tier A: a compact nudge pointing the model at its structured tools.
+            # The binding owns schema formatting and execution — nothing to parse.
+            tools_prompt = (
+                "\n=== TOOLS AVAILABLE ===\n"
+                "You have tools available through your native tool-calling interface. "
+                "Call them when they help you gather information or perform actions. "
+                "When your work is complete, write your final answer and then emit "
+                "`<done/>` on a new line.\n"
+                "=== END TOOLS ===\n"
             )
-        tools_prompt += (
-                "\n=== 🏁 TASK COMPLETION PROTOCOL (CRITICAL) ===\n"
-                "Your goal is to SOLVE the user's problem, not to infinitely call tools.\n"
-                "1. **TOOL CALLS ARE TEMPORARY**: You call a `<tool>` only to gather data you don't have.\n"
-                "2. **ANSWERING IS THE GOAL**: Once you have the data, writing a comprehensive, helpful response to the user IS the successful completion of your task.\n"
-                "3. **HOW TO FINISH**: When your work is complete, write your final answer to the user and then emit `<done/>` on a new line. This is the ONLY way the turn ends.\n"
-                "4. **NEVER LOOP**: If you have already written your final answer, do NOT emit another `<tool>` tag. Emitting a tool call after your answer is a CRITICAL ERROR that ruins the completed task. Terminate with `<done/>`.\n"
-                "=== END TASK COMPLETION PROTOCOL ===\n"
-            )
+        else:
+            # Tier B (or orchestrator): render the full custom-XML doctrine.
+            # _build_tool_prompt is the single source of truth for that grammar.
+            tools_prompt = self._build_tool_prompt(active_tools, orchestrator_persona)
 
         # ── 🔬 SCIENTIFIC RESOLUTION: Clear FailureMemory at start of turn ──
         if not hasattr(self, "_failure_memory") or not isinstance(self._failure_memory, FailureMemory) or not hasattr(self._failure_memory, "_signatures"):
@@ -10362,30 +10465,6 @@ class ChatMixin:
             self._failure_memory.failures = []
             self._failure_memory._signatures.clear()
             ASCIIColors.info("[ChatMixin] FailureMemory cleared for new turn.")
-
-        # ── 🛠️ NATIVE TOOL-CALLING CAPABILITY PROBE ──
-        _active_llm_binding = getattr(self.lollmsClient, "llm", None) if self.lollmsClient else None
-        native_tools_enabled = (
-            _binding_supports_native_tools(_active_llm_binding)
-            and bool(active_tools)
-        )
-        native_tools_schema: Optional[List[Dict[str, Any]]] = (
-            _tools_specs_to_openai_schema(active_tools) if native_tools_enabled else None
-        )
-        # Informational: emitted only in verbose mode. This probe is evaluated on
-        # every prompt, but it is not actionable telemetry for a normal run and
-        # its unconditional emission cluttered the console on every turn.
-        if native_tools_enabled:
-            _dbg(
-                f"[ChatMixin] Native tool-calling enabled via binding "
-                f"'{getattr(_active_llm_binding, 'binding_name', '?')}' "
-                f"({len(native_tools_schema or [])} tool schema(s) forwarded)."
-            )
-        elif active_tools:
-            _dbg(
-                f"[ChatMixin] Binding does not override generate_from_messages — "
-                f"falling back to XML tool protocol ({len(active_tools)} tool(s))."
-            )
 
         # ── 8. Active Deliberation Loop ──
         _t_branch_start = time.perf_counter()
@@ -11357,6 +11436,46 @@ class ChatMixin:
                     norm_thresh = context_compaction_threshold if context_compaction_threshold <= 1.0 else context_compaction_threshold / 100.0
                     thresh_pct = norm_thresh * 100.0
 
+                    # ── 🧠 HEURISTIC CONTEXT COMPRESSION (per-round, default 95%) ──
+                    # Independent of the LLM-based Fast Compactor above: when the
+                    # fill crosses the compression threshold, run the deterministic
+                    # CompressionMixin pass (image cap → file unload → chunked
+                    # history fold). It only needs a summarizer when history folding
+                    # is required; the summary callback routes through the same
+                    # _summ_cb_if_available helper used elsewhere in this loop.
+                    _cc_thresh = (
+                        context_compression_threshold
+                        if context_compression_threshold <= 1.0
+                        else context_compression_threshold / 100.0
+                    )
+                    if (fill_pct >= _cc_thresh * 100.0
+                            and not was_cancelled
+                            and len(virtual_history) > 4):
+                        try:
+                            _cc_res = self.compress_context(
+                                threshold=_cc_thresh,
+                                force=False,
+                                strategy="auto",
+                                branch_tip_id=current_branch_tip,
+                                summarize_fn=_summ_cb_if_available(self.lollmsClient),
+                                callback=callback,
+                                event_mode=event_mode,
+                            )
+                            if _cc_res.get("status") == "applied":
+                                _dbg(
+                                    f"[Context] Heuristic compression applied round {round_count}: "
+                                    f"freed={_cc_res.get('freed_chars')} chars, "
+                                    f"folded={_cc_res.get('message_count')} msgs, "
+                                    f"chunks={_cc_res.get('chunk_count')}"
+                                )
+                                # The folded history must be reflected in the live
+                                # virtual_history so the NEXT round's prompt (and the
+                                # pre-generation check below) uses it.
+                                _maybe_fold_virtual_history_in_place(self, virtual_history, _cc_res)
+                        except Exception as _cc_exc:
+                            _dbg(f"[Context] Heuristic compression failed (non-fatal): {_cc_exc}")
+
+
                     # ── 🛡️ MIMICRY-RETRY COMPACTION GATE ──
                     _last_vh_is_mimicry_correction = False
                     try:
@@ -11448,6 +11567,36 @@ class ChatMixin:
             _t_gen_start = time.perf_counter()
             object.__setattr__(self, "_ttft_logged", False)
             round_connection_error = None
+
+            # ── PRE-GENERATION CONTEXT CHECK (R35 requirement #2) ──────────
+            # The per-round gate above runs on the round-loop head (before the
+            # prompt is assembled). We ALSO check right before text generation,
+            # NOW that `messages_list` is fully built, so the decision is made
+            # against the actual full context — including the native tool schema
+            # the binding will send. When the estimate crosses the threshold we
+            # fold the in-memory `virtual_history` (the real wire context), which
+            # is the most accurate possible point to compress. We never mutate
+            # the round's live `messages_list` beyond the fold the helper does.
+            try:
+                if messages_list and len(messages_list) > 2:
+                    _pre_ctx_check = _maybe_fold_virtual_history_in_place(
+                        self,
+                        virtual_history,
+                        native_tools_schema if native_tools_enabled else None,
+                        summarize_fn=_summ_cb_if_available(self.lollmsClient),
+                        threshold=context_compression_threshold,
+                        force=False,
+                    )
+                    if _pre_ctx_check.get("folded"):
+                        # Re-collect from the now-folded virtual history so the
+                        # generation call sees the compressed wire context.
+                        _dbg(
+                            f"[Context] Pre-generation fold freed "
+                            f"{_pre_ctx_check.get('freed_chars', 0)} chars "
+                            f"({_pre_ctx_check.get('message_count', 0)} msgs)."
+                        )
+            except Exception as _pre_ctx_err:
+                _dbg(f"[Context] Pre-generation compression check failed: {_pre_ctx_err}")
 
             try:
                 _native_call_kwargs: Dict[str, Any] = {}

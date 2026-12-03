@@ -202,6 +202,117 @@ class LollmsLLMBinding(LollmsBaseBinding):
         # build text processor
         self.tp = LollmsTextProcessor(self)
 
+    def model_supports_native_tools(self, model_name: Optional[str] = None) -> bool:
+        """Whether the SELECTED MODEL can drive native (provider-level) tool calls.
+
+        This is the per-MODEL tier that complements the per-BINDING
+        ``supports_native_tool_calling()`` seam. A binding may speak the
+        provider tool protocol while the chosen model (e.g. an ``-instruct``
+        completion model, or a tiny local model with no tool chat template)
+        cannot emit tool calls. Chat layers call
+        :func:`llm_bindings._tool_capability.resolve_native_tool_support`,
+        which asks this seam FIRST. Override it in a binding when the binding
+        knows which of its served models lack tool support.
+
+        Default: defer to the shared conservative resolver (known-non-native
+        markers + binding-level capability). Never raises.
+        """
+        try:
+            from lollms_client.llm_bindings._tool_capability import (
+                resolve_native_tool_support,
+            )
+            return resolve_native_tool_support(self, model_name)
+        except Exception:
+            # If the shared resolver is unavailable for any reason, fall back
+            # to the binding-level answer (historically permissive).
+            return self.supports_native_tool_calling()
+
+    def supports_native_tool_calling(self) -> bool:
+        """Whether this binding can drive native (provider-level) tool calls.
+
+        This is the single decision seam: the higher layers (discussion
+        ``ChatMixin.chat`` and ``LollmsPersonality.chat``) ask the binding
+        instead of guessing. A binding that natively speaks the provider
+        tool-calling protocol should either set the ``supports_native_tools``
+        / ``native_tool_calling`` instance flag to ``True`` or override this
+        method to return ``True``.
+
+        When ``True``, callers forward an OpenAI-style ``tools`` schema plus
+        ``tool_choice`` and let the binding (or the provider) run the tool
+        loop. When ``False``, callers fall back to the unified XML-based
+        tool-calling protocol (custom prompting + ``<tool>`` parsing).
+
+        The default implementation is a permissive probe so that bindings
+        which already expose a working tool-calling path keep behaving as
+        before without any per-binding code change.
+        """
+        for attr_name in ("supports_native_tools", "native_tool_calling"):
+            if bool(getattr(self, attr_name, False)):
+                return True
+        for method_name in ("generate_with_native_tools", "generate_from_messages_with_tools"):
+            if callable(getattr(self, method_name, None)):
+                return True
+        return False
+
+    @staticmethod
+    def tools_specs_to_openai_schema(active_tools: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Convert a flat ``{tool_name: spec}`` registry to an OpenAI ``tools`` schema.
+
+        The single reusable translation used by every layer that forwards
+        native tools (discussion ``ChatMixin`` and ``LollmsPersonality``).
+        A ``spec`` is a dict with an optional ``description`` and a
+        ``parameters`` field that may be either a JSON Schema object
+        (``{"type": "object", "properties": {...}}``) or the legacy
+        list-of-dicts form (``[{"name": ..., "type": ...}, ...]``).
+        """
+        if not active_tools:
+            return []
+        schema: List[Dict[str, Any]] = []
+        type_map = {
+            "str": "string", "string": "string",
+            "int": "integer", "integer": "integer",
+            "float": "number", "number": "number",
+            "bool": "boolean", "boolean": "boolean",
+            "list": "array", "array": "array",
+            "dict": "object", "object": "object",
+        }
+        for tool_name, spec in active_tools.items():
+            if not isinstance(spec, dict):
+                continue
+            params = spec.get("parameters")
+            properties: Dict[str, Any] = {}
+            required: List[str] = []
+            if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+                properties = params.get("properties") or {}
+                req = params.get("required")
+                required = list(req) if isinstance(req, (list, tuple)) else []
+            elif isinstance(params, (list, tuple)):
+                for p in params:
+                    if not isinstance(p, dict) or not p.get("name"):
+                        continue
+                    p_name = p["name"]
+                    prop: Dict[str, Any] = {
+                        "type": type_map.get(str(p.get("type", "string")).lower(), "string")
+                    }
+                    if p.get("description"):
+                        prop["description"] = str(p["description"])
+                    properties[p_name] = prop
+                    if not p.get("optional", False):
+                        required.append(p_name)
+            schema.append({
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "description": str(spec.get("description", "") or ""),
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required,
+                    },
+                },
+            })
+        return schema
+
     @staticmethod
     def normalize_reasoning_effort(
         think: Optional[bool],

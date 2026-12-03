@@ -229,6 +229,62 @@ class MSG_TYPE(Enum):
     MSG_TYPE_WORKER_SPAWN_END          = 60 # a delegated worker agent has completed (or crashed)
     MSG_TYPE_AGENT_SPAWN               = 61 # an <agent> tag was intercepted and a sub-agent spawned
 
+    # ── Context compression lifecycle events ─────────────────────────────────
+    # Emitted by LollmsDiscussion.compress_context() (CompressionMixin) to keep
+    # the calling application informed throughout a compression pass.
+    #
+    # meta dict shapes
+    # ----------------
+    # MSG_TYPE_CONTEXT_COMPRESSION_START:
+    #   {"threshold": float, "usage_ratio": float, "strategy": str}
+    # MSG_TYPE_CONTEXT_COMPRESSION_PROGRESS:
+    #   {"stage": str, "current": int, "total": int, "detail": str}
+    # MSG_TYPE_CONTEXT_COMPRESSION_CHUNKING:
+    #   {"chunk_index": int, "chunk_total": int, "chunk_chars": int,
+    #    "message_range": [start, end]}
+    # MSG_TYPE_CONTEXT_COMPRESSION_DONE:
+    #   {"strategy": str, "freed_chars": int, "projected_chars": int,
+    #    "original_chars": int, "message_count": int, "chunk_count": int,
+    #    "marker": dict|None}
+    # MSG_TYPE_CONTEXT_COMPRESSION_SKIPPED:
+    #   {"threshold": float, "usage_ratio": float, "reason": str}
+    # MSG_TYPE_CONTEXT_COMPRESSION_FAILED:
+    #   {"stage": str, "error": str}
+    # MSG_TYPE_CONTEXT_COMPRESSION_INVALIDATED:
+    #   {"reason": str, "marker": dict|None}
+    #
+    # These are callback-only telemetry: they never enter ai_msg.content or
+    # virtual_history and are suppressed in EventMode.SILENT_MODE.
+
+    MSG_TYPE_CONTEXT_COMPRESSION_START       = 62 # a compression pass has begun
+    MSG_TYPE_CONTEXT_COMPRESSION_PROGRESS    = 63 # compression stage progress
+    MSG_TYPE_CONTEXT_COMPRESSION_CHUNKING    = 64 # a history chunk is being compressed
+    MSG_TYPE_CONTEXT_COMPRESSION_DONE        = 65 # compression pass completed
+    MSG_TYPE_CONTEXT_COMPRESSION_SKIPPED     = 66 # under threshold; nothing to do
+    MSG_TYPE_CONTEXT_COMPRESSION_FAILED      = 67 # a compression stage failed
+    MSG_TYPE_CONTEXT_COMPRESSION_INVALIDATED = 68 # a prior compression was invalidated by branching
+
+    # Convenience namespace so callers may write MSG_TYPE.CONTEXT_COMPRESSION.START.
+    # NOTE: assigned after the class body (see below) — placeholder here keeps
+    # enum values contiguous and documented in one place.
+
+
+# Convenience namespace for context-compression events. Kept as a plain class
+# (not an Enum) so it can be hung off the Enum class as an attribute after the
+# fact — Enum forbids adding members in the class body conditionally, but
+# permits non-member attributes.
+class _ContextCompressionEvents:
+    START       = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_START
+    PROGRESS    = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_PROGRESS
+    CHUNKING    = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_CHUNKING
+    DONE        = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_DONE
+    SKIPPED     = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_SKIPPED
+    FAILED      = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_FAILED
+    INVALIDATED = MSG_TYPE.MSG_TYPE_CONTEXT_COMPRESSION_INVALIDATED
+
+
+MSG_TYPE.CONTEXT_COMPRESSION = _ContextCompressionEvents
+
 
 class EventMode(Enum):
     """

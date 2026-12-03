@@ -18,6 +18,12 @@ import ascii_colors as logging
 logger = logging.getLogger(__name__)
 discussion_logger = logging.getLogger("lollms_client.lollms_discussion._mixin_utils")
 
+# Fixed estimate (tokens) charged per native tool call round-trip: the assistant
+# `tool_calls` record plus the matching tool-role response message. The exact
+# provider serialization is opaque, so this is a deliberate conservative floor
+# used by `_estimate_native_tool_overhead`.
+_NATIVE_TOOL_CALL_TOKENS = 48
+
 
 def utc_now_iso() -> str:
     """Single source of truth for ISO-8601 UTC timestamps (seconds precision)."""
@@ -379,7 +385,67 @@ class UtilsMixin:
 
         return zones
 
-    def get_context_status(self, branch_tip_id=None, model: Optional[str] = None, personality: Optional[Any] = None) -> Dict[str, Any]:
+    def _estimate_native_tool_overhead(self, native_tools_schema: Optional[List[Dict[str, Any]]] = None) -> int:
+        """
+        Best-effort token estimate for the *native tool-calling protocol* overhead.
+
+        With provider-level tool calling the tool JSON schema itself is sent to
+        the model (outside the prompt text we control), and the model emits
+        structured tool-call objects that are echoed back into the next request
+        as assistant tool_call records plus matching tool result messages. We do
+        NOT control how the provider frames that — so we take an explicit,
+        documented guess:
+
+          • Schema overhead: the JSON-encoded tool definitions the binding
+            forwards. Measured here when a schema is supplied; otherwise 0 (the
+            caller had no schema in scope).
+
+          • Protocol framing overhead: a per-tool constant covering the
+            provider's wrapper keys (``"type":"function"``, ``"function":{...}``,
+            name/description/parameters scaffolding) that are NOT part of the
+            user-visible schema string we can measure. Charged per tool.
+
+          • Round-trip assistant/tool scaffolding: once the model starts calling
+            tools, every completed call adds an assistant ``tool_calls`` record
+            and a tool-role response message. Each is charged a fixed estimate
+            (``_NATIVE_TOOL_CALL_TOKENS``) — the exact serialization is
+            provider-owned, so this is deliberately conservative.
+
+        This estimate is ADDITIVE to the prompt-composition breakdown: it
+        represents context that will exist at generation time but is not part of
+        the assembled system/history text. Hosts use it to avoid under-reporting
+        usage on tool-heavy native-tool sessions.
+
+        Returns an int token count (>= 0). Never raises.
+        """
+        schema = native_tools_schema or []
+        if not schema:
+            return 0
+        try:
+            import json as _json
+            schema_text = _json.dumps(schema, ensure_ascii=False)
+        except Exception:
+            schema_text = str(schema)
+
+        try:
+            tokenizer = self.lollmsClient.count_tokens
+            schema_tokens = int(tokenizer(schema_text)) if schema_text else 0
+        except Exception:
+            schema_tokens = max(1, len(schema_text) // 4) if schema_text else 0
+
+        # Per-tool protocol framing constant (provider wrapper keys + grammar).
+        per_tool_framing = 24
+        n_tools = len(schema)
+        framing_tokens = per_tool_framing * n_tools
+
+        # Round-trip scaffolding: assistant tool_calls + tool result messages.
+        # We cannot know how many calls a model will make, so we charge a single
+        # representative round-trip per available tool as a conservative floor.
+        call_tokens = _NATIVE_TOOL_CALL_TOKENS * n_tools
+
+        return schema_tokens + framing_tokens + call_tokens
+
+    def get_context_status(self, branch_tip_id=None, model: Optional[str] = None, personality: Optional[Any] = None, native_tools_schema: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
         Provides a detailed breakdown of token usage across all context zones.
         Optimized with persistent, change-invalidated caching to prevent network floods.
@@ -422,6 +488,12 @@ class UtilsMixin:
             "workspace_tree": 0,
             "files": 0,
             "history": 0,
+            # Native-tool-calling protocol overhead (schema + framing + call
+            # round-trips) the provider adds outside our prompt text.
+            "native_tool_overhead": 0,
+            # Net tokens reclaimed by an applied context compression (reported
+            # as a POSITIVE saving and subtracted from the effective total).
+            "compression_savings": 0,
         }
 
         def _tokenize(text: str) -> int:
@@ -704,6 +776,54 @@ class UtilsMixin:
             + zone_breakdown.get("deep_memory", {}).get("tokens", 0)
             + zone_breakdown.get("pruning_summary", {}).get("tokens", 0)
         )
+
+        # ── Native tool-calling protocol overhead (BEST-EFFORT GUESS) ──
+        # The tool JSON schema and the assistant/tool round-trip records are
+        # framed by the provider, outside the prompt text this method measures.
+        # We charge a documented estimate so a native-tool session does not
+        # under-report its true usage. Added as its own breakdown bucket AND
+        # surfaced as a dedicated ``tool_protocol`` zone so it contributes to
+        # the total (and therefore the percent / compression threshold check).
+        native_tool_overhead = self._estimate_native_tool_overhead(native_tools_schema)
+        breakdown["native_tool_overhead"] = native_tool_overhead
+        # Roll the native protocol cost into the human-facing ``tools`` bucket so
+        # a UI that buckets strictly by ``breakdown`` accounts for Tier A cost
+        # too (artefact-tool tokens were already added to this bucket earlier).
+        breakdown["tools"] += native_tool_overhead
+        if native_tool_overhead > 0:
+            result["zones"]["tool_protocol"] = {
+                "tokens": native_tool_overhead,
+                "breakdown": {
+                    "tool_count": len(native_tools_schema or []),
+                    "note": "native tool-calling schema + call round-trip estimate",
+                },
+            }
+
+        # ── Compression savings (subtractive) ──
+        # When a compression marker is active and still valid for the active
+        # branch, the planner's projected saving is real context that is NOT
+        # being sent. We report it as a positive saving and subtract it from the
+        # effective history contribution below so the total reflects the folded
+        # state rather than the pre-fold history.
+        compression_savings = 0
+        try:
+            _comp = getattr(self, "get_compression_marker", None)
+            _valid = getattr(self, "is_compression_valid", None)
+            if callable(_comp) and callable(_valid) and _valid():
+                _marker = _comp()
+                if _marker is not None:
+                    compression_savings = max(
+                        0, int(_marker.original_chars) - int(_marker.projected_chars)
+                    ) // 4  # chars → approx tokens
+        except Exception:
+            compression_savings = 0
+        breakdown["compression_savings"] = compression_savings
+        if compression_savings > 0:
+            result["zones"]["compression_savings"] = {
+                "tokens": -compression_savings,  # negative zone: reclaimed context
+                "breakdown": {"note": "active compression fold (reclaimed tokens)"},
+            }
+
         result["breakdown"] = breakdown
         result["breakdown"]["memory"] = memory_tokens
         result["breakdown"]["data_zones"] = (

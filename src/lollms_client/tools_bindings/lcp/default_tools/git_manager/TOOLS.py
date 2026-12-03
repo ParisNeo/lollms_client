@@ -3,6 +3,9 @@ from typing import Dict, Any, Optional, List
 from pathlib import Path
 
 try:
+    import pipmaster as pm
+    pm.ensure_packages("GitPython")
+
     import git
     from git.exc import GitCommandError, InvalidGitRepositoryError, NoSuchPathError
 except ImportError:
@@ -52,6 +55,7 @@ def tool_git_status() -> Dict[str, Any]:
     """
     Returns the current git status of the workspace, including staged, unstaged, and untracked files.
     """
+    
     if git is None:
         return {"success": False, "error": "GitPython is not installed. Cannot perform git operations."}
     

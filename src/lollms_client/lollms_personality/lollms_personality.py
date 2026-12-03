@@ -8739,7 +8739,39 @@ JSON:"""
         except Exception:
             return None
 
-    def _build_system_prompt(self, active_tools: Optional[Dict] = None, dynamic_effort: bool = False) -> str:
+    def _probe_native_tool_calling(self) -> bool:
+        """Return True when the active LLM binding can execute native tool calls.
+
+        Delegates to the binding's canonical capability seam so the binding (not
+        this layer) decides between native tool calling and the custom XML loop.
+        Never raises; absent bindings or attributes degrade to False.
+        """
+        client = getattr(self, "lollms_client", None)
+        binding = getattr(client, "llm", None) if client is not None else None
+        if binding is None:
+            return False
+        # Delegate to the shared resolver so the PER-MODEL tier is honoured:
+        # a binding may speak native tool calling while the selected model
+        # cannot (e.g. an ``-instruct`` completion model), in which case the
+        # personality loop must fall back to the custom ``<tool>`` XML grammar.
+        try:
+            from lollms_client.llm_bindings._tool_capability import (
+                resolve_native_tool_support,
+            )
+            model_name = getattr(binding, "model_name", None)
+            return resolve_native_tool_support(binding, model_name)
+        except Exception:
+            # Fall back to the bare binding seam if the shared module is
+            # unavailable for any reason.
+            probe = getattr(binding, "supports_native_tool_calling", None)
+            if callable(probe):
+                try:
+                    return bool(probe())
+                except Exception:
+                    return False
+            return False
+
+    def _build_system_prompt(self, active_tools: Optional[Dict] = None, dynamic_effort: bool = False, native_tools: bool = False) -> str:
         sys_prompt = (self.system_prompt or "").strip()
         onboarding_block = self._build_onboarding_block()
 
@@ -8836,7 +8868,28 @@ JSON:"""
                     skills_ctx = "\n" + skills_ctx_str
 
         tool_desc = ""
-        if active_tools:
+        if active_tools and native_tools:
+            # ── TIER A (NATIVE): the model's own tool-calling drives execution. ──
+            # The full OpenAI-compatible schema is forwarded to the binding via
+            # ``generate_from_messages(tools=...)``, so we must NOT render the
+            # custom ``<tool>{...}</tool>`` XML grammar here — doing so would teach
+            # the model a second, conflicting calling convention. We only advertise
+            # the available capabilities (names + one-line descriptions).
+            cap_lines = ["\n=== AVAILABLE CAPABILITIES ==="]
+            for t_name, t_spec in sorted(active_tools.items()):
+                desc = (t_spec.get("description") or "").strip().split("\n\n")[0].strip()
+                cap_lines.append(f"- {t_name}: {desc}" if desc else f"- {t_name}")
+            cap_lines.append(
+                "Call these capabilities through the native tool-calling interface. "
+                "Do NOT emit `<tool>` XML tags — the runtime handles invocation.\n"
+            )
+            cap_lines.append("=== END CAPABILITIES ===\n")
+            tool_desc = "\n".join(cap_lines)
+            ASCIIColors.debug(
+                f"[{self.name}] Native tool calling active — rendering capability hint "
+                f"for {len(active_tools)} tool(s) instead of custom XML grammar."
+            )
+        elif active_tools:
             compact_tools = getattr(self, 'compact_tool_descriptions', False)
             tool_sections = [
                 "\n=== ACTIVE TOOLS (Lean Schema) ===",
@@ -9552,7 +9605,15 @@ JSON:"""
                     f"[{self.name}] 🛡️ Handbag tools survival guard failed: {_surv_err}"
                 )
 
-        stable_system_prompt = self._build_system_prompt(active_tools, dynamic_effort=dynamic_effort)
+        # ── Two-tier tooling probe (native vs. custom-XML) ──
+        # The binding decides: if it can drive native tool calls, we forward
+        # the tool schema to the model and skip the custom-XML call grammar
+        # (the binding's tool loop executes the calls). Otherwise we keep the
+        # full `<tool>{...}</tool>` doctrine so the custom parser works.
+        _native_tools_enabled = self._probe_native_tool_calling()
+        stable_system_prompt = self._build_system_prompt(
+            active_tools, dynamic_effort=dynamic_effort, native_tools=_native_tools_enabled
+        )
         stable_system_prompt += self._build_user_profile_context()
 
         # ── PROJECT-SCOPED EPISODIC MEMORY (durable, cross-session) ──
@@ -10085,6 +10146,24 @@ JSON:"""
                 resolved_n_predict = available_tokens
 
             gen_kwargs["n_predict"] = resolved_n_predict
+
+            # ── Two-tier tooling: forward native tools when the binding supports it ──
+            # When native tool calling is active, the binding's internal loop
+            # (_tool_loop) executes the calls and returns the model's native
+            # tool_calls translated back into lollms <tool> XML, which the
+            # existing stream parser below still consumes. When native is NOT
+            # supported, we fall through to the custom XML doctrine the system
+            # prompt already advertises (no tools are forwarded).
+            if _native_tools_enabled and active_tools:
+                try:
+                    _native_schema = self.lollms_client.llm.tools_specs_to_openai_schema(active_tools)
+                except Exception as _schema_err:
+                    trace_exception(_schema_err)
+                    _native_schema = None
+                if _native_schema:
+                    gen_kwargs.setdefault("tools", _native_schema)
+                    gen_kwargs.setdefault("tool_choice", "auto")
+                    gen_kwargs.setdefault("max_tool_rounds", 8)
 
             # Auto Temperature resolution:
             # If temperature is None or auto, dynamically adapt: 0.15 for code/tools/patches, 0.7 for conversation

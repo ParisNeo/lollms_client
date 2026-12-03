@@ -480,6 +480,15 @@ class CoreMixin:
             else:
                 setattr(self._db_discussion, name, value)
             self.touch()
+            # Branch tip moved → a prior history-compression fold may no longer
+            # cover the active branch. Drop the stale marker (no-op when absent).
+            if name == 'active_branch_id':
+                try:
+                    invalidator = getattr(self, '_invalidate_compression_if_stale', None)
+                    if invalidator is not None:
+                        invalidator(reason="active_branch_changed")
+                except Exception:
+                    pass
 
     # ------------------------------------------------- in-memory proxy builder
 
