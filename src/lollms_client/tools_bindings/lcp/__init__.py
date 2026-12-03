@@ -1516,16 +1516,18 @@ sub-attributes must be feature-checked for None.
         module_name = f"lollms_client.tools_bindings.lcp.persistent_{self._library_identity(python_file_path)}"
         if module_name in sys.modules:
             tool_mod = sys.modules[module_name]
-            if self.confirm_handler and hasattr(tool_mod, "set_confirm_handler") and callable(tool_mod.set_confirm_handler):
-                try:
-                    tool_mod.set_confirm_handler(self.confirm_handler)
-                except Exception:
-                    pass
-            if self.user_interaction_handler and hasattr(tool_mod, "set_user_interaction_handler") and callable(tool_mod.set_user_interaction_handler):
-                try:
-                    tool_mod.set_user_interaction_handler(self.user_interaction_handler)
-                except Exception:
-                    pass
+            # RE-APPLY host configuration on cache-hit. Without this, a
+            # toolset that was first loaded under one autonomy level (e.g.
+            # "safe") stays frozen at that level forever — even when the
+            # operator later flips the runtime setting to "full_access" and
+            # the loop re-populates ``host_tool_configs["execute_python"]``.
+            # The result was the reported bug: full_access mode still
+            # prompted for privileged-action authorization because the
+            # already-imported module's ``AUTONOMY_LEVEL`` global was never
+            # refreshed. Re-running ``init_tools_library(host_config)`` here
+            # honours the current config (autonomy, pip policy, confirm
+            # handler) exactly as the fresh-load path does.
+            self._apply_host_config_to_module(tool_mod, python_file_path)
             return tool_mod
 
         try:
@@ -1538,42 +1540,64 @@ sub-attributes must be feature-checked for None.
             spec.loader.exec_module(tool_module)
 
             # ── 🛡️ HOST CONFIGURATION & CONFIRMATION INJECTION ──
-            # Use the library identity (folder name for TOOLS.py layouts), NOT
-            # the file stem — otherwise every toolset's host config collapses
-            # onto the shared key "TOOLS" and per-toolset settings are lost.
-            library_name = self._library_identity(python_file_path)
-            host_config = self.host_tool_configs.get(library_name, {})
-            if self.confirm_handler and "confirm_handler" not in host_config:
-                host_config["confirm_handler"] = self.confirm_handler
-            if self.user_interaction_handler and "user_interaction_handler" not in host_config:
-                host_config["user_interaction_handler"] = self.user_interaction_handler
-            if self.user_interaction_handler and "user_interaction_handler" not in host_config:
-                host_config["user_interaction_handler"] = self.user_interaction_handler
+            self._apply_host_config_to_module(tool_module, python_file_path)
+            return tool_module
+        except Exception as init_ex:
+            ASCIIColors.error(f"[LCP] ❌ Toolset '{self._library_identity(python_file_path)}' FAILED lazy init: {init_ex}")
+            if module_name in sys.modules:
+                del sys.modules[module_name]
+            return None
 
-            if hasattr(tool_module, "set_confirm_handler") and callable(tool_module.set_confirm_handler):
-                try:
-                    tool_module.set_confirm_handler(host_config.get("confirm_handler", self.confirm_handler))
-                except Exception:
-                    pass
+    def _apply_host_config_to_module(self, tool_module: types.ModuleType, python_file_path: Path) -> None:
+        """Injects the host's per-toolset configuration into a loaded tool module.
 
-            if hasattr(tool_module, "set_user_interaction_handler") and callable(tool_module.set_user_interaction_handler):
-                try:
-                    tool_module.set_user_interaction_handler(host_config.get("user_interaction_handler", self.user_interaction_handler))
-                except Exception:
-                    pass
+        Called both on FRESH load (right after ``exec_module``) and on CACHE-HIT
+        (when the module already exists in ``sys.modules``). Re-running this on
+        every hit is what makes runtime configuration changes — notably the
+        autonomy level written to ``host_tool_configs["execute_python"]`` when
+        the operator toggles Python/shell autonomy mid-session — actually reach
+        an already-imported toolset. Without it, the module's ``AUTONOMY_LEVEL``
+        global stayed frozen at whatever the FIRST ``init_tools_library()`` call
+        set, so "full access" mode still prompted for privileged actions.
 
-            if hasattr(tool_module, "set_user_interaction_handler") and callable(tool_module.set_user_interaction_handler):
-                try:
-                    tool_module.set_user_interaction_handler(host_config.get("user_interaction_handler", self.user_interaction_handler))
-                except Exception:
-                    pass
+        The library identity (folder name for ``TOOLS.py`` layouts, not the file
+        stem) is used as the config key so per-toolset settings never collapse
+        onto the shared ``"TOOLS"`` key.
 
-            if hasattr(tool_module, "init_tools_library") and callable(tool_module.init_tools_library):
+        This method MUST NOT raise — a broken toolset init cannot be allowed to
+        crash the discovery/mount pipeline.
+        """
+        library_name = self._library_identity(python_file_path)
+        host_config = self.host_tool_configs.get(library_name, {})
+        if not isinstance(host_config, dict):
+            host_config = {}
 
-                import inspect as _lcp_inspect
+        # Confirm / interaction handlers: auto-inject only when the host config
+        # did not already supply an explicit one (explicit wins).
+        if self.confirm_handler and "confirm_handler" not in host_config:
+            host_config["confirm_handler"] = self.confirm_handler
+        if self.user_interaction_handler and "user_interaction_handler" not in host_config:
+            host_config["user_interaction_handler"] = self.user_interaction_handler
+
+        if hasattr(tool_module, "set_confirm_handler") and callable(tool_module.set_confirm_handler):
+            try:
+                tool_module.set_confirm_handler(host_config.get("confirm_handler", self.confirm_handler))
+            except Exception:
+                pass
+
+        if hasattr(tool_module, "set_user_interaction_handler") and callable(tool_module.set_user_interaction_handler):
+            try:
+                tool_module.set_user_interaction_handler(
+                    host_config.get("user_interaction_handler", self.user_interaction_handler)
+                )
+            except Exception:
+                pass
+
+        if hasattr(tool_module, "init_tools_library") and callable(tool_module.init_tools_library):
+            import inspect as _lcp_inspect
+            try:
                 _init_sig = _lcp_inspect.signature(tool_module.init_tools_library)
                 _init_params = _init_sig.parameters
-
                 _accepts_positional = any(
                     p.kind in (_lcp_inspect.Parameter.POSITIONAL_ONLY, _lcp_inspect.Parameter.POSITIONAL_OR_KEYWORD)
                     for p in _init_params.values()
@@ -1582,22 +1606,21 @@ sub-attributes must be feature-checked for None.
                     p.kind == _lcp_inspect.Parameter.VAR_POSITIONAL
                     for p in _init_params.values()
                 )
-
                 if _accepts_positional or _accepts_var_positional:
                     tool_module.init_tools_library(host_config)
                 else:
                     tool_module.init_tools_library()
-
+            except Exception as init_ex:
+                ASCIIColors.warning(
+                    f"[LCP] init_tools_library(host_config) failed for "
+                    f"'{library_name}': {init_ex}. Module stays at its "
+                    f"post-import defaults."
+                )
+            else:
                 if getattr(ASCIIColors, '_force_debug', False):
                     ASCIIColors.success(f"[LCP Lazy Init] ✅ Initialized library for '{library_name}' with host configs.")
                 else:
                     ASCIIColors.debug(f"[LCP Lazy Init] ✅ Initialized library for '{library_name}' with host configs.")
-            return tool_module
-        except Exception as init_ex:
-            ASCIIColors.error(f"[LCP] ❌ Toolset '{self._library_identity(python_file_path)}' FAILED lazy init: {init_ex}")
-            if module_name in sys.modules:
-                del sys.modules[module_name]
-            return None
 
     def get_dynamic_tool_description(self, tool_def: Dict[str, Any]) -> Optional[str]:
         """

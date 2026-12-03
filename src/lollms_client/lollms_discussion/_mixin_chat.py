@@ -3083,6 +3083,7 @@ class _StreamState:
                 else:
                     self._last_dispatch_failed = True
                     self._last_failure_kind = "image_artifact_rejected"
+                    self._action_dispatched = True
                     ASCIIColors.warning(
                         f"[StreamState] <artifact type=\"{atype}\"> — image engine "
                         f"returned no pixels for '{title}'."
@@ -3189,6 +3190,13 @@ class _StreamState:
                         ASCIIColors.warning(f"[StreamState] Artifact patch failed for '{title}': {_user_msg}")
                         self._last_dispatch_failed = True
                         self._last_failure_kind = "patch_mismatch"
+                        # A patch was ATTEMPTED and rejected — this is a dispatched
+                        # action, not a text-only round. Marking it dispatched makes
+                        # `was_action_dispatched()` True so the chat loop's
+                        # failed-dispatch handler injects a retry correction and
+                        # `continue`s, instead of the silent-stop guard treating this
+                        # as a pure-text round and breaking on the next miss.
+                        self._action_dispatched = True
                         if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                             proc_close = (
                                 f"* ❌ Patch to '{title}' could not be applied.\n"
@@ -3209,6 +3217,7 @@ class _StreamState:
                         # patches don't masquerade as complete successes.
                         self._last_dispatch_failed = True
                         self._last_failure_kind = "patch_partial"
+                        self._action_dispatched = True
                         if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                             warn_close = (
                                 f"* ⚠️ Partial patch on '{title}': {_applied} hunk(s) applied, "
@@ -3227,6 +3236,7 @@ class _StreamState:
                     ASCIIColors.error(f"[StreamState] Artifact patch failed: {patch_err}")
                     self._last_dispatch_failed = True
                     self._last_failure_kind = "patch_error"
+                    self._action_dispatched = True
                     if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                         proc_open = f'\n<processing type="artefact" title="{title}" language="{lang or ""}">\n'
                         proc_body = f'* ❌ Failed to apply patch to artifact: {patch_err}\n'
@@ -3816,6 +3826,11 @@ class _StreamState:
                     except Exception as patch_err:
                         ASCIIColors.error(f"[StreamState] Handbag skill patch failed: {patch_err}")
                         self._last_dispatch_failed = True
+                        # A failed patch is still an ATTEMPTED action: mark it
+                        # dispatched so chat()'s failed-dispatch handler injects
+                        # a retry correction and continues instead of treating
+                        # this round as silent pure-text and terminating.
+                        self._action_dispatched = True
                         proc_open = f'\n<processing type="skill" title="{title}">\n'
                         proc_body = f'* ❌ Failed to apply patch to handbag skill: {patch_err}\n'
                         proc_close = f'<!-- status:failure -->\n</processing>\n'
@@ -4456,6 +4471,7 @@ class _StreamState:
             if agent_config is None:
                 self._last_dispatch_failed = True
                 self._last_failure_kind = "agent_tag"
+                self._action_dispatched = True
                 failure_block = (
                     '\n<processing type="agent_spawn" title="Invalid agent tag">\n'
                     "* ❌ The `<agent>` block was malformed: no `<task>` XML body found.\n"
@@ -4515,27 +4531,25 @@ class _StreamState:
     def was_action_dispatched(self) -> bool:
         """Returns True if a functional tag was fully dispatched during this generation turn.
 
-        A stale ``_last_dispatch_had_error`` flag (set by an earlier transient
-        failure and never cleared until the next generation's ``reset()``) must
-        NOT make a round that actually dispatched an action look unproductive —
-        doing so drove the caller's retry path to re-ask for work already done,
-        yielding repeated full-rewrite rounds. A successful dispatch clears the
-        stale error.
+        PURE PREDICATE — must never mutate state.
+
+        HISTORY / BUG FIX: this method used to *destructively* clear
+        ``_last_dispatch_had_error`` / ``_last_dispatch_failed`` /
+        ``_last_failure_kind`` on read. The intent was to keep a stale error
+        from making a round that truly dispatched look unproductive. But the
+        round body calls this predicate at MULTIPLE points (the silent-stop
+        guard at ~12013 and the failed-dispatch handler at ~12423). The first
+        call wiped the failure flags, so by the time the failed-dispatch handler
+        read ``was_last_dispatch_failed()`` it always saw False → the
+        correction block was skipped entirely → a failed SEARCH/REPLACE patch
+        silently ended the turn with no ``<done/>`` and no continuation.
+
+        The flags are already fresh every round because ``_StreamState`` is
+        reconstructed per round (its ``__init__`` sets them to False/None), so
+        no stale-error protection is needed here. Clearing on a *successful*
+        dispatch is handled at the dispatch seam, not on predicate reads.
         """
-        if not self._action_dispatched:
-            return False
-        if getattr(self, "_last_dispatch_had_error", False):
-            self._last_dispatch_had_error = False
-            self._last_dispatch_user_message = ""
-        # Keep the sibling flag symmetric: it is written by several code paths
-        # (e.g. the truncated-artifact interceptor) that predate the
-        # canonical ``_last_dispatch_had_error`` attribute. Clearing it here
-        # prevents a stale failure from leaking into the next one-action-per-turn
-        # decision.
-        if getattr(self, "_last_dispatch_failed", False):
-            self._last_dispatch_failed = False
-            self._last_failure_kind = None
-        return True
+        return self._action_dispatched
 
     def was_done_detected(self) -> bool:
         """Returns True if the LLM emitted the <done/> termination tag."""
@@ -4562,12 +4576,24 @@ class _StreamState:
     def _record_dispatch_error(self, message: str) -> None:
         """Mark the last dispatch as failed and stash a user-facing diagnostic message.
 
+        This is called from paths where a functional tag WAS attempted and failed
+        (e.g. an empty-body artifact/patch). Such a round is a *dispatched* action,
+        not a text-only round, so ``_action_dispatched`` is set True here too. This
+        ensures the chat loop's failed-dispatch handler (which gates on
+        ``was_action_dispatched()``) injects a retry correction and continues rather
+        than the silent-stop guard ending the turn prematurely.
+
         Sets BOTH failure flags so that callers reading ``was_last_dispatch_failed()``
         and callers reading the individual attributes observe the same state.
         """
         self._last_dispatch_had_error = True
         self._last_dispatch_failed = True
         self._last_dispatch_user_message = message or "Artefact operation failed."
+        # A dispatch was ATTEMPTED and failed → this round is a dispatched action,
+        # not a text-only round. Registering it here makes `was_action_dispatched()`
+        # True so the chat loop's failed-dispatch handler injects a retry correction
+        # and continues, rather than the silent-stop guard ending the turn.
+        self._action_dispatched = True
 
     def was_tool_refusal_detected(self) -> bool:
         """Returns True if a <tool> dispatch was refused for a tool-less agent tier."""
@@ -4651,6 +4677,10 @@ class _StreamState:
 
         # ── FAILURE / TOOLSET UNAVAILABLE: reject with the corrective recipe ──
         self._last_dispatch_failed = True
+        # Register the rejected attempt as a dispatched action so the chat
+        # loop routes it through the failed-dispatch correction handler
+        # (retry + continue) rather than the silent-stop guard.
+        self._action_dispatched = True
         self._last_failure_kind = "office_artifact_text_rejected"
         ASCIIColors.warning(
             f"[StreamState] <artifact> dispatch for Office file '{title}' rejected: "
@@ -10754,6 +10784,14 @@ class ChatMixin:
         )
 
         round_event_state = {"last_status": None}
+        # ── 🛑 SILENT-STOP GUARD STATE ──────────────────────────────────────
+        # Tracks whether a no-<done/> text-only round has already been given
+        # its one corrective continuation. MUST be initialized before the
+        # round loop: the SILENT-STOP GUARD reads it before any assignment,
+        # and a missing initializer crashes the turn with a NameError —
+        # silently ending generation with no `</done>`/`</end>` (the exact
+        # reported "round stops abruptly" symptom).
+        _synthesized_done = False
         # ── 🔁 REPETITION REWIND MARKER ──────────────────────────────────────
         repetition_rewind_marker: Optional[int] = None
         if dynamic_effort:
@@ -11978,7 +12016,69 @@ class ChatMixin:
             if ss.was_done_detected():
                 _dbg("[ChatMixin] Termination tag detected. Terminating agentic loop.")
                 _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="done")
+                _synthesized_done = True
                 break
+
+            # ── 🛑 SILENT-STOP GUARD (NO-END-TAG TERMINATION) ──
+            # A round that produced TEXT and/or dispatched an action but emitted
+            # NO `<done/>` tag is NOT a legal round end. The stream may have
+            # died mid-flight (provider truncation, network hiccup, empty final
+            # chunk) or the model simply forgot the termination tag. Historically
+            # this path fell through to the end of the round-loop and silently
+            # stopped the turn with no `</end>`/`</done>` — leaving the
+            # conversation in a broken state (the exact symptom reported).
+            #
+            # Guard contract:
+            #   • If the round dispatched a tool or a functional tag, the
+            #     dispatch-handling branches below own the continuation — do
+            #     nothing here.
+            #   • Otherwise (pure text round with no dispatch), force ONE
+            #     explicit termination: inject a hard corrective envelope that
+            #     demands `<done/>` (or a functional tag) and `continue` the loop
+            #     so the model gets a chance to close cleanly. The corrective
+            #     round is bounded — if the very NEXT round also fails to emit
+            #     `<done/>`, we synthesize the marker and end the turn.
+            #
+            # `_synthesized_done` is initialized to False before the round loop.
+            if not ss.tool_trigger and not ss.was_action_dispatched() and not ss.context_unlock_requested:
+                if _synthesized_done:
+                    # Second consecutive no-end-tag round: do not spin forever.
+                    _dbg(
+                        "[ChatMixin] No <done/> tag after corrective round — "
+                        "synthesizing termination and ending the turn."
+                    )
+                    _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="done")
+                    _synthesized_done = True
+                    break
+                # First no-end-tag text round: force an explicit close.
+                ASCIIColors.warning(
+                    "[ChatMixin] Round produced no <done/> tag and no dispatch. "
+                    "Injecting termination correction and forcing one more round."
+                )
+                _text_only = scrub_processing_and_status_blocks(raw_round_text).strip()
+                if _text_only:
+                    virtual_history.append(SimpleNamespace(
+                        sender_type="assistant",
+                        content=_text_only,
+                    ))
+                virtual_history.append(SimpleNamespace(
+                    sender_type="user",
+                    content=(
+                        "[SYSTEM: TERMINATION TAG MISSING — ROUND DID NOT CLOSE]\n"
+                        "Your previous message ended WITHOUT the mandatory `<done/>` tag. "
+                        "A round that contains no action tag MUST still end with `<done/>` "
+                        "so the turn closes cleanly. This is not optional.\n\n"
+                        "You have exactly two valid moves:\n"
+                        "1. EMIT a functional tag now (`<tool>{...}</tool>`, "
+                        "`<artifact name=\"...\">...</artifact>`, etc.) to continue the work.\n"
+                        "2. EMIT ONLY the `<done/>` tag on its own line — do NOT repeat or "
+                        "rephrase your previous answer.\n\n"
+                        "Emit `<done/>` now (or a functional tag) to close this turn."
+                    ),
+                ))
+                _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="action")
+                _persist_round_state()
+                continue
 
             # ── ⚡ UPDATE DYNAMIC EFFORT FOR NEXT ROUND ──
             if dynamic_effort and getattr(ss, "next_reasoning_effort", None) is not None:

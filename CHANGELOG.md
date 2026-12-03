@@ -290,6 +290,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-03 23:19]
+
+- feat: enhance context token reporting and stream statistics
+
 ## [2026-12-03 15:55]
 
 - feat(lollms_client): add support for new tool types and update discussion context handling

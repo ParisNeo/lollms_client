@@ -336,8 +336,47 @@ print(f"history={bd['history']}  memory={bd['memory']}  zones={bd['data_zones']}
 
 ---
 
+## 10. Native Tool-Schema Overhead & Compression
+
+Beyond the per-zone attribution above, two derived figures can appear in the
+status dict and in `breakdown`:
+
+### 10.1 `native_tool_overhead`
+
+With **Tier-A native tool calling**, the provider needs the full JSON schema of
+every tool on **every** round — a cost that never shows up in the visible
+prompt. `_estimate_native_tool_overhead(tools_schema=...)` estimates it from each
+tool's name / description / parameter JSON plus a fixed structural cost
+(`_NATIVE_TOOL_CALL_TOKENS ≈ 48` per call).
+
+The estimate is folded into the `tools` bucket **and** surfaced separately as
+`native_tool_overhead`, so a UI can distinguish "tool schemas" from "tool
+results". Pass the active schema to measure exactly what the next request will
+carry:
+
+```python
+status = discussion.get_context_status(native_tools_schema=tools)
+print(status["native_tool_overhead"], status["breakdown"]["tools"])
+```
+
+### 10.2 `compression_savings`
+
+When a compression marker is active, oversized history is represented by a
+compact summary instead of the raw turns. `compression_savings` reports the
+tokens reclaimed, so `current_tokens` reflects the *post-compression* reality
+rather than the naive pre-fold size. The usage ratio that gates compression is
+derived from the same status call, so reporting and compression always agree.
+
+For the full mechanism — thresholds, strategies, chunked folding, markers, and
+branch-aware invalidation — see **[CONTEXT_COMPRESSION.md](CONTEXT_COMPRESSION.md)**.
+
+---
+
 ## 9. See Also
 
+- **[CONTEXT_COMPRESSION.md](CONTEXT_COMPRESSION.md)** — the compression stack:
+  `CompressionMixin`, markers, strategies, branch invalidation, auto-triggering,
+  and how `native_tool_overhead` / `compression_savings` are produced.
 - `src/lollms_client/lollms_discussion/_mixin_utils.py` → `UtilsMixin.get_context_status()` — the authoritative implementation.
 - `src/lollms_client/lollms_discussion/_mixin_utils.py` → `UtilsMixin._image_tokens_for()` — image token estimation.
 - `docs/IMAGE_TOKEN_ACCOUNTING.md` — image-token accounting rules per binding.
