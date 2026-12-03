@@ -7,16 +7,16 @@ import platform
 import re
 import subprocess
 import threading
+import time
 import urllib.request
 import zipfile
-import requests
 from contextlib import contextmanager
-from typing import Any, Callable, Optional, Union, Dict
+from typing import Any, Callable, Dict, Optional, Union
 
 import pipmaster as pm
+import requests
 import tiktoken
 from ascii_colors import ASCIIColors, trace_exception
-import time
 
 
 pm.ensure_packages(["ollama>=0.6.2", "pillow", "tiktoken"])
@@ -47,7 +47,7 @@ class _ThinkingStreamTracker:
     transition point or at end-of-stream (flush).
     """
 
-    __slots__ = ("in_thinking", "_opened")
+    __slots__ = ("_opened", "in_thinking")
 
     def __init__(self) -> None:
         self.in_thinking = False
@@ -90,7 +90,7 @@ class _ThinkingStreamTracker:
 def count_tokens_ollama(
     text_to_tokenize: str,
     model_name: str,
-    ollama_client: "ollama.Client",
+    ollama_client: ollama.Client,
 ) -> int:
     """
     Counts the number of tokens in a given text for a specified Ollama model
@@ -162,7 +162,7 @@ class OllamaBinding(LollmsLLMBinding):
         if self.service_key:
             self.ollama_client_headers["Authorization"] = f"Bearer {self.service_key}"
 
-        self._active_client: "ollama.Client | None" = None
+        self._active_client: ollama.Client | None = None
         self._client_lock = threading.Lock()
         self._balance_cache: dict = {"ts": 0.0, "data": None}
         # Optional independent credentials for the account billing/balance endpoint.
@@ -173,9 +173,9 @@ class OllamaBinding(LollmsLLMBinding):
 
     def _resolve_think_setting(
         self,
-        think: Optional[bool] = None,
-        reasoning_effort: Optional[str] = None
-    ) -> Union[bool, str]:
+        think: bool | None = None,
+        reasoning_effort: str | None = None
+    ) -> bool | str:
         """
         Resolves the Ollama thinking control.
 
@@ -312,7 +312,109 @@ class OllamaBinding(LollmsLLMBinding):
         """
         super().cancel()
 
-    def unload_model(self, model_name: Optional[str] = None) -> bool:
+    def _stream_chat(
+        self,
+        response_stream,
+        streaming_callback: Callable[[str, MSG_TYPE], None] | None,
+        ollama_think: bool | str,
+    ) -> str:
+        """
+        Consumes an Ollama chat stream and returns the assembled response text.
+
+        A single chunk may carry BOTH ``thinking`` and ``content`` simultaneously;
+        the thought is emitted first (guaranteeing a balanced ```` block),
+        then the content, within the same chunk. When ``think`` is disabled, raw
+        thought chunks are suppressed and any inline ``<think>...`` markup
+        inside content is stripped.
+        """
+        tracker = _ThinkingStreamTracker()
+        full_response_text = ""
+        in_raw_think_content = False
+        suppressed_reasoning_parts: list[str] = []
+
+        for chunk in response_stream:
+            if self.is_cancelled():
+                break
+
+            if hasattr(chunk, "message"):
+                msg_obj = chunk.message
+                chunk_thinking = getattr(msg_obj, "thinking", None)
+                chunk_content = getattr(msg_obj, "content", None)
+            elif isinstance(chunk, dict):
+                msg_dict = chunk.get("message", {})
+                chunk_thinking = msg_dict.get("thinking")
+                chunk_content = msg_dict.get("content")
+            else:
+                chunk_thinking = None
+                chunk_content = None
+
+            if not ollama_think:
+                if chunk_thinking:
+                    suppressed_reasoning_parts.append(chunk_thinking)
+
+                if chunk_content:
+                    if "" in chunk_content:
+                        in_raw_think_content = True
+                        before_think, _, after_think = chunk_content.partition("")
+                        if before_think:
+                            full_response_text += before_think
+                            if streaming_callback:
+                                streaming_callback(before_think, MSG_TYPE.MSG_TYPE_CHUNK)
+                        chunk_content = after_think
+
+                    if in_raw_think_content:
+                        if "</think>" in chunk_content:
+                            in_raw_think_content = False
+                            _, _, after_think = chunk_content.partition("</think>")
+                            chunk_content = after_think
+                        else:
+                            chunk_content = None
+
+                    if chunk_content:
+                        full_response_text += chunk_content
+                        if streaming_callback and not streaming_callback(chunk_content, MSG_TYPE.MSG_TYPE_CHUNK):
+                            break
+                continue
+
+            # Thinking enabled: a chunk may carry thought and content together.
+            if chunk_thinking:
+                emitted = tracker.feed_thinking(chunk_thinking)
+                full_response_text += emitted
+                if streaming_callback:
+                    streaming_callback(emitted, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
+
+            if chunk_content:
+                emitted = tracker.feed_content(chunk_content)
+                full_response_text += emitted
+                if streaming_callback and not streaming_callback(emitted, MSG_TYPE.MSG_TYPE_CHUNK):
+                    break
+
+        if ollama_think:
+            closing = tracker.flush()
+            full_response_text += closing
+            if closing and streaming_callback:
+                streaming_callback(closing, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
+        elif not full_response_text.strip() and suppressed_reasoning_parts:
+            reasoning_text = "".join(suppressed_reasoning_parts)
+            if reasoning_text.strip():
+                ASCIIColors.warning(
+                    "[OllamaBinding] Reasoning-only response with think=False; "
+                    "surfacing reasoning to avoid an empty turn. "
+                    "Enable think=True for proper thought streaming."
+                )
+                if streaming_callback:
+                    try:
+                        streaming_callback(reasoning_text, MSG_TYPE.MSG_TYPE_CHUNK)
+                    except (RuntimeError, ValueError, TypeError) as exc:
+                        ASCIIColors.debug(
+                            f"[OllamaBinding] streaming_callback raised on reasoning fallback: {exc!s}"
+                        )
+                full_response_text = reasoning_text
+
+        return full_response_text
+
+
+    def unload_model(self, model_name: str | None = None) -> bool:
         """
         Unloads the current model from Ollama's memory/VRAM.
         """
@@ -325,7 +427,7 @@ class OllamaBinding(LollmsLLMBinding):
                 client.generate(model=target_model, keep_alive=0)
             ASCIIColors.success(f"[{self.binding_name}] Successfully requested Ollama to unload model '{target_model}'.")
             return True
-        except Exception as e:
+        except (ollama.ResponseError, ollama.RequestError, RuntimeError) as e:
             ASCIIColors.warning(f"[{self.binding_name}] Failed to unload Ollama model '{target_model}': {e!s}")
             return False
 
@@ -338,32 +440,32 @@ class OllamaBinding(LollmsLLMBinding):
             if tool_calls:
                 xml = _format_tool_calls_to_lollms_xml(tool_calls)
                 return (cleaned or "").rstrip() + ("\n" + xml if xml else "")
-        except Exception as e:
+        except (ValueError, TypeError, AttributeError) as e:
             trace_exception(e)
         return text
 
     def generate_text(
         self,
         prompt: str,
-        images: Optional[list[str]] = None,
+        images: list[str] | None = None,
         system_prompt: str = "",
-        n_predict: Optional[int] = None,
-        stream: Optional[bool] = None,
-        temperature: Optional[float] = None,
-        top_k: Optional[int] = None,
-        top_p: Optional[float] = None,
-        repeat_penalty: Optional[float] = None,
-        repeat_last_n: Optional[int] = None,
-        seed: Optional[int] = None,
-        streaming_callback: Optional[Callable[[str, MSG_TYPE], None]] = None,
-        split: Optional[bool] = False,
-        user_keyword: Optional[str] = "!@>user:",
-        ai_keyword: Optional[str] = "!@>assistant:",
-        think: Optional[bool] = False,
-        reasoning_effort: Optional[str] = None,
-        reasoning_summary: Optional[str] = None,
+        n_predict: int | None = None,
+        stream: bool | None = None,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        repeat_penalty: float | None = None,
+        repeat_last_n: int | None = None,
+        seed: int | None = None,
+        streaming_callback: Callable[[str, MSG_TYPE], None] | None = None,
+        split: bool | None = False,
+        user_keyword: str | None = "!@>user:",
+        ai_keyword: str | None = "!@>assistant:",
+        think: bool | None = False,
+        reasoning_effort: str | None = None,
+        reasoning_summary: str | None = None,
         **kwargs,
-    ) -> Union[str, dict]:
+    ) -> str | dict:
         """
         Generate text using the active LLM binding, using instance defaults if parameters are not provided.
 
@@ -474,91 +576,8 @@ class OllamaBinding(LollmsLLMBinding):
 
                 if stream:
                     response_stream = client.chat(**chat_kwargs)
-                    tracker = _ThinkingStreamTracker()
-                    in_raw_think_content = False
-                    suppressed_reasoning_parts = []
+                    return self._stream_chat(response_stream, streaming_callback, ollama_think)
 
-                    for chunk in response_stream:
-                        if self.is_cancelled():
-                            break
-
-                        if hasattr(chunk, "message"):
-                            msg_obj = chunk.message
-                            chunk_thinking = getattr(msg_obj, "thinking", None)
-                            chunk_content = getattr(msg_obj, "content", None)
-                        elif isinstance(chunk, dict):
-                            msg_dict = chunk.get("message", {})
-                            chunk_thinking = msg_dict.get("thinking")
-                            chunk_content = msg_dict.get("content")
-                        else:
-                            chunk_thinking = None
-                            chunk_content = None
-
-                        # If thinking is deactivated, suppress thoughts completely
-                        if not ollama_think:
-                            if chunk_thinking:
-                                suppressed_reasoning_parts.append(chunk_thinking)
-                                continue
-
-                            if chunk_content:
-                                if " thinking" in chunk_content:
-                                    in_raw_think_content = True
-                                    before_think, _, after_think = chunk_content.partition(" thinking")
-                                    if before_think:
-                                        full_response_text += before_think
-                                        if streaming_callback:
-                                            streaming_callback(before_think, MSG_TYPE.MSG_TYPE_CHUNK)
-                                    chunk_content = after_think
-
-                                if in_raw_think_content:
-                                    if "</think>" in chunk_content:
-                                        in_raw_think_content = False
-                                        _, _, after_think = chunk_content.partition("</think>")
-                                        chunk_content = after_think
-                                    else:
-                                        continue
-
-                                if chunk_content:
-                                    full_response_text += chunk_content
-                                    if streaming_callback:
-                                        if not streaming_callback(chunk_content, MSG_TYPE.MSG_TYPE_CHUNK):
-                                            break
-
-                        # Thinking is enabled
-                        if chunk_thinking:
-                            emitted = tracker.feed_thinking(chunk_thinking)
-                            full_response_text += emitted
-                            if streaming_callback:
-                                streaming_callback(emitted, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
-                            continue
-
-                        if chunk_content:
-                            emitted = tracker.feed_content(chunk_content)
-                            full_response_text += emitted
-                            if streaming_callback:
-                                if not streaming_callback(emitted, MSG_TYPE.MSG_TYPE_CHUNK):
-                                    break
-
-                    if ollama_think:
-                        closing = tracker.flush()
-                        full_response_text += closing
-                        if closing and streaming_callback:
-                            streaming_callback(closing, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
-                    elif not full_response_text.strip() and suppressed_reasoning_parts:
-                        reasoning_text = "".join(suppressed_reasoning_parts)
-                        if reasoning_text.strip():
-                            ASCIIColors.warning(
-                                "[OllamaBinding] Reasoning-only response with think=False; "
-                                "surfacing reasoning to avoid an empty turn. "
-                                "Enable think=True for proper thought streaming."
-                            )
-                            if streaming_callback:
-                                try:
-                                    streaming_callback(reasoning_text, MSG_TYPE.MSG_TYPE_CHUNK)
-                                except Exception:
-                                    pass
-                            full_response_text = reasoning_text
-                    return full_response_text
                 else:
                     response = client.chat(**chat_kwargs)
                     full_response_text = response.message.content or ""

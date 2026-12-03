@@ -193,6 +193,113 @@ class UtilsMixin:
         status = self.get_context_status(branch_tip_id)
         return status["current_tokens"]
 
+    def _resolve_model_name_for_profile(self, model_profile_name: Optional[str]) -> Optional[str]:
+        """
+        Resolves a model-profile NAME to the concrete model name backing it.
+
+        Model profiles are declared on ``LollmsClient`` under
+        ``llm_model_profiles_registry`` (``{alias: LollmsModelProfile}``). Each
+        profile carries a ``model_name`` (and a ``forced_context_size`` when the
+        host pinned one). We accept either a profile alias or a raw model name:
+        an alias is looked up in the registry, a raw model name is passed through
+        untouched so ``client.get_ctx_size(model_name)`` can still resolve it.
+        """
+        if not model_profile_name:
+            return None
+
+        client = getattr(self, "lollmsClient", None)
+        registry = getattr(client, "llm_model_profiles_registry", None) if client else None
+        if isinstance(registry, dict):
+            profile = registry.get(model_profile_name)
+            if profile is not None:
+                model_name = getattr(profile, "model_name", None)
+                if model_name:
+                    return model_name
+        # Not a known alias — treat the value as a literal model name.
+        return model_profile_name
+
+    def _resolve_max_context_size(self, model_profile_name: Optional[str] = None) -> int:
+        """
+        Resolves the model's real context window, even before the first
+        generation has run.
+
+        ``self.max_context_size`` is supplied by the host and stays ``None``
+        until the host (or a generation) explicitly sets it. Before the first
+        generation, ``get_context_status`` must still report the model's true
+        window rather than a blind 8192 fallback — otherwise the client UI
+        misreports usage (e.g. "5% of 8192" for a 128k-token model).
+
+        ``model_profile_name`` (optional) overrides the resolution to compute
+        the window of a SPECIFIC model profile instead of the active one. The
+        profile alias is resolved to its concrete ``model_name`` and forwarded
+        to the binding probe; an explicit profile never mutates
+        ``self.max_context_size`` (that cached value tracks the active model).
+
+        Resolution order (first positive value wins):
+          1. A profile-declared ``forced_context_size`` (explicit override).
+          2. The host-provided ``self.max_context_size`` (only when no profile
+             override was requested).
+          3. The binding's ``_get_ctx_size(model_name)`` / ``get_ctx_size(model_name)``.
+          4. ``self.lollmsClient.default_ctx_size``.
+          5. A conservative 8192 fallback.
+
+        A successfully-resolved value is cached onto ``self.max_context_size``
+        only for the ACTIVE model (no explicit profile), so subsequent calls are
+        O(1) and the value stays stable after generation begins.
+        """
+        client = getattr(self, "lollmsClient", None)
+        target_model_name = self._resolve_model_name_for_profile(model_profile_name)
+
+        # Layer 1: an explicit profile may pin its own forced context size.
+        if model_profile_name:
+            registry = getattr(client, "llm_model_profiles_registry", None) if client else None
+            if isinstance(registry, dict):
+                profile = registry.get(model_profile_name)
+                forced = getattr(profile, "forced_context_size", None) if profile else None
+                if isinstance(forced, int) and forced > 0:
+                    return forced
+
+        # Layer 2: host-provided window (only relevant for the active model).
+        if not model_profile_name:
+            provided = getattr(self, "max_context_size", None)
+            if isinstance(provided, int) and provided > 0:
+                return provided
+
+        # Layer 3: binding probe, forwarding the resolved model name when known.
+        resolved: Optional[int] = None
+        if client is not None:
+            for probe_name in ("get_ctx_size", "_get_ctx_size"):
+                probe = getattr(client, probe_name, None)
+                if not callable(probe):
+                    continue
+                try:
+                    candidate = probe(target_model_name) if target_model_name else probe()
+                except TypeError:
+                    try:
+                        candidate = probe()
+                    except Exception:
+                        continue
+                except Exception:
+                    continue
+                if isinstance(candidate, int) and candidate > 0:
+                    resolved = candidate
+                    break
+            if resolved is None:
+                default_ctx = getattr(client, "default_ctx_size", None)
+                if isinstance(default_ctx, int) and default_ctx > 0:
+                    resolved = default_ctx
+
+        if resolved is None:
+            resolved = 8192
+
+        # Cache only the ACTIVE model's window so it stays consistent post-generation.
+        if not model_profile_name:
+            try:
+                self.max_context_size = resolved
+            except Exception:
+                pass
+        return resolved
+
     def _image_tokens_for(self, img_data: Any) -> int:
         """
         Best-effort image token estimate.
@@ -224,20 +331,106 @@ class UtilsMixin:
             pass
         return 0
 
-    def get_context_status(self, branch_tip_id=None) -> Dict[str, Any]:
+    def _collect_personality_prompt_zones(self, personality) -> Dict[str, str]:
+        """
+        Mirrors the base system-prompt assembly performed by ``chat()`` when a
+        ``personality`` is active, so a *fresh* discussion can report the real
+        prompt composition instead of an (almost) empty system zone.
+
+        Returns a mapping of zone name -> text that the personality contributes
+        BEFORE the discussion's own turn-level feature builders run. This is a
+        pure, read-only probe: nothing is cached, mutated, or committed.
+        """
+        zones: Dict[str, str] = {}
+        if personality is None:
+            return zones
+
+        # Base persona instructions (what chat() seeds sys_prompt with).
+        persona_prompt = getattr(personality, "system_prompt", None) or ""
+        if persona_prompt.strip():
+            zones["personality_system_prompt"] = persona_prompt
+
+        # Progressive skill enhancement block (visible/loadable/searchable tiers).
+        skills_manager = getattr(personality, "skills_manager", None)
+        if skills_manager is not None:
+            try:
+                skills_ctx = skills_manager.build_context()
+            except Exception:
+                skills_ctx = ""
+            if skills_ctx and skills_ctx.strip():
+                zones["personality_skills"] = skills_ctx
+
+        # Tool registry prompt (handbag tools / explicit allowlist). Only the
+        # tool-calling grammar block is included, matching the worker persona
+        # (the Orchestrator tier injects no tool syntax at all).
+        tool_specs_fn = getattr(personality, "tool_specs", None)
+        if callable(tool_specs_fn):
+            try:
+                specs = tool_specs_fn()
+            except Exception:
+                specs = None
+            if isinstance(specs, dict) and specs:
+                try:
+                    tool_prompt = self._build_tool_prompt(specs, orchestrator_persona=False)
+                except Exception:
+                    tool_prompt = ""
+                if tool_prompt and tool_prompt.strip():
+                    zones["personality_tools"] = tool_prompt
+
+        return zones
+
+    def get_context_status(self, branch_tip_id=None, model: Optional[str] = None, personality: Optional[Any] = None) -> Dict[str, Any]:
         """
         Provides a detailed breakdown of token usage across all context zones.
         Optimized with persistent, change-invalidated caching to prevent network floods.
+
+        ``model`` (optional): a model-profile alias (or raw model name) whose
+        context window should be used for the ``max_tokens`` / ``percent``
+        computation. When omitted, the active model is used. This lets a host
+        preview usage for another backend WITHOUT switching the active model.
+
+        ``personality`` (optional): when supplied, the report mirrors what
+        ``chat()`` would actually assemble for that persona — its base system
+        prompt, skills context, and tool grammar — so a FRESH discussion (no
+        messages yet) shows an accurate composition instead of a near-empty
+        system zone. Personality-derived zones are computed read-only and are
+        NEVER written into the persisted ``_token_cache`` (they are per-call).
+
+        In addition to the additive ``zones`` map, a consolidated ``breakdown``
+        dict is returned that attributes tokens to the human-facing categories
+        the UI cares about: system prompt, skills, tools, images, workspace
+        tree, files, and conversation history.
         """
         import hashlib
-        max_ctx = self.max_context_size or 8192
+        max_ctx = self._resolve_max_context_size(model_profile_name=model)
+
         result = {
             "max_tokens": max_ctx,
             "current_tokens": 0,
             "percent": 0.0,
-            "zones": {}
+            "model": model or getattr(self.lollmsClient, "model_name", None),
+            "zones": {},
+            "breakdown": {},
         }
         tokenizer = self.lollmsClient.count_tokens
+        # Accumulators for the human-facing category breakdown.
+        breakdown = {
+            "system_prompt": 0,
+            "skills": 0,
+            "tools": 0,
+            "images": 0,
+            "workspace_tree": 0,
+            "files": 0,
+            "history": 0,
+        }
+
+        def _tokenize(text: str) -> int:
+            if not text:
+                return 0
+            try:
+                return int(tokenizer(text))
+            except Exception:
+                return max(1, len(text) // 4)
         
         meta = dict(self.metadata or {})
         token_cache = meta.setdefault("_token_cache", {})
@@ -277,6 +470,38 @@ class UtilsMixin:
             val = (text_val or "").strip()
             if val:
                 zone_breakdown[key] = {"tokens": _get_cached_tokens(val, f"zone_{key}")}
+
+        # ── Optional personality prompt overlay (READ-ONLY, per-call) ──
+        # In a FRESH discussion the persisted zones are almost empty, yet chat()
+        # would still assemble a substantial prompt from the active personality
+        # (base system prompt + skills context + tool grammar). When a
+        # ``personality`` is supplied we mirror that composition here so the
+        # audit reflects what the model will actually be sent. These tokens are
+        # computed directly (never via ``_get_cached_tokens``) so they never
+        # pollute the persisted ``_token_cache``; they are per-call projections.
+        personality_zones = self._collect_personality_prompt_zones(personality)
+        personality_prompt_tokens = 0
+        personality_skills_tokens = 0
+        personality_tools_tokens = 0
+        for pz_key, pz_text in personality_zones.items():
+            pz_tokens = _tokenize(pz_text)
+            zone_breakdown[pz_key] = {"tokens": pz_tokens}
+            if pz_key == "personality_system_prompt":
+                personality_prompt_tokens += pz_tokens
+            elif pz_key == "personality_skills":
+                personality_skills_tokens += pz_tokens
+            elif pz_key == "personality_tools":
+                personality_tools_tokens += pz_tokens
+
+        # The system prompt is the model's own persona/instructions block; the
+        # rest of the data zones are reported independently below. A personality
+        # override contributes its base prompt ONLY when the discussion has no
+        # own system prompt (chat() always prefers an explicit discussion prompt).
+        breakdown["system_prompt"] = zone_breakdown.get("system_prompt", {}).get("tokens", 0)
+        if not system_prompt_text and personality_prompt_tokens:
+            breakdown["system_prompt"] = personality_prompt_tokens
+        breakdown["skills"] += personality_skills_tokens
+        breakdown["tools"] += personality_tools_tokens
 
         _mm = getattr(self, "memory_manager", None)
         if _mm:
@@ -320,6 +545,18 @@ class UtilsMixin:
                 "types": active_artefacts_by_type
             }
 
+        # Attribute artefact tokens to the human-facing categories. Skills and
+        # tools are their own buckets; every other artefact type (file, code,
+        # document, note, image, presentation, ...) counts as "files".
+        breakdown["skills"] = active_artefacts_by_type.get(ArtefactType.SKILL, {}).get("tokens", 0)
+        breakdown["tools"] = active_artefacts_by_type.get(ArtefactType.TOOL, {}).get("tokens", 0)
+        non_skill_tool_tokens = sum(
+            info.get("tokens", 0)
+            for atype, info in active_artefacts_by_type.items()
+            if atype not in (ArtefactType.SKILL, ArtefactType.TOOL)
+        )
+        breakdown["files"] += non_skill_tool_tokens
+
         full_data_zone = self.get_full_data_zone()
 
         mem_block = ""
@@ -333,13 +570,43 @@ class UtilsMixin:
         if pruning_block:
             full_sys_content += "\n\n" + pruning_block
 
+        # When a personality overlay supplied a base prompt/skills/tools block,
+        # fold it into the reported system context so the zone total reflects
+        # the real assembled prompt. The overlay text is appended as a per-call
+        # projection (NOT cached), so the cached value is the discussion-only
+        # baseline and the overlay tokens are added on top.
+        personality_overlay_tokens = (
+            personality_prompt_tokens
+            + personality_skills_tokens
+            + personality_tools_tokens
+        )
+
         sys_block_formatted = f"!@>system:\n{full_sys_content}\n"
 
         sys_tokens = _get_cached_tokens(sys_block_formatted, "full_system_context")
+        sys_tokens += personality_overlay_tokens
         result["zones"]["system_context"] = {
             "tokens": sys_tokens,
             "breakdown": zone_breakdown
         }
+
+        # Estimate the workspace tree share of the system context. The tree is a
+        # compact listing; measuring it separately lets a UI surface how much of
+        # the window the FILESYSTEM MAP alone occupies. Best-effort: the tree is
+        # not always buildable (e.g. no workspace), in which case it is 0.
+        try:
+            artefacts_zone = self.artefacts.build_artefacts_context_zone()
+            if artefacts_zone:
+                # The tree block is delimited by the workspace marker lines.
+                tree_match = re.search(
+                    r"workspace/.*?(?=\n<file\b|\n###\[|\Z)",
+                    artefacts_zone,
+                    flags=re.DOTALL,
+                )
+                if tree_match:
+                    breakdown["workspace_tree"] = _tokenize(tree_match.group(0))
+        except Exception:
+            breakdown["workspace_tree"] = 0
 
         branch_tip_id = branch_tip_id or self.active_branch_id
         history_tokens = 0
@@ -395,6 +662,8 @@ class UtilsMixin:
                 "tokens": history_tokens,
                 "breakdown": history_breakdown
             }
+            breakdown["history"] = history_breakdown["text_tokens"]
+            breakdown["images"] += history_breakdown["image_tokens"]
 
         disc_imgs = self.get_discussion_images()
         active_disc_imgs = [i for i in disc_imgs if i.get('active', True)]
@@ -405,6 +674,7 @@ class UtilsMixin:
                 "tokens": disc_img_tokens,
                 "count": len(active_disc_imgs)
             }
+            breakdown["images"] += disc_img_tokens
 
         # Additive top-level image summary so any UI can surface image usage
         # without parsing zone sub-dicts.
@@ -426,9 +696,26 @@ class UtilsMixin:
             "total_image_tokens": disc_img_tokens + msg_img_tokens,
         }
 
+        # Memory blocks are not part of the system_prompt / files buckets above;
+        # surface them through the breakdown so the categories stay exhaustive.
+        memory_tokens = (
+            zone_breakdown.get("memory", {}).get("tokens", 0)
+            + zone_breakdown.get("working_memory", {}).get("tokens", 0)
+            + zone_breakdown.get("deep_memory", {}).get("tokens", 0)
+            + zone_breakdown.get("pruning_summary", {}).get("tokens", 0)
+        )
+        result["breakdown"] = breakdown
+        result["breakdown"]["memory"] = memory_tokens
+        result["breakdown"]["data_zones"] = (
+            zone_breakdown.get("user_data_zone", {}).get("tokens", 0)
+            + zone_breakdown.get("discussion_data_zone", {}).get("tokens", 0)
+            + zone_breakdown.get("personality_data_zone", {}).get("tokens", 0)
+            + zone_breakdown.get("scratchpad", {}).get("tokens", 0)
+        )
+
         total_tokens = sum(z.get("tokens", 0) for z in result["zones"].values())
         result["current_tokens"] = total_tokens
-        result["percent"] = round((total_tokens / max_ctx) * 100, 2)
+        result["percent"] = round((total_tokens / max_ctx) * 100, 2) if max_ctx else 0.0
 
         if cache_dirty:
             self.metadata = meta

@@ -4,6 +4,11 @@ import subprocess
 from pathlib import Path
 import pipmaster as pm
 from lollms_client.lollms_tti_binding import LollmsTTIBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 from ascii_colors import ASCIIColors
 from typing import Optional, List, Dict, Any, Callable
 
@@ -27,7 +32,33 @@ class GGUFDiffusion(LollmsTTIBinding):
         self.server_port = 8182
         self.base_url = f"http://localhost:{self.server_port}"
         self.server_process = None
-        self.ensure_server_running()
+        # Honor auto_start_server: never spawn the daemon eagerly unless asked.
+        if kwargs.get("auto_start_server", True):
+            self.ensure_server_running()
+
+        try:
+            get_resource_manager().register("gguf_diffusion", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_model_loaded()
+        except Exception:
+            pass
+        return ResourceFootprint(device="unknown", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        """Terminate the inference subprocess to reclaim VRAM/RAM."""
+        try:
+            return self.unload_model()
+        except Exception:
+            return False
 
     # --- Abstract Method Implementations ---
 
@@ -184,7 +215,13 @@ class GGUFDiffusion(LollmsTTIBinding):
 
     def generate_image(self, prompt, negative_prompt="", width=1024, height=1024, **kwargs):
         """Generates an image using the local server."""
-        
+        try:
+            get_resource_manager().ensure_capacity("gguf_diffusion")
+        except Exception:
+            pass
+        if not self.is_model_loaded():
+            self.ensure_server_running()
+
         # Resolve Device
         device_cfg = self.config.get("device", "auto")
         
@@ -258,5 +295,9 @@ class GGUFDiffusion(LollmsTTIBinding):
         return {"status": False, "message": "Unknown zoo entry."}
 
     def __del__(self):
-        if self.server_process:
-            self.server_process.terminate()
+        server_process = getattr(self, "server_process", None)
+        if server_process is not None:
+            try:
+                server_process.terminate()
+            except Exception:
+                pass

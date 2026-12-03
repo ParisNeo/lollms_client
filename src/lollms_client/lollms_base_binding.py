@@ -7,6 +7,12 @@ import inspect
 from ascii_colors import ASCIIColors
 
 from lollms_client.lollms_paths import get_data_folder as _resolve_default_data_folder
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_CRITICAL,
+    PRIORITY_NORMAL,
+)
 
 class LollmsBaseBinding(ABC):
     """
@@ -61,6 +67,20 @@ class LollmsBaseBinding(ABC):
 
         self.binding_dir = self._get_binding_dir()
         self.description = self._load_description()
+
+        # 🤝 Opt-in participation in the process-wide resource coordinator.
+        # Every binding inherits a generic, defensible resource contract
+        # (priority/footprint/release) so the ResourceManager can reason about
+        # it. Remote bindings self-report as not-local and are never touched.
+        try:
+            manager = get_resource_manager()
+            # Bind the cross-process registry to the SAME shared data folder every
+            # worker resolves, so multi-process apps (e.g. uvicorn --workers N)
+            # can see and evict each other's resident models.
+            manager.bind_shared_folder(self.lollms_data_folder)
+            manager.register(self.binding_name, self)
+        except Exception:  # coordination is best-effort; never block init
+            pass
 
     @staticmethod
     def get_system_dir() -> Path:
@@ -165,6 +185,136 @@ class LollmsBaseBinding(ABC):
         if not self.is_local():
             return False
         return bool(self.get_loaded_models())
+
+    # ── Resource Coordination Contract (ResourceManager) ──────────────────────
+
+    def resource_priority(self) -> int:
+        """
+        Returns this binding's keep-priority for the ResourceManager.
+
+        The LLM family (the most frequently used modality) is ``PRIORITY_CRITICAL``
+        and is therefore never auto-released to make room for a lower-tier
+        modality. Every other local modality (STT/TTS/TTI/TTV) is
+        ``PRIORITY_NORMAL``. Remote bindings are ``PRIORITY_LOW`` (they hold no
+        local memory anyway).
+        """
+        if not self.is_local():
+            return PRIORITY_NORMAL
+        # LLM bindings live under ``llm_bindings`` and are the critical tier.
+        try:
+            parts = {p.lower() for p in self.binding_dir.parts}
+        except Exception:
+            parts = set()
+        if "llm_bindings" in parts:
+            return PRIORITY_CRITICAL
+        return PRIORITY_NORMAL
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        """
+        Reports a coarse, best-effort resource footprint for coordination.
+
+        Registration-safety contract (IMPORTANT):
+            ``LollmsBaseBinding.__init__`` calls ``manager.register(self)`` BEFORE
+            a subclass's own ``__init__`` body runs. ``register()`` synchronously
+            queries this method to publish an initial registry entry. Therefore
+            this method MUST be side-effect free and MUST NOT call methods that
+            touch the network or read subclass attributes that are only
+            assigned later in the subclass ``__init__``.
+
+            Concretely: NEVER call ``self.ps()`` here. Many remote bindings
+            implement ``ps()`` by hitting ``list_models()`` over HTTP (e.g.
+            ``LollmsBinding.ps`` → ``list_models`` → ``_ensure_client`` →
+            ``_init_client``), which needs attributes like
+            ``open_ai_host_address`` / ``service_key`` that do not exist yet
+            during base-class registration. That re-entrancy previously raised
+            ``AttributeError: 'LollmsBinding' object has no attribute
+            'open_ai_host_address'`` at server startup.
+
+        Footprint is derived exclusively from in-memory lifecycle state
+        (``is_model_loaded`` / ``get_loaded_models``). Bindings that can report a
+        precise device/size should OVERRIDE this method with a cheap, I/O-free
+        implementation (in-memory attribute reads only).
+        """
+        try:
+            loaded = bool(self.is_model_loaded())
+        except Exception:
+            loaded = False
+
+        # Derive device purely from already-loaded in-memory model records —
+        # never from ``ps()`` (which may perform network I/O for remote
+        # bindings). ``get_loaded_models`` is expected to be a cheap in-memory
+        # read; guard it defensively so a not-yet-initialised subclass cannot
+        # break registration.
+        device = "unknown"
+        if loaded:
+            try:
+                records = self.get_loaded_models()
+            except Exception:
+                records = None
+            if isinstance(records, (list, tuple)):
+                for entry in records:
+                    if isinstance(entry, dict) and entry.get("is_loaded"):
+                        device = str(entry.get("device", "unknown"))
+                        break
+
+        return ResourceFootprint(device=device, estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        """
+        Frees this binding's resident model(s) to relieve memory pressure.
+
+        Generic implementation delegates to :meth:`unload_model`. Bindings that
+        can unload more cheaply (e.g. a warm daemon ``/unload`` without a full
+        restart) should override this.
+        """
+        try:
+            if not self.has_active_resources():
+                return False
+            return bool(self.unload_model())
+        except Exception:
+            return False
+
+    def request_capacity(self, needed_bytes: int = 0) -> bool:
+        """
+        Asks the ResourceManager to free memory from idle lower/equal-priority
+        holders before this binding loads a model.
+
+        The critical LLM tier is protected: when a normal-tier modality calls
+        this, idle LLM holders are never evicted. When an LLM binding calls it,
+        idle lower-tier modality holders (STT/TTS/TTI) may be reclaimed.
+        """
+        try:
+            return get_resource_manager().ensure_capacity(
+                self.binding_name, needed_bytes=needed_bytes
+            )
+        except Exception:
+            return False
+
+    def mark_resource_used(self) -> None:
+        """Records that this binding was just used (refreshes its idle timer)."""
+        try:
+            get_resource_manager().mark_used(self.binding_name)
+        except Exception:
+            pass
+
+    def resource_port(self) -> Optional[int]:
+        """
+        Returns the loopback port of this binding's shared daemon, if any.
+
+        Used for cross-process eviction: another worker process can POST to the
+        daemon's unload endpoint to reclaim its VRAM. Returns ``None`` for
+        bindings that have no HTTP daemon (in-process or remote).
+        """
+        return None
+
+    def resource_unload_endpoint(self) -> Optional[str]:
+        """
+        Returns the HTTP path that unloads this binding's resident model.
+
+        Defaults to ``None`` (no cross-process unload possible). Daemon bindings
+        override this with the exact endpoint their server exposes.
+        """
+        return None
 
     def get_last_error(self) -> Optional[str]:
         """

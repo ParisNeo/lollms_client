@@ -4023,6 +4023,7 @@ class ArtefactManager:
         participants: Optional[List[str]],
         stt_progress_callback: Optional[Any],
         progress_callback: Optional[Any] = None,
+        transcribe_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Optional[str]]:
         """Builds the (content, logical_content) pair for an audio artefact.
 
@@ -4038,6 +4039,16 @@ class ArtefactManager:
         (stages ``start``/``transcribe``/``done``/``error``); when supplied it
         receives an ``stt`` wrapper that rescales STT fractions into the
         transcription slice of the overall import progress.
+
+        ``transcribe_kwargs`` is an optional free-form dict of engine-specific
+        generation parameters (e.g. whisper ``beam_size``, ``temperature``,
+        ``word_timestamps``, ``initial_prompt``, …). Every key is forwarded
+        verbatim to the underlying STT engine. Framework-owned keys
+        (``model``/``progress_callback``/``timestamp``/``time_granularity``/
+        ``granularity``/``language``/``participants``) are managed by this
+        method and cannot be overridden here, so a value supplied in
+        ``transcribe_kwargs`` for those keys is dropped with a warning to keep
+        the import deterministic.
         """
         if not transcribe_audio:
             self._emit_import_progress(
@@ -4100,6 +4111,31 @@ class ArtefactManager:
                 except Exception:
                     pass
 
+        # ── Collect engine-specific passthrough kwargs ──────────────────
+        # Framework-owned keys are set below from the dedicated named
+        # arguments; a caller-supplied value for them is ignored so the
+        # import contract stays deterministic.
+        _FRAMEWORK_OWNED = {
+            "model", "progress_callback", "timestamp",
+            "time_granularity", "granularity", "language", "participants",
+        }
+        engine_kwargs: Dict[str, Any] = {}
+        if transcribe_kwargs:
+            if not isinstance(transcribe_kwargs, dict):
+                raise TypeError(
+                    "transcribe_kwargs must be a dict of engine-specific "
+                    f"parameters, got {type(transcribe_kwargs).__name__}."
+                )
+            for key, value in transcribe_kwargs.items():
+                if key in _FRAMEWORK_OWNED:
+                    ASCIIColors.warning(
+                        f"[ArtefactManager] Ignoring transcribe_kwargs['{key}']: "
+                        "this parameter is controlled by import_file's dedicated "
+                        "arguments."
+                    )
+                    continue
+                engine_kwargs[key] = value
+
         render_kwargs: Dict[str, Any] = {
             "model": stt_model,
             "progress_callback": _wrapped_stt_progress,
@@ -4108,6 +4144,11 @@ class ArtefactManager:
         }
         if language:
             render_kwargs["language"] = language
+        # Engine-specific parameters are merged last so they reach the STT
+        # binding verbatim (e.g. whisper beam_size/initial_prompt/...) without
+        # clobbering the framework-owned keys set above.
+        for key, value in engine_kwargs.items():
+            render_kwargs.setdefault(key, value)
 
         self._emit_import_progress(
             progress_callback, "transcribe", 0.15,
@@ -4172,6 +4213,8 @@ class ArtefactManager:
         participants: Optional[List[str]] = None,
         stt_progress_callback: Optional[Any] = None,
         progress_callback: Optional[Any] = None,
+        transcribe_kwargs: Optional[Dict[str, Any]] = None,
+        **extra_transcribe_kwargs: Any,
     ) -> Dict[str, Any]:
         """Import a file on disk into the workspace as an artefact.
 
@@ -4219,6 +4262,71 @@ class ArtefactManager:
 
                 Essential for long-running imports (speech-to-text, PDF/DOCX
                 parsing) where the host wants to render a progress bar.
+            transcribe_kwargs: Optional free-form dict of engine-specific STT
+                generation parameters, forwarded **verbatim** to the underlying
+                STT engine (only the *transcribe* path uses it; ignored for all
+                other file types). Keys already owned by ``import_file``
+                (``model``/``progress_callback``/``timestamp``/
+                ``time_granularity``/``language``/``participants``) are ignored
+                with a warning so the import stays deterministic. Any additional
+                ``**extra_transcribe_kwargs`` keyword arguments are merged into
+                this dict (so ``import_file(..., beam_size=5)`` works too).
+
+                **Whisper (``stt_binding_name="whisper"``) parameters you can pass**
+                (see ``whisper.transcribe.transcribe`` for the canonical set):
+
+                Decoding / search:
+                  - ``task`` (str): ``"transcribe"`` (default) or ``"translate"``
+                    (translate to English).
+                  - ``beam_size`` (int, default 5): beam-search width; ignored
+                    when ``temperature`` is a non-zero value.
+                  - ``best_of`` (int, default 5): candidate sampling when
+                    ``temperature > 0``.
+                  - ``patience`` (float): beam-search patience factor.
+                  - ``length_penalty`` (float): beam-search length penalty.
+                  - ``temperature`` (float | tuple[float,...]): decoding
+                    temperature, or a fallback schedule; a tuple triggers
+                    temperature fallback on failure thresholds.
+                  - ``condition_on_previous_text`` (bool, default True): feed
+                    previous transcript as prompt for context.
+                  - ``prompt`` / ``initial_prompt`` (str | int | list[int]):
+                    context prompt or tokens for the first window.
+                  - ``prefix`` (str | int | list[int]): text/token prefix for
+                    the current window only.
+                  - ``clip_timestamps`` (str | list[float]): comma-separated
+                    start,end pairs to restrict decoding windows.
+
+                Timestamps / alignment:
+                  - ``word_timestamps`` (bool, default False): enable
+                    word-level timestamp extraction (forces timestamp tokens).
+                  - ``prepend_punctuations`` / ``append_punctuations`` (str):
+                    punctuation sets used to merge words into segments.
+                  - ``without_timestamps`` (bool, default False): suppress
+                    timestamp tokens (bulk text only; overrides display).
+
+                Hallucination / quality guards:
+                  - ``compression_ratio_threshold`` (float, default 2.4): treat
+                    output as failed if gzip ratio exceeds it.
+                  - ``logprob_threshold`` (float, default -1.0): treat output as
+                    failed if average logprob is below it.
+                  - ``no_speech_threshold`` (float, default 0.6): skip segments
+                    classified as silence.
+                  - ``hallucination_silence_threshold`` (float | None): skip
+                    silent windows if a hallucination is possible.
+                  - ``suppress_tokens`` (str, e.g. ``"-1"``): comma-separated
+                    token ids to suppress.
+                  - ``suppress_blank`` (bool, default True): suppress blank
+                    output at the start of sampling.
+
+                Execution / device:
+                  - ``fp16`` (bool): force fp16 on/off (auto: CUDA→fp16).
+                  - ``device`` (str): ignored by import (server env decides);
+                    present for completeness.
+                  - ``verbose`` (bool | None): whisper logging verbosity.
+
+                Only the *transcribe* code path uses these; passing them for a
+                non-audio import is a no-op. Unknown keys are forwarded to the
+                engine as-is, so binding-specific parameters also work.
 
         Returns:
             The created (or updated) artefact record.
@@ -4389,6 +4497,9 @@ class ArtefactManager:
                 participants=participants,
                 stt_progress_callback=stt_progress_callback,
                 progress_callback=progress_callback,
+                transcribe_kwargs=dict(
+                    transcribe_kwargs or {}, **extra_transcribe_kwargs
+                ),
             )
         elif artefact_type in (ArtefactType.CODE, ArtefactType.DOCUMENT):
             try:

@@ -97,6 +97,23 @@ try:
     from fastapi import FastAPI, APIRouter, HTTPException, Header
     from pydantic import BaseModel, Field
     from ascii_colors import ASCIIColors, trace_exception
+
+    # This file is executed as a *script* (`python .../server/main.py`), so it
+    # runs as ``__main__`` with NO parent package: a relative import
+    # (``from .speaker_features import ...``) raises "attempted relative import
+    # with no known parent package". When launched as a script, Python already
+    # puts the script's own directory (``server/``) at ``sys.path[0]``, so a
+    # plain absolute import of the sibling module works. We also add it
+    # defensively in case main.py is ever imported through a loader that does
+    # not populate sys.path[0].
+    _server_dir = str(Path(__file__).resolve().parent)
+    if _server_dir not in sys.path:
+        sys.path.insert(0, _server_dir)
+    from speaker_features import (
+        compute_speaker_embedding,
+        cluster_speaker_embeddings,
+        match_clusters_to_references,
+    )
 except BaseException as _startup_error:  # noqa: BLE001 - must surface all startup failures
     print(
         "[whisper-server] FATAL: startup import failed. "
@@ -1233,6 +1250,32 @@ def ps(authorization: Optional[str] = Header(None), x_server_token: Optional[str
     } for m in state.registry.get_all_managers()]
 
 
+@router.post("/unload")
+def unload_models(authorization: Optional[str] = Header(None), x_server_token: Optional[str] = Header(None)):
+    """Unloads every resident model to free GPU/CPU memory WITHOUT killing the
+    daemon.
+
+    This is the resource-release primitive used by lollms' coordination layer: a
+    peer binding can reclaim VRAM here and the daemon stays warm (its HTTP layer
+    and already-installed torch/whisper stack remain loaded), so a subsequent
+    request only pays the model-load cost, never a full re-spawn.
+    """
+    verify_auth_token(authorization, x_server_token)
+    unloaded: List[str] = []
+    if state:
+        for manager in state.registry.get_all_managers():
+            if manager.is_loaded():
+                try:
+                    name = manager.loaded_model_name
+                    with manager.lock:
+                        manager._unload_model()
+                    if name:
+                        unloaded.append(name)
+                except Exception as exc:  # noqa: BLE001 - unload is best-effort
+                    ASCIIColors.warning(f"[unload] failed to unload model: {exc}")
+    return {"status": "ok", "unloaded": unloaded}
+
+
 @router.post("/shutdown")
 def shutdown(authorization: Optional[str] = Header(None), x_server_token: Optional[str] = Header(None)):
     verify_auth_token(authorization, x_server_token)
@@ -1381,74 +1424,28 @@ async def transcribe(
             Path(temp_file.name).unlink(missing_ok=True)
 
 
-def _extract_audio_embedding(model: Any, audio_segment: np.ndarray, device: str) -> np.ndarray:
+def _extract_audio_embedding(audio_segment: np.ndarray, sample_rate: int) -> np.ndarray:
     """
-    Extracts an acoustic speaker representation vector from an audio segment using
-    Whisper's audio encoder.
+    Extracts an L2-normalised, speaker-discriminative embedding from an audio
+    segment (MFCC statistics + spectral shape + pitch + energy dynamics).
+
+    This deliberately avoids Whisper's encoder hidden states, which encode
+    *speech content* rather than *speaker identity* and therefore mislabel
+    voices. See ``speaker_features.compute_speaker_embedding`` for details.
     """
-    try:
-        # Pad or trim to 30-second window expected by Whisper
-        padded = whisper.pad_or_trim(audio_segment)
-        mel = whisper.log_mel_spectrogram(padded, n_mels=model.dims.n_mels).unsqueeze(0).to(device)
-        with torch.no_grad():
-            encoder_output = model.encoder(mel)
-            # Pool across temporal frames to get a fixed-size acoustic vector
-            embedding = encoder_output.mean(dim=1).squeeze(0).cpu().numpy()
-            norm = np.linalg.norm(embedding)
-            if norm > 1e-8:
-                embedding = embedding / norm
-            return embedding
-    except Exception as e:
-        ASCIIColors.warning(f"Failed to extract encoder embedding: {e}")
-        # Fallback to MFCC-like spectral summary
-        spec = np.abs(np.fft.rfft(audio_segment[:16000]))
-        if len(spec) > 256:
-            spec = spec[:256]
-        norm = np.linalg.norm(spec)
-        return (spec / norm) if norm > 1e-8 else spec
+    return compute_speaker_embedding(audio_segment, sample_rate)
 
 
 def _cluster_speaker_segments(
     segment_embeddings: List[np.ndarray],
-    threshold: float = 0.55
+    threshold: float = 0.72
 ) -> List[int]:
     """
-    Clusters acoustic speaker segment embeddings based on cosine distance.
-    Returns cluster assignments [0, 1, 0, 2...] for each segment.
+    Clusters speaker segment embeddings with order-independent agglomerative
+    (average-linkage) merging. Returns cluster labels [0, 1, 0, 2...] aligned
+    with ``segment_embeddings``.
     """
-    n = len(segment_embeddings)
-    if n == 0:
-        return []
-    if n == 1:
-        return [0]
-
-    cluster_centers: List[np.ndarray] = [segment_embeddings[0]]
-    cluster_labels: List[int] = [0]
-
-    for i in range(1, n):
-        emb = segment_embeddings[i]
-        best_sim = -1.0
-        best_cluster = 0
-        for c_idx, center in enumerate(cluster_centers):
-            sim = float(np.dot(emb, center))
-            if sim > best_sim:
-                best_sim = sim
-                best_cluster = c_idx
-
-        # If similarity exceeds threshold, assign to existing cluster and update running mean
-        if best_sim >= threshold:
-            cluster_labels.append(best_cluster)
-            new_center = cluster_centers[best_cluster] + emb
-            new_norm = np.linalg.norm(new_center)
-            if new_norm > 1e-8:
-                cluster_centers[best_cluster] = new_center / new_norm
-        else:
-            # Create a new speaker cluster
-            new_cluster = len(cluster_centers)
-            cluster_centers.append(emb)
-            cluster_labels.append(new_cluster)
-
-    return cluster_labels
+    return cluster_speaker_embeddings(segment_embeddings, threshold=threshold)
 
 
 @router.post("/transcribe_diarize")
@@ -1531,7 +1528,7 @@ async def transcribe_diarize(
         full_audio = _decode_audio_with_fallback(temp_file.name)
         sr = whisper.audio.SAMPLE_RATE
 
-        # 3. Extract acoustic speaker embeddings for reference voice samples if provided
+        # 3. Extract speaker embeddings for reference voice samples if provided
         reference_embeddings: Dict[str, np.ndarray] = {}
         if request.voice_samples:
             for speaker_name, sample_b64 in request.voice_samples.items():
@@ -1548,12 +1545,13 @@ async def transcribe_diarize(
 
                     sample_audio = _decode_audio_with_fallback(sf.name)
                     if len(sample_audio) > 0:
-                        ref_emb = _extract_audio_embedding(manager.model, sample_audio, manager.device)
-                        reference_embeddings[speaker_name] = ref_emb
+                        ref_emb = _extract_audio_embedding(sample_audio, sr)
+                        if float(np.linalg.norm(ref_emb)) > 1e-8:
+                            reference_embeddings[speaker_name] = ref_emb
                 except Exception as ex:
                     ASCIIColors.warning(f"Failed to process voice sample for '{speaker_name}': {ex}")
 
-        # 4. Extract acoustic embeddings for each transcribed segment
+        # 4. Extract speaker embeddings for each transcribed segment
         segment_embeddings = []
         valid_segments = []
 
@@ -1567,7 +1565,7 @@ async def transcribe_diarize(
             start_sample = int(seg_start_s * sr)
             end_sample = min(len(full_audio), int(seg_end_s * sr))
 
-            # Need at least 0.25 seconds of audio to extract an acoustic embedding
+            # Need at least 0.25 seconds of audio to extract a stable embedding
             if end_sample - start_sample < int(0.25 * sr):
                 seg_audio = full_audio[start_sample:min(len(full_audio), start_sample + int(0.5 * sr))]
             else:
@@ -1576,7 +1574,10 @@ async def transcribe_diarize(
             if len(seg_audio) == 0:
                 continue
 
-            emb = _extract_audio_embedding(manager.model, seg_audio, manager.device)
+            emb = _extract_audio_embedding(seg_audio, sr)
+            if float(np.linalg.norm(emb)) < 1e-8:
+                # Silence/too-short: skip so it does not pollute clustering.
+                continue
             segment_embeddings.append(emb)
             valid_segments.append(seg)
 
@@ -1593,45 +1594,28 @@ async def transcribe_diarize(
                 "text": f"[{speaker}]: {text}" if text else ""
             }
 
-        # 5. Clusterize segment embeddings to identify distinct voices
-        cluster_labels = _cluster_speaker_segments(segment_embeddings, threshold=0.60)
+        # 5. Cluster segment embeddings into distinct voices
+        cluster_labels = _cluster_speaker_segments(segment_embeddings, threshold=0.72)
 
-        # 6. Map clusters to speakers (matching voice samples first, then participants in order of appearance)
+        # 6. Map clusters to names: enrolment voice samples (argmax + confidence
+        #    floor, no duplicate names), then participants in chronological
+        #    order of appearance, then generic "Speaker N".
         cluster_to_speaker: Dict[int, str] = {}
         assigned_speakers: Set[str] = set()
 
-        # If reference voice samples are provided, match each cluster center to closest sample
         if reference_embeddings:
-            # Calculate mean embedding for each cluster
-            cluster_indices: Dict[int, List[int]] = {}
-            for idx, c_lbl in enumerate(cluster_labels):
-                cluster_indices.setdefault(c_lbl, []).append(idx)
+            reference_matches = match_clusters_to_references(
+                segment_embeddings, cluster_labels, reference_embeddings,
+                confidence_floor=0.35,
+            )
+            for c_lbl, matched_name in reference_matches.items():
+                cluster_to_speaker[c_lbl] = matched_name
+                assigned_speakers.add(matched_name)
 
-            for c_lbl, indices in cluster_indices.items():
-                mean_emb = np.mean([segment_embeddings[i] for i in indices], axis=0)
-                norm = np.linalg.norm(mean_emb)
-                if norm > 1e-8:
-                    mean_emb = mean_emb / norm
-
-                best_sim = -1.0
-                best_match_speaker = None
-                for spk_name, ref_emb in reference_embeddings.items():
-                    sim = float(np.dot(mean_emb, ref_emb))
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_match_speaker = spk_name
-
-                # Match if cosine similarity is confident (>= 0.62)
-                if best_sim >= 0.62 and best_match_speaker and best_match_speaker not in assigned_speakers:
-                    cluster_to_speaker[c_lbl] = best_match_speaker
-                    assigned_speakers.add(best_match_speaker)
-
-        # Map remaining clusters to participant list in chronological order of appearance
         participants_pool = [p for p in (request.participants or []) if p not in assigned_speakers]
         participant_idx = 0
         speaker_counter = 1
 
-        # Track first appearance of each cluster
         seen_clusters: List[int] = []
         for c_lbl in cluster_labels:
             if c_lbl not in seen_clusters:
@@ -1640,14 +1624,12 @@ async def transcribe_diarize(
         for c_lbl in seen_clusters:
             if c_lbl in cluster_to_speaker:
                 continue
-
             if participant_idx < len(participants_pool):
                 chosen_name = participants_pool[participant_idx]
                 participant_idx += 1
             else:
                 chosen_name = f"Speaker {speaker_counter}"
                 speaker_counter += 1
-
             cluster_to_speaker[c_lbl] = chosen_name
             assigned_speakers.add(chosen_name)
 

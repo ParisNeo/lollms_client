@@ -18,6 +18,11 @@ from filelock import FileLock, Timeout
 from ascii_colors import ASCIIColors, trace_exception
 
 from lollms_client.lollms_tti_binding import LollmsTTIBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 
 BindingName = "DiffusersTTIBinding"
 
@@ -74,11 +79,57 @@ class DiffusersTTIBinding(LollmsTTIBinding):
 
         if self.auto_start_server:
             self.ensure_server_is_running(self.wait_for_server)
-            if self.config.get("model_name"):
-                try:
-                    self.set_settings(self.config)
-                except Exception as e:
-                    ASCIIColors.warning(f"Could not sync initial settings to server: {e}")
+            # Defer settings sync to the first generate/edit call: pushing a
+            # model_name here can trigger a server-side model LOAD at startup,
+            # which we must never do eagerly. `_settings_applied` guards a
+            # one-shot sync performed lazily on first real use.
+        self._settings_applied = False
+
+        try:
+            get_resource_manager().register("diffusers", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_port(self) -> Optional[int]:
+        return self.port
+
+    def resource_unload_endpoint(self) -> Optional[str]:
+        return "/unload_model"
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_server_running()
+        except Exception:
+            pass
+        return ResourceFootprint(device="unknown", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        """Warm-unload the resident diffusers model via ``/unload_model``."""
+        try:
+            if not self.is_server_running():
+                return False
+            resp = self._session.post(
+                f"{self.base_url}/unload_model", headers=self._get_headers(), timeout=15
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def _ensure_initial_settings(self) -> None:
+        """Applies the configured model/settings once, lazily, before first use."""
+        if getattr(self, "_settings_applied", True):
+            return
+        self._settings_applied = True
+        if self.config.get("model_name"):
+            try:
+                self.set_settings(self.config)
+            except Exception as e:
+                ASCIIColors.warning(f"Could not sync initial settings to server: {e}")
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -295,7 +346,12 @@ class DiffusersTTIBinding(LollmsTTIBinding):
         return response.json()
 
     def generate_image(self, prompt: str, negative_prompt: str = "", **kwargs) -> bytes:
+        try:
+            get_resource_manager().ensure_capacity("diffusers")
+        except Exception:
+            pass
         self.ensure_server_is_running(True)
+        self._ensure_initial_settings()
         params = kwargs.copy()
         if "model_name" not in params and self.config.get("model_name"):
             params["model_name"] = self.config["model_name"]
@@ -305,10 +361,19 @@ class DiffusersTTIBinding(LollmsTTIBinding):
             "negative_prompt": negative_prompt,
             "params": params
         })
+        try:
+            get_resource_manager().mark_used("diffusers")
+        except Exception:
+            pass
         return response.content
 
     def edit_image(self, images: Union[str, List[str]], prompt: str, **kwargs) -> bytes:
+        try:
+            get_resource_manager().ensure_capacity("diffusers")
+        except Exception:
+            pass
         self.ensure_server_is_running(True)
+        self._ensure_initial_settings()
         images_b64 = []
         if not isinstance(images, list):
             images = [images]
@@ -341,6 +406,10 @@ class DiffusersTTIBinding(LollmsTTIBinding):
             "images_b64": images_b64,
             "params": params
         })
+        try:
+            get_resource_manager().mark_used("diffusers")
+        except Exception:
+            pass
         return response.content
 
     def list_models(self) -> list:
@@ -378,15 +447,6 @@ class DiffusersTTIBinding(LollmsTTIBinding):
             return self._get_request("/ps").json()
         except Exception:
             return [{"error": "Could not connect to server to get process status."}]
-
-    # ── Resource management contract ────────────────────────────────────────
-    def is_model_loaded(self, model_name: Optional[str] = None) -> bool:
-        return self.is_server_running()
-
-    def get_loaded_models(self) -> List[str]:
-        if self.is_server_running():
-            return [self.config.get("model_name", "diffusers")]
-        return []
 
     def get_zoo(self) -> List[Dict[str, Any]]:
         return [

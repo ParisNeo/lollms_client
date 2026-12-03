@@ -14,6 +14,11 @@ except ImportError:
     sys.exit(1)
 
 from lollms_client.lollms_tts_binding import LollmsTTSBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 from ascii_colors import ASCIIColors
 
 BindingName = "FishSpeechClientBinding"
@@ -50,6 +55,29 @@ class FishSpeechClientBinding(LollmsTTSBinding):
 
         if self.auto_start_server:
             self.ensure_server_is_running()
+
+        try:
+            get_resource_manager().register("fish_speech", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_server_running()
+        except Exception:
+            pass
+        return ResourceFootprint(device="unknown", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        try:
+            return self.unload_model()
+        except Exception:
+            return False
 
     def is_server_running(self) -> bool:
         """Check if the Fish Speech server is running and responsive."""
@@ -223,6 +251,10 @@ class FishSpeechClientBinding(LollmsTTSBinding):
             reference_text: Transcript of reference audio (improves accuracy)
             **kwargs: Additional parameters (format, top_p, temperature, etc.)
         """
+        try:
+            get_resource_manager().ensure_capacity("fish_speech")
+        except Exception:
+            pass
         self.ensure_server_is_running()
         
         payload = {
@@ -257,6 +289,10 @@ class FishSpeechClientBinding(LollmsTTSBinding):
                 timeout=300
             )
             response.raise_for_status()
+            try:
+                get_resource_manager().mark_used("fish_speech")
+            except Exception:
+                pass
             return response.content
         except requests.exceptions.RequestException as e:
             ASCIIColors.error(f"Failed to communicate with Fish Speech server: {e}")

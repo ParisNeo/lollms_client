@@ -57,7 +57,7 @@ These keys are consumed by the framework itself. Do not repurpose them.
 |------------------------------|----------------------------------------------|---------|
 | `workspace_path`             | `CoreMixin.set_workspace_path()` / `__init__`| Custom agentic workspace root; presence of a custom path enables **agentic mode** (`disable_artefact_versioning=True`). Read by `_mixin_core.py`, `_mixin_utils.py`, and `clone_without_messages`. |
 | `title`                      | `UtilsMixin.auto_title()`                    | Auto-generated discussion title. |
-| `_token_cache`               | `UtilsMixin.get_context_status()`            | Per-zone token-count cache: `{zone_key: {"hash": md5(text), "tokens": n}}`. Reused until the hashed text changes. Dropped by `clone_without_messages()`. |
+| `_token_cache`               | `UtilsMixin.get_context_status()`            | Per-zone token-count cache: `{zone_key: {"hash": md5(text), "tokens": n}}`. Reused until the hashed text changes. Dropped by `clone_without_messages()`. Keyed per zone (and per `art_<title>_v<n>` for artefacts). Personality overlay zones (`personality_system_prompt` / `personality_skills` / `personality_tools`) are **never** written here — they are computed per-call and folded in read-only. |
 | `last_synopsis_fingerprint`  | `UtilsMixin.summarize_and_prune()`           | SHA-256 fingerprint of the branch; prevents regenerating an identical pruning synopsis. |
 
 ### 2.3 Helper Interactions
@@ -69,9 +69,26 @@ These keys are consumed by the framework itself. Do not repurpose them.
   `"discussion_metadata"` key of the JSON payload.
 - **`import_from_json_str()`** accepts that same payload and passes it straight into
   `create_new(..., discussion_metadata=...)`, so a JSON round-trip preserves all metadata.
-- **`get_context_status()`** uses `_token_cache` to avoid re-tokenizing unchanged zones
-  on every status call; when it writes back a refreshed cache it sets
-  `self.metadata = meta` then `touch()` + `commit()`.
+- **`get_context_status(branch_tip_id=None, model=None)`** uses `_token_cache` to avoid
+  re-tokenizing unchanged zones on every status call; when it writes back a refreshed
+  cache it sets `self.metadata = meta` then `touch()` + `commit()`.
+- **`get_context_status()`** also resolves the model context window via
+  `_resolve_max_context_size(model_profile_name=model)`. When `model` is `None` (active
+  model), the resolved window is cached onto `discussion.max_context_size`; when `model`
+  is an explicit profile alias / raw model name, that window is resolved for the override
+  **without** mutating `max_context_size`. The method returns a top-level `breakdown`
+  dict (system_prompt / skills / tools / files / workspace_tree / images / history /
+  memory / data_zones) in addition to the additive `zones` map.
+- **`get_context_status(..., personality=...)`** (optional) projects the prompt that
+  `chat()` would assemble for a given persona, so a *fresh* discussion reports its real
+  composition instead of an empty system zone. It overlays three read-only sub-zones —
+  `personality_system_prompt`, `personality_skills`, `personality_tools` — sourced from
+  `personality.system_prompt`, `personality.skills_manager.build_context()`, and
+  `personality.tool_specs()` respectively. These overlays are computed directly and are
+  **never** persisted to `_token_cache` (the cache holds only the discussion's own
+  zones); their tokens are folded into `breakdown["system_prompt"]` / `["skills"]` /
+  `["tools"]` and into the `system_context` zone total. A personality never changes
+  `max_context_size` — only `model=` does.
 
 ---
 

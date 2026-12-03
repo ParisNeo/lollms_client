@@ -45,6 +45,11 @@ from urllib3.util import Retry
 _ORIGINAL_REQUESTS_GET = requests.get
 _ORIGINAL_REQUESTS_POST = requests.post
 from lollms_client.lollms_stt_binding import LollmsSTTBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 
 BindingName = "WhisperSTTBinding"
 
@@ -466,6 +471,69 @@ class WhisperSTTBinding(LollmsSTTBinding):
             # transcribe_* call transparently waits for the daemon (or re-raises the
             # startup error) via ensure_server_is_running(wait=True).
             self._kick_background_start()
+
+        # 🤝 Register with the process-wide resource coordinator so peers (and
+        # the STT binding itself, before loading) can reclaim this daemon's VRAM
+        # by unloading its models when a higher-priority modality needs room.
+        try:
+            get_resource_manager().register("whisper", self)
+        except Exception:  # coordination is best-effort; never block init
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        """STT is a normal-tier modality (below the critical LLM)."""
+        return PRIORITY_NORMAL
+
+    def resource_port(self) -> Optional[int]:
+        """Exposes the daemon port so peers can evict us cross-process."""
+        return self.port
+
+    def resource_unload_endpoint(self) -> Optional[str]:
+        """Warm-unload endpoint (keeps the HTTP layer + torch stack resident)."""
+        return "/unload"
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        """Reports whether a model is resident and on which device.
+
+        Whisper models live in the daemon subprocess, so we cannot read their
+        byte size in-process; ``loaded`` is derived from the daemon's ``/ps``.
+        """
+        loaded = False
+        device = "unknown"
+        try:
+            if self.is_server_running():
+                for entry in self.ps():
+                    if isinstance(entry, dict) and entry.get("is_loaded"):
+                        loaded = True
+                        device = str(entry.get("device", "unknown"))
+                        break
+        except Exception:
+            pass
+        return ResourceFootprint(device=device, estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        """Unloads the daemon's resident models to free VRAM/RAM.
+
+        Calls the daemon's ``/unload`` endpoint (which keeps the HTTP layer and
+        installed torch/whisper stack warm). Returns True when a model was
+        actually unloaded.
+        """
+        try:
+            if not self.is_server_running():
+                return False
+            resp = self._session.post(
+                f"{self.base_url}/unload",
+                headers=self._get_headers(),
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return False
+            data = resp.json() if callable(getattr(resp, "json", None)) else {}
+            unloaded = data.get("unloaded") if isinstance(data, dict) else None
+            return bool(unloaded)
+        except Exception:
+            return False
 
     @staticmethod
     def _is_real_binary(path: Optional[str]) -> bool:
@@ -1820,6 +1888,13 @@ class WhisperSTTBinding(LollmsSTTBinding):
         Returns:
             The transcript formatted according to ``timestamp``.
         """
+        # Ask the resource coordinator to make room before the daemon loads a
+        # model: idle lower/equal-priority holders (e.g. a TTS voice) may be
+        # reclaimed, but the critical LLM is never touched here.
+        try:
+            get_resource_manager().ensure_capacity("whisper")
+        except Exception:
+            pass
         self.ensure_server_is_running(wait=True)
 
         segments = self._transcribe_audio_segments(
@@ -1832,6 +1907,10 @@ class WhisperSTTBinding(LollmsSTTBinding):
             filename=kwargs.get("filename"),
             progress_callback=progress_callback,
         )
+        try:
+            get_resource_manager().mark_used("whisper")
+        except Exception:
+            pass
         return compose_transcript(
             segments,
             timestamp=timestamp,
@@ -1862,6 +1941,11 @@ class WhisperSTTBinding(LollmsSTTBinding):
         Returns:
             List[Dict[str, Any]]: List of dialogue turns with 'speaker', 'start', 'end', and 'text'.
         """
+        # Reclaim idle spot from lower-priority modalities before loading a model.
+        try:
+            get_resource_manager().ensure_capacity("whisper")
+        except Exception:
+            pass
         self.ensure_server_is_running(wait=True)
         self._emit_progress(progress_callback, 0.0, "Loading audio for diarization...")
 
@@ -1906,6 +1990,10 @@ class WhisperSTTBinding(LollmsSTTBinding):
         response = self._post_json_request("/transcribe_diarize", data=payload)
         res_json = response.json()
         turns = res_json.get("turns", [])
+        try:
+            get_resource_manager().mark_used("whisper")
+        except Exception:
+            pass
         self._emit_progress(progress_callback, 1.0, "Done.")
         return turns
 

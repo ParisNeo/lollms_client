@@ -10,7 +10,9 @@ This document explains how to read the **token cost of every part of a discussio
 ```python
 status = discussion.get_context_status()          # active branch
 status = discussion.get_context_status(branch_tip_id="msg-id")  # a specific branch
+status = discussion.get_context_status(model="my-big-profile")   # a specific model profile
 ```
+
 
 `get_context_status()` is a synchronous method on the discussion object. It returns a **plain `dict`** that is safe to serialize, log, or display in a UI. It never raises for missing content — empty zones are simply omitted.
 
@@ -23,8 +25,11 @@ status = discussion.get_context_status(branch_tip_id="msg-id")  # a specific bra
     "percent":        51.39,      # current_tokens / max_tokens * 100 (2 decimals)
     "zones":          { ... },    # detailed per-zone breakdown (see §2)
     "images":         { ... },    # additive image summary (see §4)
+    "model":          "my-model", # model/profile the window was resolved against (None = active)
+    "breakdown":      { ... },    # consolidated human-facing token attribution (see §8)
 }
 ```
+
 
 > **Convention:** `current_tokens` is always the arithmetic sum of `z["tokens"]` across `status["zones"].values()`. If you need a number to compare against the model's context window, use `current_tokens`, never reassemble zones yourself.
 
@@ -260,6 +265,74 @@ s["zones"].get("artefacts", {})                  # active artefacts
 s["zones"].get("discussion_images", {})          # pinned images
 s["images"]["total_image_tokens"]                # flat image summary
 ```
+
+---
+
+## 8. Model Override & Consolidated Category Breakdown
+
+### 8.1 Overriding the model: the `model=` parameter
+
+`get_context_status()` accepts an optional `model` argument so you can audit a
+discussion against a **different** model/profile than the active one — without
+switching the live model:
+
+```python
+# Audit against a named model profile:
+status = discussion.get_context_status(model="my-big-profile")
+
+# Or against a raw model name understood by the binding:
+status = discussion.get_context_status(model="gpt-4o")
+```
+
+`model` may be either a **model-profile alias** declared in
+`lollmsClient.llm_model_profiles_registry` or a **raw model name**. The alias is
+resolved to its `model_name` (or its `forced_context_size`, if the profile pins
+one) before the window is probed. When `model` is omitted, the active model is
+used and its resolved window is cached onto `discussion.max_context_size`; an
+explicit `model` override **never** mutates that active-model cache.
+
+The resolved value is echoed back in the top-level `"model"` key, and the
+context window used for `max_tokens` / `percent` reflects the requested model.
+
+**Resolution order** (`_resolve_max_context_size`, first positive value wins):
+
+1. A model profile's declared **`forced_context_size`** (when `model=` is supplied).
+2. The host-provided **`discussion.max_context_size`** (active model only).
+3. The binding's **`get_ctx_size(model_name)`** / `_get_ctx_size(model_name)` probe.
+4. **`lollmsClient.default_ctx_size`**.
+5. A conservative **`8192`** fallback.
+
+This means the real context window is reported **even before the first
+generation has run** — no manual priming of `max_context_size` is required.
+
+### 8.2 `breakdown` — consolidated token attribution
+
+While `zones` exposes the raw internal composition, the top-level **`breakdown`**
+dict attributes tokens to the human-facing categories a UI cares about. All
+values are integers (tokens):
+
+| Category | What it counts |
+|---|---|
+| `system_prompt` | The base system prompt / persona instructions. |
+| `skills` | Active artefacts of type `skill`. |
+| `tools` | Active artefacts of type `tool`. |
+| `files` | Every other active artefact type (file, code, document, note, image, presentation, …). |
+| `workspace_tree` | The workspace directory-tree listing portion of the system context. |
+| `images` | Discussion-level images + per-message active image tokens. |
+| `history` | Text tokens of all messages along the active branch. |
+| `memory` | Memory + working memory + deep memory + pruning summary blocks. |
+| `data_zones` | `user_data_zone` + `discussion_data_zone` + `personality_data_zone` + `scratchpad`. |
+
+```python
+status = discussion.get_context_status()
+bd = status["breakdown"]
+print(f"system={bd['system_prompt']}  skills={bd['skills']}  tools={bd['tools']}")
+print(f"files={bd['files']}  tree={bd['workspace_tree']}  images={bd['images']}")
+print(f"history={bd['history']}  memory={bd['memory']}  zones={bd['data_zones']}")
+```
+
+> The categories are exhaustive relative to the reported zones: their sum tracks
+> the total token usage minus the small per-message role-header overhead.
 
 ---
 

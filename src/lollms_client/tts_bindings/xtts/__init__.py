@@ -1,3 +1,4 @@
+
 import os
 import sys
 import time
@@ -13,6 +14,11 @@ from urllib3.util import Retry
 from ascii_colors import ASCIIColors
 
 from lollms_client.lollms_tts_binding import LollmsTTSBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 
 BindingName = "XTTSClientBinding"
 
@@ -70,6 +76,32 @@ class XTTSClientBinding(LollmsTTSBinding):
 
         if self.auto_start_server:
             self.ensure_server_is_running(self.wait_for_server)
+
+        try:
+            get_resource_manager().register("xtts", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_port(self) -> Optional[int]:
+        return self.port
+
+    def resource_unload_endpoint(self) -> Optional[str]:
+        return "/shutdown"
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_server_running()
+        except Exception:
+            pass
+        return ResourceFootprint(device="unknown", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        return self.shutdown_server()
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -205,11 +237,19 @@ class XTTSClientBinding(LollmsTTSBinding):
             return False
 
     def generate_audio(self, text: str, voice: Optional[str] = None, language: str = "en", **kwargs) -> bytes:
+        try:
+            get_resource_manager().ensure_capacity("xtts")
+        except Exception:
+            pass
         self.ensure_server_is_running(True)
         payload = {"text": text, "voice": voice, "language": language}
         payload.update(kwargs)
         response = self._session.post(f"{self.base_url}/generate_audio", json=payload, headers=self._get_headers(), timeout=300)
         response.raise_for_status()
+        try:
+            get_resource_manager().mark_used("xtts")
+        except Exception:
+            pass
         return response.content
 
     def list_voices(self, **kwargs) -> List[str]:
@@ -262,5 +302,5 @@ class XTTSClientBinding(LollmsTTSBinding):
     def get_zoo(self) -> List[Dict[str, Any]]:
         return [{"name": "xtts_v2", "description": "Coqui XTTS v2 multilingual TTS", "size": "~2GB", "type": "pytorch", "link": "tts_models/multilingual/multi-dataset/xtts_v2"}]
 
-    def download_from_zoo(self, index: int, progress_callback: Optional[Callable[[dict], None]] = None) -> dict:
+    def download_from_zoo(self, index: int, progress_callback: Optional[Any] = None) -> dict:
         return {"status": True, "message": "XTTS v2 model is downloaded automatically on first use."}

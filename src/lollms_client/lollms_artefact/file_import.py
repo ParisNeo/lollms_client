@@ -907,6 +907,9 @@ class FileImportMixin:
         diarize: bool = False,
         participants: Optional[List[str]] = None,
         stt_progress_callback: Optional[Any] = None,
+        progress_callback: Optional[Any] = None,
+        transcribe_kwargs: Optional[Dict[str, Any]] = None,
+        **extra_transcribe_kwargs: Any,
     ) -> Dict[str, Any]:
         """Import a file, forwarding optional audio-transcription options.
 
@@ -914,6 +917,30 @@ class FileImportMixin:
         files can be transcribed by passing ``transcribe_audio=True`` (default)
         plus the output-shaping options documented on
         :meth:`ArtefactManager.import_file`.
+
+        In addition to the dedicated ``stt_*`` / ``timestamp`` / ``diarize``
+        named arguments, this facade accepts an arbitrary ``transcribe_kwargs``
+        dict (or ``**extra_transcribe_kwargs`` keyword spread) of engine-specific
+        generation parameters, forwarded verbatim to the STT engine. The full
+        list of Whisper parameters accepted via ``transcribe_kwargs`` — including
+        ``beam_size``, ``temperature``, ``word_timestamps``, ``initial_prompt``,
+        ``condition_on_previous_text``, ``compression_ratio_threshold``,
+        ``logprob_threshold``, ``no_speech_threshold``, ``patience``,
+        ``length_penalty``, ``suppress_tokens``, ``task``, ``fp16``, ``device``,
+        ``without_timestamps``, ``prompt``, ``clip_timestamps``,
+        ``hallucination_silence_threshold``, ``prepend_punctuations`` and
+        ``append_punctuations`` — is documented on
+        :meth:`ArtefactManager.import_file`.
+
+        Args:
+            transcribe_kwargs: Optional dict of engine-specific STT parameters
+                (merged with ``**extra_transcribe_kwargs``). Framework-owned
+                keys (``model``/``progress_callback``/``timestamp``/
+                ``time_granularity``/``language``/``participants``) are ignored
+                with a warning so the import stays deterministic.
+            **extra_transcribe_kwargs: Additional engine-specific STT parameters
+                merged into ``transcribe_kwargs`` (e.g.
+                ``import_file("a.mp3", beam_size=5, word_timestamps=True)``).
         """
         if not file_path:
             raise ValueError("file_path is required.")
@@ -921,6 +948,10 @@ class FileImportMixin:
             p = Path(file_path)
             if not p.exists():
                 raise FileNotFoundError(f"File not found: {file_path}")
+        merged_kwargs: Dict[str, Any] = dict(transcribe_kwargs or {})
+        # ``**extra_transcribe_kwargs`` wins over conflicting ``transcribe_kwargs``
+        # keys so an explicit keyword call-site override is always honored.
+        merged_kwargs.update(extra_transcribe_kwargs)
         return self.artefact_manager.import_file(
             file_path=file_path,
             title=title,
@@ -936,6 +967,8 @@ class FileImportMixin:
             diarize=diarize,
             participants=participants,
             stt_progress_callback=stt_progress_callback,
+            progress_callback=progress_callback,
+            transcribe_kwargs=merged_kwargs,
         )
 
     def import_file(

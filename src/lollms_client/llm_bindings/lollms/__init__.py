@@ -502,7 +502,13 @@ class LollmsBinding(LollmsLLMBinding):
         self.open_ai_host_address = f"{self.base_address}/v1"
         self.lollms_host_address = f"{self.base_address}/lollms/v1"
 
-        self.service_key = kwargs.get("service_key") or os.getenv("LOLLMS_API_KEY")
+        # Resolve the API key EARLY and unconditionally so no downstream call
+        # (_init_client, _lollms_headers, _ensure_client) can ever raise
+        # ``AttributeError: 'LollmsBinding' object has no attribute
+        # 'service_key'`` on partially-initialised or freshly re-created
+        # instances. An empty string is normalized to ``None`` so
+        # ``self.service_key or "nokey"`` behaves correctly.
+        self.service_key = kwargs.get("service_key") or os.getenv("LOLLMS_API_KEY") or None
 
         raw_verify_ssl = kwargs.get("verify_ssl_certificate", True)
         if isinstance(raw_verify_ssl, str):
@@ -591,8 +597,12 @@ class LollmsBinding(LollmsLLMBinding):
             pass
         verify = getattr(self, "_verify_obj", True)
         self._http_client = httpx.Client(verify=verify, timeout=300.0)
+        # Defensive: never assume ``service_key`` exists. A partially built
+        # instance (or a subclass that calls ``_ensure_client`` before
+        # ``__init__`` finishes) must still be able to client-init rather
+        # than crash on a missing attribute.
         self.client = openai.OpenAI(
-            api_key=self.service_key or "nokey",
+            api_key=getattr(self, "service_key", None) or "nokey",
             base_url=self.open_ai_host_address,
             http_client=self._http_client,
         )
@@ -624,8 +634,9 @@ class LollmsBinding(LollmsLLMBinding):
 
     def _lollms_headers(self) -> dict:
         headers = {"Accept": "application/json"}
-        if self.service_key:
-            headers["Authorization"] = f"Bearer {self.service_key}"
+        service_key = getattr(self, "service_key", None)
+        if service_key:
+            headers["Authorization"] = f"Bearer {service_key}"
         return headers
 
     def _lollms_get(self, path: str, timeout: int = 10) -> dict:

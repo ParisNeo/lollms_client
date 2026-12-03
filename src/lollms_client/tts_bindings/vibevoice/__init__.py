@@ -14,6 +14,11 @@ except ImportError:
     sys.exit(1)
 
 from lollms_client.lollms_tts_binding import LollmsTTSBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 from ascii_colors import ASCIIColors
 
 BindingName = "VibeVoiceBinding"
@@ -37,6 +42,29 @@ class VibeVoiceBinding(LollmsTTSBinding):
 
         if self.auto_start_server:
             self.ensure_server_is_running()
+
+        try:
+            get_resource_manager().register("vibevoice", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_server_running()
+        except Exception:
+            pass
+        return ResourceFootprint(device="unknown", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        try:
+            return self.unload_model()
+        except Exception:
+            return False
 
     def is_server_running(self) -> bool:
         """Checks if the server is already running and responsive."""
@@ -135,12 +163,21 @@ class VibeVoiceBinding(LollmsTTSBinding):
 
     def generate_audio(self, text: str, voice: Optional[str] = None, **kwargs) -> bytes:
         """Standard TTS generation."""
+        try:
+            get_resource_manager().ensure_capacity("vibevoice")
+        except Exception:
+            pass
+        self.ensure_server_is_running()
         payload = {"text": text, "voice": voice}
         payload.update(kwargs)
         
         try:
             response = requests.post(f"{self.base_url}/generate_audio", json=payload, timeout=60)
             response.raise_for_status()
+            try:
+                get_resource_manager().mark_used("vibevoice")
+            except Exception:
+                pass
             return response.content
         except requests.exceptions.RequestException as e:
             ASCIIColors.error(f"VibeVoice generation error: {e}")

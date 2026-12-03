@@ -290,6 +290,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-03 10:25]
+
+- refactor: enhance token reporting and update binding implementations
+
 ## [2026-12-01 14:50]
 
 - refactor: improve lcp tool handling, update documentation, and remove debug script

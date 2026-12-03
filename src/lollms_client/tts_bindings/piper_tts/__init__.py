@@ -17,6 +17,11 @@ import pipmaster as pm
 from ascii_colors import ASCIIColors
 
 from lollms_client.lollms_tts_binding import LollmsTTSBinding
+from lollms_client.lollms_resource_manager import (
+    get_resource_manager,
+    ResourceFootprint,
+    PRIORITY_NORMAL,
+)
 
 BindingName = "PiperClientBinding"
 
@@ -59,6 +64,32 @@ class PiperClientBinding(LollmsTTSBinding):
         self.server_process = None
         if self.auto_start_server:
             self.ensure_server_is_running(self.wait_for_server)
+
+        try:
+            get_resource_manager().register("piper_tts", self)
+        except Exception:
+            pass
+
+    # ── Resource coordination contract ───────────────────────────────────────
+    def resource_priority(self) -> int:
+        return PRIORITY_NORMAL
+
+    def resource_port(self) -> Optional[int]:
+        return self.port
+
+    def resource_unload_endpoint(self) -> Optional[str]:
+        return "/shutdown"
+
+    def resource_footprint(self) -> "ResourceFootprint":
+        loaded = False
+        try:
+            loaded = self.is_server_running()
+        except Exception:
+            pass
+        return ResourceFootprint(device="cpu", estimated_bytes=0, loaded=loaded)
+
+    def release_resources(self) -> bool:
+        return self.shutdown_server()
 
     def _get_headers(self) -> Dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -181,10 +212,18 @@ class PiperClientBinding(LollmsTTSBinding):
             return False
 
     def generate_audio(self, text: str, voice: Optional[str] = None, **kwargs) -> bytes:
+        try:
+            get_resource_manager().ensure_capacity("piper_tts")
+        except Exception:
+            pass
         self.ensure_server_is_running(True)
         payload = {"text": text, "voice": voice, **kwargs}
         response = self._session.post(f"{self.base_url}/generate_audio", json=payload, headers=self._get_headers(), timeout=120)
         response.raise_for_status()
+        try:
+            get_resource_manager().mark_used("piper_tts")
+        except Exception:
+            pass
         return response.content
 
     def list_voices(self, **kwargs) -> List[str]:

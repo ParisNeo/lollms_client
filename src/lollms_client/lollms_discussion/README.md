@@ -2,7 +2,6 @@
 
 This module implements the **Sovereign Discussion Session**, a stateful, thread-safe conversational engine that bridges the gap between transient LLM tokens and permanent, versioned knowledge storage.
 
----
 
 ## ⏱️ Discussion Timestamps & Metadata
 
@@ -123,11 +122,49 @@ It is composed of ten orthogonal mixins:
 
 ### 🏛️ Context Zone Token Breakdown
 
-Calling `discussion.get_context_status(branch_tip_id=None)` evaluates all active context zones and returns a structured breakdown:
+Calling `discussion.get_context_status(branch_tip_id=None, model=None, personality=None)` evaluates all active context zones and returns a structured breakdown:
 
 ```python
+# Audit the active model (context window auto-resolved, even before the first generation)
 status = discussion.get_context_status()
+
+# Preview usage against ANOTHER model profile WITHOUT switching the active model
+status = discussion.get_context_status(model="qwen-128k")
+
+# Audit a FRESH discussion as it would be run WITH a personality
+status = discussion.get_context_status(personality=my_personality)
 ```
+
+The optional **`model`** parameter accepts either a model-profile alias (declared in
+`LollmsClient.llm_model_profiles_registry`) or a raw model name. When supplied, the
+context window used for `max_tokens` / `percent` is resolved for THAT model, and the
+resolved model identifier is echoed back as `result["model"]`. A profile's
+`forced_context_size` (if declared) always wins. The active model resolution is
+cached onto `discussion.max_context_size`; an explicit `model` override never mutates
+that cache.
+
+The optional **`personality`** parameter accepts an `LollmsPersonality` (or any object
+exposing the same interface). In a **fresh discussion** — one with no messages yet — the
+persisted zones are almost empty, so a naive audit reports a near-empty system zone even
+though `chat()` would assemble a substantial prompt from the active persona. Passing
+`personality=` makes the report **mirror what `chat()` will actually send** for that
+persona by overlaying three read-only blocks onto the system context:
+
+| Overlay zone | Source | What it reports |
+| :--- | :--- | :--- |
+| `personality_system_prompt` | `personality.system_prompt` | The base persona instructions (`chat()` seeds `sys_prompt` with this). |
+| `personality_skills` | `personality.skills_manager.build_context()` | The progressive skill-enhancement block (visible / loadable / searchable tiers). |
+| `personality_tools` | `personality.tool_specs()` → `_build_tool_prompt(...)` | The tool-registry grammar block for the persona's handbag / allowlisted tools. |
+
+These overlays are **per-call projections**: they are computed directly and are **never
+written into the persisted `_token_cache`**, so auditing with a personality never pollutes
+the cache for the discussion's own zones. When the discussion already has an explicit
+`system_prompt`, that discussion prompt wins (matching `chat()`'s preference) and the
+persona's base prompt is reported under its own `personality_system_prompt` sub-key
+without being double-counted in `breakdown["system_prompt"]`. Personality skill/tool
+tokens are folded into `breakdown["skills"]` / `breakdown["tools"]` and into the
+`system_context` zone total, and the embedded profile identifiers are reflected in
+`result["model"]` only via `model=` (a personality does not change the model window).
 
 #### JSON Output Schema
 ```json
@@ -135,6 +172,18 @@ status = discussion.get_context_status()
   "max_tokens": 8192,
   "current_tokens": 2450,
   "percent": 29.91,
+  "model": "my-active-model",
+  "breakdown": {
+    "system_prompt": 350,
+    "skills": 120,
+    "tools": 180,
+    "images": 400,
+    "workspace_tree": 90,
+    "files": 450,
+    "history": 850,
+    "memory": 240,
+    "data_zones": 230
+  },
   "zones": {
     "system_context": {
       "tokens": 1200,
@@ -153,7 +202,10 @@ status = discussion.get_context_status()
             "code": { "tokens": 300, "count": 1 },
             "document": { "tokens": 150, "count": 1 }
           }
-        }
+        },
+        "personality_system_prompt": { "tokens": 420 },
+        "personality_skills": { "tokens": 260 },
+        "personality_tools": { "tokens": 310 }
       }
     },
     "message_history": {
@@ -194,20 +246,91 @@ status = discussion.get_context_status()
 
 ---
 
-### 📏 Model Context Size Resolution (`get_ctx_size`)
+### 🗂️ Consolidated Category Breakdown (`breakdown`)
 
-`get_context_status()` automatically computes the fill percentage against the active model's maximum context size:
+While `zones` exposes the raw internal composition, the top-level **`breakdown`** dict
+attributes every token to the human-facing categories a UI cares about. All values are
+integers (tokens):
+
+| Category | What it counts |
+| :--- | :--- |
+| **`system_prompt`** | The base system prompt / persona instructions (`self._system_prompt`). |
+| **`skills`** | Active artefacts of type `ArtefactType.SKILL`. |
+| **`tools`** | Active artefacts of type `ArtefactType.TOOL`. |
+| **`files`** | Every other active artefact type (file, code, document, note, image, presentation, …). |
+| **`workspace_tree`** | The workspace directory-tree listing (filesystem map) portion of the system context. |
+| **`images`** | Discussion-level images + per-message active image tokens (`count_image_tokens`). |
+| **`history`** | Text tokens of all messages along the active branch. |
+| **`memory`** | Memory + working memory + deep memory + pruning summary blocks. |
+| **`data_zones`** | `user_data_zone` + `discussion_data_zone` + `personality_data_zone` + `scratchpad`. |
+
+> The categories are exhaustive relative to the reported zones: their sum tracks the
+> total token usage minus the small per-message role-header overhead.
+>
+> When `personality=` is supplied, `breakdown["system_prompt"]` / `breakdown["skills"]` /
+> `breakdown["tools"]` include the persona's read-only overlay tokens, so the categories
+> stay exhaustive for the projected prompt.
+
+---
+
+### 🧑‍🎤 Auditing a Fresh Discussion With a Personality
+
+A brand-new discussion has no messages, no artefacts, and no data zones — so calling
+`get_context_status()` on it reports a near-empty system context, even though the very
+first `chat()` call would send the personality's full system prompt, skills catalogue, and
+tool grammar. Pass `personality=` to get an accurate projection **before** the first turn:
 
 ```python
-# 1. Retrieve the model's maximum context size directly from the binding
-model_ctx_size = discussion.lollmsClient.get_ctx_size()
+from lollms_client.lollms_personality import LollmsPersonality
 
-# 2. Assign to discussion (or let it fall back to default)
-discussion.max_context_size = model_ctx_size or 8192
+personality = LollmsPersonality.from_handbag(path="my_agent_handbag", lollms_client=client)
+discussion = LollmsDiscussion.create_new(lollms_client=client, db_manager=db_manager)
 
-# 3. Retrieve status
+# Fresh discussion — nothing sent yet.
+plain = discussion.get_context_status()
+print("Plain :", plain["current_tokens"], "tokens")   # ~0 (empty system zone)
+
+# Projection of the FIRST turn, with the persona assembled exactly as chat() would.
+proj = discussion.get_context_status(personality=personality)
+print("Projected:", proj["current_tokens"], "tokens")  # real system prompt + skills + tools
+
+print("Base persona prompt:", proj["zones"]["system_context"]["breakdown"].get("personality_system_prompt"))
+print("Skills block       :", proj["zones"]["system_context"]["breakdown"].get("personality_skills"))
+print("Tools grammar      :", proj["zones"]["system_context"]["breakdown"].get("personality_tools"))
+```
+
+The projection is intentionally **stateless**: it reads the personality's live
+`system_prompt`, `skills_manager`, and `tool_specs()` at call time but writes nothing back.
+This makes it safe to call on every UI repaint (e.g. to show a live context-composition bar
+in a fresh session) without perturbing the discussion's token cache or its persisted state.
+If the persona changes (skills imported, tools refreshed via
+`personality.refresh_tools_and_skills()`), simply call `get_context_status(personality=...)`
+again to reflect the new composition.
+
+---
+
+### 📏 Model Context Size Resolution (`_resolve_max_context_size`)
+
+`get_context_status()` automatically resolves the model's real context window — even
+**before the first generation has run** — instead of blindly falling back to `8192`.
+The resolution order (first positive value wins) is:
+
+1. A model profile's declared **`forced_context_size`** (when `model=` is supplied).
+2. The host-provided **`discussion.max_context_size`** (active model only).
+3. The binding's **`get_ctx_size(model_name)`** / `_get_ctx_size(model_name)` probe.
+4. **`lollmsClient.default_ctx_size`**.
+5. A conservative **`8192`** fallback.
+
+You no longer need to prime `max_context_size` manually; the active model's window is
+resolved and cached automatically:
+
+```python
+# Active model — window auto-resolved and cached on the discussion
 status = discussion.get_context_status()
 print(f"Used {status['current_tokens']} of {status['max_tokens']} tokens ({status['percent']}%)")
+
+# A specific model profile — window resolved for THAT profile, active model untouched
+preview = discussion.get_context_status(model="some-profile-name")
 ```
 
 ---
@@ -218,7 +341,8 @@ Multimodal inputs are accounted for in both message history and discussion-level
 * `lollmsClient.count_image_tokens(image_data)`:
   * **Native Vision Models**: Calculates the vision-token footprint (fixed grid or patch-based computation depending on model resolution).
   * **VLM Combo / Descriptors**: Calculates the token cost of generated image captions or OCR text payloads.
-* Reported under `message_history.breakdown.image_tokens` and `discussion_images.tokens`.
+* Reported under `message_history.breakdown.image_tokens`, `discussion_images.tokens`,
+  and aggregated into the top-level `breakdown["images"]` / `result["images"]` summary.
 
 ---
 

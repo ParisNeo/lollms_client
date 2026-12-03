@@ -11717,16 +11717,15 @@ class ChatMixin:
                     _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="done")
                     break
                 # ── 🛡️ EMPTY-ROUND RECOVERY (MIMICRY OR TOOLS-PRESENT) ──
-                # Two recoverable classes share this retry path (2-attempt cap):
-                #  1. Mimicry risk: the previous assistant round was artifact-only
-                #     or empty — the model imitates that empty-prose shape.
-                #  2. Tools-present: an empty round with mounted tools is almost
-                #     always a generation fluke; a corrective nudge usually fixes it.
-                # Non-recoverable empties (no tools, prose-previous round) keep the
-                # legacy warn+break behavior.
+                # A single mimicry-risk class uses this retry path (2-attempt cap):
+                # the previous assistant round was artifact-only or empty — the
+                # model imitates that empty-prose shape, so a corrective nudge
+                # usually fixes it. A lone empty round on a FRESH turn (no prior
+                # assistant round) is NOT a mimicry risk and breaks immediately,
+                # even when tools are mounted (legacy warn+break behavior).
                 _mimicry_risk = self._previous_round_was_artifact_only_or_empty(virtual_history)
                 _tools_present = bool(active_tools)
-                if (_mimicry_risk or _tools_present) and self._mimicry_attempt_counts[1] < 2:
+                if _mimicry_risk and self._mimicry_attempt_counts[1] < 2:
                     _tool_context = None
                     if _tools_present:
                         _sample_names = ", ".join(list(active_tools.keys())[:3])
@@ -14187,6 +14186,7 @@ class ChatMixin:
                     break
 
                 _dbg("[ChatMixin] Text-only round without <done/>. Continuing loop until explicit termination.")
+                _dbg(f"[LOLLMS_DEBUG] prose-only-no-done path: native_tools_enabled={native_tools_enabled} round_count={round_count} tool_calls_this_turn={bool(tool_calls_this_turn)} completed_actions={bool(getattr(ss,'completed_actions',[]))} action_dispatched={ss.was_action_dispatched()}")
                 noncompliance_streak += 1
 
                 # ── 🔁 FIRST-REPETITION REWIND MARKER ──

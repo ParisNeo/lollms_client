@@ -150,23 +150,112 @@ print(compose_transcript(segments, timestamp=True, diarize=True))
 
 ## Diarization
 
+Diarization answers **"who spoke when"**. The engine segments the audio by
+voice, clusters the segments into distinct speakers, and returns an ordered list
+of turns. Two naming strategies are supported, and they can be combined:
+
+1. **`voice_samples` — reference enrollment (recommended).** You give the engine
+   a short clip of each known person; every cluster is matched **by voice
+   similarity**, so a label like `"Alex"` follows the *actual person*, regardless
+   of who speaks first.
+2. **`participants` — positional fallback.** A plain list of names assigned to
+   clusters *in order of appearance*. Cheap, but brittle if the speaking order is
+   unknown (the first voice heard becomes `participants[0]`).
+
+Any cluster that neither strategy names falls back to `"Speaker 1"`,
+`"Speaker 2"`, … in order of appearance.
+
 ```python
 turns = stt.transcribe_audio_with_diarization(
     "interview.wav",
-    participants=["Alice", "Bob"],        # names in order of appearance
-    voice_samples={"Alice": "alice_10s.wav"},  # optional biometric matching
+    participants=["Alice", "Bob"],        # positional fallback
+    voice_samples={                        # biometric reference matching
+        "Alex": "references/alex_10s.wav",
+        "Dana": "references/dana_8s.m4a",
+    },
 )
-# -> [{"speaker": "Alice", "start": 0.0, "end": 4.5, "text": "..."}, ...]
+# -> [{"speaker": "Alex", "start": 0.0, "end": 4.5, "text": "..."},
+#     {"speaker": "Dana", "start": 4.6, "end": 9.1, "text": "..."}, ...]
 
 rendered = stt.transcribe_diarized_text(
     "interview.wav",
-    participants=["Alice", "Bob"],
+    voice_samples={"Alex": "references/alex_10s.wav"},
     timestamp=True,
 )
 ```
 
-Bindings without native diarization still support `transcribe_diarized_text`
-through the base fallback (single speaker wrapping `transcribe_audio`).
+### Naming Priority
+
+When both `voice_samples` and `participants` are supplied, matching runs in this
+order for each detected cluster:
+
+1. **Voice-sample match** — the cluster's mean embedding is compared (cosine
+   similarity) against every reference; the best match above the confidence
+   floor wins. A reference name is assigned to **at most one cluster** (the most
+   confident one), so two voices are never merged under one name.
+2. **`participants[pos]`** — any still-unmatched cluster takes the next unused
+   participant name, in order of appearance.
+3. **`"Speaker N"`** — the final fallback.
+
+Because matching is similarity-based, it is immune to speaking order: if Alex
+speaks second, Alex's cluster is still labelled `"Alex"` — not `"Speaker 1"`.
+
+### Providing Reference Clips
+
+`voice_samples` maps a **speaker name → an audio clip** for that person. Each
+clip may be given as:
+
+| Input type | Example | Notes |
+|-----------|---------|-------|
+| Path (`str`) | `"references/alex.wav"` | Read from disk, bytes base64-encoded by the binding. |
+| `Path` | `Path("refs/alex.m4a")` | Same as `str`. |
+| Raw `bytes` | `open("alex.wav","rb").read()` | Used as-is. |
+
+The whisper binding accepts any format FFmpeg can decode (WAV, MP3, M4A, OGG,
+FLAC, WebM, MP4…), so clips don't need pre-conversion — but a clip length of
+**5–15 seconds of clean, contiguous single-speaker speech** yields the most
+reliable embeddings. Avoid silence, music, and overlapping voices.
+
+```python
+stt = mgr.create_binding(binding_name="whisper", model_name="base")
+
+turns = stt.transcribe_audio_with_diarization(
+    "meeting.mp3",
+    voice_samples={
+        "Alex": "team/alex_sample.wav",                          # file path
+        "Dana": Path("team/dana_sample.m4a"),                    # pathlib.Path
+        "Ravi": open("team/ravi_sample.webm", "rb").read(),      # raw bytes
+    },
+)
+for turn in turns:
+    print(f'{turn["speaker"]:>10} [{turn["start"]:6.1f}s] {turn["text"]}')
+#      Alex [   0.0s] Good morning everyone.
+#      Dana [   4.6s] Thanks for joining.
+#      Ravi [  11.2s] Let's review the agenda.
+```
+
+### How Matching Works (whisper engine)
+
+The whisper daemon computes a **speaker-discriminative embedding** per speech
+segment (MFCC statistics + spectral shape + pitch + energy dynamics — *not*
+Whisper's content encoder, which would encode what is said rather than who said
+it). Segments are then clustered by order-independent **agglomerative
+average-linkage** merging, and each cluster's mean embedding is cosine-matched
+against the enrolled references:
+
+- A name is assigned only when the best cosine similarity clears a **confidence
+  floor** (default `0.35`); weaker matches stay `"Speaker N"` rather than risk a
+  wrong label.
+- Each reference name is consumed at most once, keeping identities distinct.
+
+> 💡 If a known speaker keeps coming back as `"Speaker N"`, the reference clip is
+> likely noisy, too short, or mixed with other voices — re-record 5–15 s of clean
+> single-speaker audio and retry.
+
+Bindings **without** native diarization (`whispercpp`, `lollms`) still support
+`transcribe_diarized_text` through the base fallback (single speaker wrapping
+`transcribe_audio`); `voice_samples` are ignored there, so naming degrades to the
+`participants[0]` / `"Speaker 1"` fallback.
 
 ---
 
