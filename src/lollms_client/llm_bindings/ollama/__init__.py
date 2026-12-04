@@ -1702,7 +1702,7 @@ if __name__ == "__main__":
         ASCIIColors.cyan("\n--- Initializing Binding ---")
         binding = OllamaBinding(host_address=ollama_host, model_name=test_model_name)
         ASCIIColors.green("Binding initialized successfully.")
-        ASCIIColors.info(f"Using Ollama client version: {ollama.__version__ if ollama else 'N/A'}")
+        ASCIIColors.info(f"Using Ollama client version: {pm.get_installed_version('ollama') if ollama else 'N/A'}")
 
         ASCIIColors.cyan("\n--- Listing Models ---")
         models = binding.list_models()

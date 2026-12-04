@@ -290,6 +290,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-03 23:24]
+
+- fix: use package manager to determine Ollama client version
+
 ## [2026-12-03 23:19]
 
 - feat: enhance context token reporting and stream statistics
