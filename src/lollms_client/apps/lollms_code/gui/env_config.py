@@ -535,6 +535,62 @@ class EnvStore:
     def profile_keys(self, binding_type: str, alias: str) -> Dict[str, str]:
         return get_profile_keys_raw(binding_type, alias, self.config_map)
 
+    # Framework-managed profile keys that are NOT per-model binding knobs.
+    # Everything else stored under ``{MODALITY}_PROFILES_{ALIAS}_*`` is a
+    # binding-declared per-model parameter (forwarded into the profile's
+    # merged ``binding_config`` by ``_extract_profiles_from_env``).
+    _FRAMEWORK_PROFILE_KEYS = {
+        "BINDING_ALIAS", "BINDING_NAME", "MODEL_NAME", "INSTANCE_NAME",
+        "IS_DEFAULT", "VISION_ENABLED", "VIDEO_ENABLED", "IMAGE_TOKEN_COST",
+        "THINKING_ENABLED", "TOOL_CALLING_ENABLED", "NATIVE_TOOLS_ENABLED",
+        "SUPPORTED_REASONING_EFFORTS", "DEFAULT_REASONING_EFFORT",
+        "FORCED_CONTEXT_SIZE", "GLM_IMAGE_EMBEDDING", "VERIFY_SSL_CERTIFICATE",
+    }
+
+    def model_profile_schema(self, binding_type: str, binding_name: str) -> List[Dict[str, Any]]:
+        """Returns the per-model parameter schema a binding declares for its
+        profiles (its ``model_input_parameters`` block, excluding framework
+        keys). These are the launch knobs (e.g. ``n_gpu_layers``, ``ctx_size``,
+        ``flash_attn``) that belong on each *model profile*, not on the shared
+        binding instance.
+
+        Delegates to ``lollms_config_api.get_model_profile_schema`` so the GUI
+        renders exactly what the CLI wizard and runtime extractor expect.
+        Returns an empty list when the binding declares no per-model params.
+        """
+        if not binding_name:
+            return []
+        try:
+            from lollms_client.lollms_config_api import get_model_profile_schema
+        except ImportError:
+            return []
+        try:
+            return get_model_profile_schema(binding_type, binding_name) or []
+        except Exception:
+            return []
+
+    def profile_extra_params(self, binding_type: str, alias: str) -> Dict[str, str]:
+        """Returns the per-model binding knobs already persisted on a profile.
+
+        These are the ``{MODALITY}_PROFILES_{ALIAS}_{PARAMKEY}`` entries that
+        are *not* framework-managed keys — i.e. exactly the values a binding's
+        ``model_input_parameters`` schema populates. Used by the edit dialog to
+        re-populate the dynamic per-model form.
+        """
+        raw = self.profile_keys(binding_type, alias)
+        return {
+            k: v for k, v in raw.items()
+            if k.upper() not in self._FRAMEWORK_PROFILE_KEYS
+            and not k.upper().startswith("ROUTING_")
+        }
+
+    def binding_name_for_alias(self, binding_type: str, binding_alias: str) -> str:
+        """Resolves the binding implementation name (e.g. ``llama_cpp_server``)
+        for a configured binding alias, or ``""`` when unresolved."""
+        if not binding_alias:
+            return ""
+        return self.binding_keys(binding_type, binding_alias).get("BINDING_NAME", "")
+
     def fetch_models(self, binding_type: str, binding_alias: str) -> List[str]:
         keys = self.binding_keys(binding_type, binding_alias)
         binding_name = keys.get("BINDING_NAME")
@@ -550,9 +606,23 @@ class EnvStore:
         video_enabled: bool = False, glm_image_embedding: bool = False,
         supported_reasoning_efforts: str = "",
         forced_context_size: str = "", routing: Optional[Dict[str, str]] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
     ) -> None:
         alias = alias.strip().upper()
         prefix = f"{binding_type.upper()}_PROFILES_{alias}_"
+
+        # Per-model binding knobs (n_gpu_layers, ctx_size, flash_attn, …).
+        # Persisted as ``{MODALITY}_PROFILES_{ALIAS}_{PARAMKEY}`` so the runtime
+        # extractor forwards them into this profile's merged binding_config.
+        if extra_params:
+            for pname, pvalue in extra_params.items():
+                if pname.upper() in self._FRAMEWORK_PROFILE_KEYS:
+                    continue
+                key = prefix + pname.upper()
+                if pvalue is None or (isinstance(pvalue, str) and not pvalue.strip()):
+                    self.config_map.pop(key, None)
+                else:
+                    self.config_map[key] = format_env_value(pvalue)
 
         if is_default:
             # Clear is_default across all aliases for this modality

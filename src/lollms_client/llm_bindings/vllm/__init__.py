@@ -34,6 +34,7 @@ from ascii_colors import ASCIIColors, trace_exception
 from lollms_client.lollms_discussion import LollmsDiscussion
 from lollms_client.lollms_llm_binding import LollmsLLMBinding
 from lollms_client.lollms_types import ELF_COMPLETION_FORMAT, MSG_TYPE
+from lollms_client.lollms_utilities import to_int, to_float, _convert_to_bool
 from lollms_client.llm_bindings._tool_loop import (
     MAX_TOOL_ROUNDS,
     accumulate_streamed_tool_deltas,
@@ -47,7 +48,9 @@ from lollms_client.llm_bindings._tool_loop import (
 
 
 BindingName = "VLLMBinding"
-DEFAULT_MODELS_FOLDER = Path.home() / ".lollms" / "bindings_models" / "vllm_models"
+# Default managed-models folder (relative to the client's system dir). Overridable
+# via the ``models_folder`` parameter. Created lazily on first use.
+DEFAULT_MODELS_FOLDER = "data/llm/vllm/models"
 
 
 def get_free_port(start_port: int = 8000, max_port: int = 9000) -> int:
@@ -355,6 +358,21 @@ class VLLMBinding(LollmsLLMBinding):
 
         self.config = effective_kwargs
 
+        # ── Deployment mode ───────────────────────────────────────────────────
+        # "managed"  : the binding owns the models folder and lazily spawns local
+        #              vLLM server daemons (one per profile) on demand.
+        # "external" : the binding only connects to a pre-existing vLLM service
+        #              reachable via ``host_address`` (no local spawning).
+        raw_mode = str(effective_kwargs.get("deployment_mode") or "managed").strip().lower()
+        if raw_mode in ("external", "remote", "connect", "client"):
+            self.deployment_mode = "external"
+        else:
+            self.deployment_mode = "managed"
+        self.managed_mode = self.deployment_mode == "managed"
+
+        # For external mode, ``host_address`` (full base URL) takes precedence.
+        self.host_address = str(effective_kwargs.get("host_address") or "").strip()
+
         self.model_name = effective_kwargs.get("model_name")
         self.host = effective_kwargs.get("host", "127.0.0.1")
         self.port = effective_kwargs.get("port")
@@ -377,8 +395,12 @@ class VLLMBinding(LollmsLLMBinding):
         self.cpu_offload_gb = effective_kwargs.get("cpu_offload_gb")
         self.trust_remote_code = effective_kwargs.get("trust_remote_code")
         self.enforce_eager = effective_kwargs.get("enforce_eager")
-        self.idle_timeout = float(effective_kwargs.get("idle_timeout", 600.0))
-        self.max_active_models = int(effective_kwargs.get("max_active_models", 1))
+        self.idle_timeout = to_float(effective_kwargs.get("idle_timeout"), 600.0)
+        if self.idle_timeout is None:
+            self.idle_timeout = 600.0
+        self.max_active_models = to_int(effective_kwargs.get("max_active_models"), 1)
+        if self.max_active_models is None:
+            self.max_active_models = 1
 
         self.glm_image_embedding = bool(effective_kwargs.get("glm_image_embedding", False))
         self.video_enabled = bool(effective_kwargs.get("video_enabled", False))
@@ -392,7 +414,8 @@ class VLLMBinding(LollmsLLMBinding):
             default_efforts = ["low", "high", "max"] if self.glm_image_embedding else ["low", "medium", "high"]
             self.supported_reasoning_efforts = default_efforts
 
-        self.models_folder = Path(effective_kwargs.get("models_folder") or DEFAULT_MODELS_FOLDER).resolve()
+        raw_models_folder = effective_kwargs.get("models_folder") or DEFAULT_MODELS_FOLDER
+        self.models_folder = self.resolve_system_path(raw_models_folder)
         self.models_folder.mkdir(parents=True, exist_ok=True)
         self.servers_dir = self.models_folder / "servers"
         self.servers_dir.mkdir(parents=True, exist_ok=True)
@@ -402,8 +425,18 @@ class VLLMBinding(LollmsLLMBinding):
         self.client: Optional[openai.OpenAI] = None
         self.active_server_info: Optional[Dict[str, Any]] = None
 
+        # ── Background idle watchdog ─────────────────────────────────────────
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_stop = threading.Event()
+        if self.managed_mode and self.idle_timeout > 0:
+            self._start_watchdog()
+
+        # Lazy loading: in managed mode a model is only spawned on first use or
+        # when ``auto_start_server`` is explicitly requested.
         if self.model_name and kwargs.get("auto_start_server", False):
             self.load_model(self.model_name)
+        elif self.deployment_mode == "external" and self.host_address:
+            self._attach_external_service()
 
         atexit.register(self.cleanup_client_registration)
 
@@ -431,7 +464,34 @@ class VLLMBinding(LollmsLLMBinding):
         safe_name = re.sub(r"[^A-Za-z0-9_.-]", "__", model_name)
         return self.servers_dir / f"{safe_name}.json"
 
+    def _write_registry_atomic(self, model_name: str, data: Dict[str, Any]) -> None:
+        """Writes a registry JSON atomically (temp file + rename)."""
+        reg_file = self._get_registry_file(model_name)
+        tmp = reg_file.with_suffix(".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            tmp.replace(reg_file)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def _touch_registry(self, model_name: str) -> None:
+        """Refreshes the registry mtime so the LRU/idle logic sees recent use."""
+        try:
+            self._get_registry_file(model_name).touch()
+        except Exception:
+            pass
+
+    def _health_ok(self, host: str, port: int, timeout: float = 1.5) -> bool:
+        try:
+            r = requests.get(f"http://{host}:{port}/health", timeout=timeout)
+            return r.status_code == 200
+        except Exception:
+            return False
+
     def _get_server_info(self, model_name: str) -> Optional[Dict[str, Any]]:
+        """Returns the live registry info for *model_name* or ``None`` (cleans stale)."""
         reg_file = self._get_registry_file(model_name)
         if not reg_file.exists():
             return None
@@ -440,19 +500,123 @@ class VLLMBinding(LollmsLLMBinding):
                 info = json.load(f)
             pid = info.get("pid")
             port = info.get("port")
-            if pid and psutil.pid_exists(pid):
-                try:
-                    r = requests.get(f"http://127.0.0.1:{port}/health", timeout=1.5)
-                    if r.status_code == 200:
-                        return info
-                except Exception:
-                    pass
+            host = info.get("host", "127.0.0.1")
+            if pid and psutil.pid_exists(pid) and port and self._health_ok(host, port):
+                return info
             reg_file.unlink(missing_ok=True)
         except Exception:
             reg_file.unlink(missing_ok=True)
         return None
 
-    def _build_server_command(self, model_name: str, port: int) -> List[str]:
+    def _iter_live_servers(self) -> List[Tuple[Path, Dict[str, Any]]]:
+        """Returns [(registry_path, info)] for every live server, purging stale ones."""
+        live: List[Tuple[Path, Dict[str, Any]]] = []
+        for rf in list(self.servers_dir.glob("*.json")):
+            try:
+                with open(rf, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                pid = data.get("pid")
+                port = data.get("port")
+                host = data.get("host", "127.0.0.1")
+                if pid and psutil.pid_exists(pid) and port and self._health_ok(host, port):
+                    live.append((rf, data))
+                else:
+                    rf.unlink(missing_ok=True)
+            except Exception:
+                rf.unlink(missing_ok=True)
+        return live
+
+    def _kill_server(self, model_name: str, info: Dict[str, Any]) -> None:
+        """Terminates a server process and removes its registry entry."""
+        pid = info.get("pid")
+        ASCIIColors.info(f"[vLLM Mutualization] Stopping server '{model_name}' (PID {pid})...")
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            proc.wait(timeout=10)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.TimeoutExpired:
+            try:
+                psutil.Process(pid).kill()
+            except Exception:
+                pass
+        except Exception as e:
+            ASCIIColors.warning(f"Error terminating PID {pid}: {e}")
+        self._get_registry_file(model_name).unlink(missing_ok=True)
+
+    def _ensure_capacity_locked(self) -> None:
+        """Called while holding the global lock: evicts LRU models when the cap is reached."""
+        if self.max_active_models is not None and self.max_active_models < 0:
+            return  # unlimited
+        live = self._iter_live_servers()
+        cap = self.max_active_models or 1
+        if len(live) < cap:
+            return
+        # Evict Least-Recently-Used (oldest registry mtime) until under the cap.
+        live.sort(key=lambda item: item[0].stat().st_mtime)
+        victims = live[: len(live) - cap + 1]
+        for rf, info in victims:
+            lru_name = info.get("model_name") or rf.stem
+            ASCIIColors.warning(
+                f"[vLLM Capacity] Cap ({cap}) reached — evicting LRU model '{lru_name}'."
+            )
+            self._kill_server(lru_name, info)
+            if self.model_name == lru_name:
+                self.client = None
+                self.active_server_info = None
+
+    def _start_watchdog(self) -> None:
+        """Starts a daemon thread that unloads idle servers."""
+        self._watchdog_stop.clear()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop, daemon=True, name="vllm-idle-watchdog"
+        )
+        self._watchdog_thread.start()
+        ASCIIColors.info(f"[vLLM] Idle-timeout watchdog started (timeout={self.idle_timeout}s).")
+
+    def _watchdog_loop(self) -> None:
+        check_interval = max(10.0, self.idle_timeout / 4.0)
+        while not self._watchdog_stop.wait(timeout=check_interval):
+            try:
+                self._evict_idle_servers()
+            except Exception:
+                pass
+
+    def _evict_idle_servers(self) -> None:
+        """Terminates any server whose registry mtime is older than idle_timeout."""
+        now = time.time()
+        for rf, info in self._iter_live_servers():
+            try:
+                mtime = rf.stat().st_mtime
+                if now - mtime > self.idle_timeout:
+                    mname = info.get("model_name") or rf.stem
+                    ASCIIColors.info(
+                        f"[vLLM Idle] Evicting '{mname}' (idle {now - mtime:.0f}s > {self.idle_timeout}s)."
+                    )
+                    self._kill_server(mname, info)
+                    if self.model_name == mname:
+                        self.client = None
+                        self.active_server_info = None
+            except Exception:
+                pass
+
+    def _attach_external_service(self) -> None:
+        """Attaches to an external vLLM OpenAI-compatible service via host_address."""
+        base = self.host_address.rstrip("/")
+        if not base.endswith("/v1"):
+            base = f"{base}/v1"
+        info = {
+            "model_name": self.model_name,
+            "url": base,
+            "external": True,
+            "host": self.host_address,
+        }
+        self.active_server_info = info
+        self.client = openai.OpenAI(base_url=base, api_key="EMPTY")
+        ASCIIColors.success(f"[vLLM External] Connected to external vLLM service at {base}.")
+
+    def _build_server_command(self, model_name: str, port: int, served_model_name: Optional[str] = None) -> List[str]:
         """
         Builds the vLLM OpenAI-compatible server command line.
         CRITICAL: All arguments with None, empty string, or False boolean values are filtered out.
@@ -463,6 +627,8 @@ class VLLMBinding(LollmsLLMBinding):
             "--host", str(self.host),
             "--port", str(port),
         ]
+        if served_model_name:
+            cmd.extend(["--served-model-name", str(served_model_name)])
 
         def _add_arg(flag: str, val: Any) -> None:
             if val is None:
@@ -501,10 +667,11 @@ class VLLMBinding(LollmsLLMBinding):
 
         return cmd
 
-    def _spawn_server_daemon(self, model_name: str, port: int) -> Tuple[int, str]:
-        cmd = self._build_server_command(model_name, port)
+    def _spawn_server_daemon(self, model_name: str, port: int, registry_key: Optional[str] = None) -> Tuple[int, str]:
+        key = registry_key or model_name
+        cmd = self._build_server_command(model_name, port, served_model_name=key)
 
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "__", model_name)
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "__", key)
         log_path = self.servers_dir / f"{safe_name}.log"
         log_f = open(log_path, "w", encoding="utf-8")
 
@@ -535,7 +702,7 @@ class VLLMBinding(LollmsLLMBinding):
                     f"vLLM server exited prematurely with code {proc.returncode}.\nLog snippet:\n{err_snippet}"
                 )
             try:
-                r = requests.get(f"http://127.0.0.1:{port}/health", timeout=1.0)
+                r = requests.get(f"http://{self.host}:{port}/health", timeout=1.0)
                 if r.status_code == 200:
                     log_f.close()
                     url = f"http://{self.host}:{port}/v1"
@@ -548,10 +715,37 @@ class VLLMBinding(LollmsLLMBinding):
         log_f.close()
         raise TimeoutError(f"vLLM server for '{model_name}' did not become ready within 300 seconds.")
 
-    def load_model(self, model_name: str) -> bool:
-        self.models_folder.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(self.global_lock_path), timeout=360)
+    def _resolve_model_reference(self, model_name: str) -> str:
+        """
+        Resolves a model identifier to a concrete path when it lives in the
+        managed models folder; otherwise returns it unchanged (allowing HF repo
+        IDs to be passed straight through to vLLM).
+        """
+        candidate = self.models_folder / model_name
+        if candidate.exists():
+            return str(candidate)
+        candidate2 = self.models_folder / model_name.replace("/", "__")
+        if candidate2.exists():
+            return str(candidate2)
+        return model_name
 
+    def load_model(self, model_name: str) -> bool:
+        """
+        Thread- and process-safe lazy loader.
+
+        In *managed* mode: attaches to an already-running shared server for this
+        model, or evicts the LRU model (respecting ``max_active_models``) and
+        spawns a new daemon.  In *external* mode: simply points the client at the
+        configured ``host_address``.
+        """
+        self.models_folder.mkdir(parents=True, exist_ok=True)
+
+        if self.deployment_mode == "external":
+            self.model_name = model_name or self.model_name
+            self._attach_external_service()
+            return True
+
+        lock = FileLock(str(self.global_lock_path), timeout=360)
         with lock:
             info = self._get_server_info(model_name)
             my_pid = os.getpid()
@@ -560,11 +754,10 @@ class VLLMBinding(LollmsLLMBinding):
                 clients = info.get("clients", [])
                 if my_pid not in clients:
                     clients.append(my_pid)
-                    info["clients"] = clients
+                info["clients"] = clients
                 info["last_used"] = time.time()
-                reg_file = self._get_registry_file(model_name)
-                with open(reg_file, "w", encoding="utf-8") as f:
-                    json.dump(info, f, indent=2)
+                self._write_registry_atomic(model_name, info)
+                self._touch_registry(model_name)
 
                 self.active_server_info = info
                 self.model_name = model_name
@@ -572,21 +765,25 @@ class VLLMBinding(LollmsLLMBinding):
                 ASCIIColors.success(f"[vLLM Mutualization] Attached to existing shared vLLM server on port {info['port']} (PID {info['pid']}).")
                 return True
 
+            # Capacity guard: evict LRU before spawning a new daemon.
+            self._ensure_capacity_locked()
+
             port = self.port or get_free_port()
-            pid, url = self._spawn_server_daemon(model_name, port)
+            resolved_ref = self._resolve_model_reference(model_name)
+            pid, url = self._spawn_server_daemon(resolved_ref, port, registry_key=model_name)
 
             info = {
                 "model_name": model_name,
+                "model_ref": resolved_ref,
                 "pid": pid,
                 "port": port,
+                "host": self.host,
                 "url": url,
                 "clients": [my_pid],
                 "started_at": time.time(),
                 "last_used": time.time(),
             }
-            reg_file = self._get_registry_file(model_name)
-            with open(reg_file, "w", encoding="utf-8") as f:
-                json.dump(info, f, indent=2)
+            self._write_registry_atomic(model_name, info)
 
             self.active_server_info = info
             self.model_name = model_name
@@ -599,40 +796,36 @@ class VLLMBinding(LollmsLLMBinding):
         if not target:
             return False
 
+        if self.deployment_mode == "external":
+            # Nothing local to terminate; just detach the client.
+            if target == self.model_name:
+                self.client = None
+                self.active_server_info = None
+            return True
+
         lock = FileLock(str(self.global_lock_path), timeout=60)
         with lock:
             info = self._get_server_info(target)
             if not info:
                 return False
 
-            pid = info.get("pid")
             my_pid = os.getpid()
             clients = [c for c in info.get("clients", []) if c != my_pid and psutil.pid_exists(c)]
 
             if clients:
                 info["clients"] = clients
-                with open(self._get_registry_file(target), "w", encoding="utf-8") as f:
-                    json.dump(info, f, indent=2)
+                self._write_registry_atomic(target, info)
                 ASCIIColors.info(f"[vLLM Mutualization] Disconnected from server '{target}' (other clients still active: {clients}).")
                 return True
 
-            ASCIIColors.info(f"[vLLM Mutualization] Terminating shared vLLM daemon '{target}' (PID {pid})...")
-            try:
-                proc = psutil.Process(pid)
-                proc.terminate()
-                proc.wait(timeout=10)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-
-            self._get_registry_file(target).unlink(missing_ok=True)
-            self.client = None
-            self.active_server_info = None
+            self._kill_server(target, info)
+            if target == self.model_name:
+                self.client = None
+                self.active_server_info = None
             return True
 
     def cleanup_client_registration(self):
+        self._watchdog_stop.set()
         if self.model_name:
             try:
                 self.unload_model(self.model_name)
@@ -898,67 +1091,217 @@ class VLLMBinding(LollmsLLMBinding):
         return embeddings[0] if isinstance(text, str) else embeddings
 
     def list_models(self) -> List[Dict[str, Any]]:
+        """
+        Lists available models.
+
+        * Managed mode scans ``models_folder`` on disk (each sub-directory is a
+          downloaded model, e.g. a Hugging Face snapshot) and enriches entries
+          with live running-status from the registry.  A vLLM-served model is
+          considered "running" when a matching daemon is healthy.
+        * External mode queries the remote ``/v1/models`` endpoint.
+        """
+        if self.deployment_mode == "external":
+            models: List[Dict[str, Any]] = []
+            if self.client:
+                try:
+                    res = self.client.models.list()
+                    for m in res.data:
+                        models.append({
+                            "model_name": m.id,
+                            "owned_by": "vllm-external",
+                            "running": True,
+                            "url": self.active_server_info.get("url") if self.active_server_info else None,
+                        })
+                except Exception:
+                    pass
+            return models
+
         models = []
-        if self.client:
-            try:
-                res = self.client.models.list()
-                for m in res.data:
-                    models.append({
-                        "model_name": m.id,
-                        "owned_by": "vllm",
-                        "running": True,
-                        "port": self.active_server_info.get("port") if self.active_server_info else None
-                    })
-            except Exception:
-                pass
+        running: Dict[str, Dict[str, Any]] = {}
+        for rf, info in self._iter_live_servers():
+            running[info.get("model_name") or rf.stem] = info
+
+        if not self.models_folder.exists():
+            return models
+
+        folder_names: set[str] = set()
+        for entry in sorted(self.models_folder.iterdir()):
+            if not entry.is_dir():
+                continue
+            if entry.name in ("servers",):
+                continue
+            # A downloaded model directory must contain a config.json (HF snapshot).
+            if not (entry / "config.json").exists():
+                continue
+            folder_names.add(entry.name)
+            info = running.get(entry.name)
+            item: Dict[str, Any] = {
+                "model_name": entry.name,
+                "owned_by": "local",
+                "running": info is not None,
+                "path": str(entry),
+            }
+            if info:
+                item["server_port"] = info.get("port")
+                item["server_pid"] = info.get("pid")
+                item["server_url"] = info.get("url")
+            models.append(item)
+
+        # Include daemons whose model_name is not a local folder (e.g. HF repo IDs).
+        for name, info in running.items():
+            if name not in folder_names:
+                models.append({
+                    "model_name": name,
+                    "owned_by": "vllm",
+                    "running": True,
+                    "server_port": info.get("port"),
+                    "server_pid": info.get("pid"),
+                    "server_url": info.get("url"),
+                })
         return models
 
     def get_model_info(self) -> dict:
         return {
             "name": "vLLM",
+            "deployment_mode": self.deployment_mode,
             "model_name": self.model_name,
+            "models_folder": str(self.models_folder),
             "host": self.host,
+            "host_address": self.host_address,
             "port": self.port,
+            "max_active_models": self.max_active_models,
+            "idle_timeout": self.idle_timeout,
             "active_server": self.active_server_info,
         }
 
     # ── Resource management contract ────────────────────────────────────────
     def is_local(self) -> bool:
-        return True
+        return self.deployment_mode == "managed"
 
     def is_model_loaded(self, model_name: Optional[str] = None) -> bool:
         target = model_name or self.model_name
         if not target:
             return False
+        if self.deployment_mode == "external":
+            return self.client is not None
         return self._get_server_info(target) is not None
 
     def has_active_resources(self) -> bool:
-        return self.client is not None and self.active_server_info is not None
+        if self.client is not None and self.active_server_info is not None:
+            return True
+        if self.deployment_mode == "managed":
+            return bool(self._iter_live_servers())
+        return False
 
     def get_loaded_models(self) -> List[str]:
-        return [self.model_name] if self.model_name and self.active_server_info else []
+        if self.deployment_mode == "external":
+            return [self.model_name] if self.model_name and self.client is not None else []
+        return [info.get("model_name") for _, info in self._iter_live_servers() if info.get("model_name")]
 
     def install_model(self, model_name: str, **kwargs) -> dict:
+        """Downloads a Hugging Face model snapshot into the managed models folder."""
+        return self.pull_model(
+            repo_id=model_name,
+            local_name=kwargs.get("local_name"),
+            progress_callback=kwargs.get("progress_callback"),
+        )
+
+    def pull_model(
+        self,
+        repo_id: str,
+        local_name: Optional[str] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+        revision: Optional[str] = None,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """
+        Downloads a full model snapshot from Hugging Face into ``models_folder``.
+
+        The model is stored under ``local_name`` (defaults to the repo id with
+        ``/`` replaced by ``__``) so :meth:`list_models` and :meth:`load_model`
+        can address it by folder name.
+        """
+        def _report(status: str, msg: str, percent: int = 0) -> None:
+            ASCIIColors.info(f"[vLLM Download] {msg}")
+            if progress_callback:
+                progress_callback({"status": status, "message": msg, "completed": percent, "total": 100})
+
+        folder_name = local_name or repo_id.replace("/", "__")
+        target_dir = self.models_folder / folder_name
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _report("starting", f"Downloading '{repo_id}' into {target_dir}...", 5)
         try:
-            from huggingface_hub import snapshot_download
-            target_dir = self.models_folder / model_name.replace("/", "__")
-            target_dir.mkdir(parents=True, exist_ok=True)
-            path = snapshot_download(repo_id=model_name, local_dir=target_dir, local_dir_use_symlinks=False)
-            return {"status": True, "message": f"Model installed at {path}", "path": str(path)}
+            # ``local_dir_use_symlinks`` was removed in huggingface_hub >= 0.23;
+            # passing it now raises/warns. omitting it uses the modern default.
+            path = snapshot_download(
+                repo_id=repo_id,
+                local_dir=str(target_dir),
+                revision=revision,
+            )
+            _report("success", f"Model '{repo_id}' ready at {path}.", 100)
+            return {"status": True, "message": f"Model installed at {path}", "path": str(path), "model_name": folder_name}
         except Exception as e:
             trace_exception(e)
+            _report("error", f"Download failed: {e}", 0)
             return {"status": False, "message": str(e)}
 
+    def get_zoo(self) -> Dict[str, Any]:
+        """Returns the model zoo catalog declared under description.yaml commands."""
+        try:
+            import yaml
+            desc_file = Path(__file__).parent / "description.yaml"
+            if not desc_file.exists():
+                return {"models": {}}
+            with open(desc_file, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            for cmd in data.get("commands", []):
+                zoo = cmd.get("zoo")
+                if isinstance(zoo, dict) and zoo:
+                    return zoo
+        except Exception as e:
+            ASCIIColors.warning(f"Could not load vLLM model zoo: {e}")
+        return {"models": {}}
+
+    def download_from_zoo(
+        self,
+        index: int,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+        model_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Downloads the ``index``-th variant from the model zoo catalog."""
+        catalog = self.get_zoo()
+        models = catalog.get("models", {}) if isinstance(catalog, dict) else {}
+        if not models:
+            return {"status": False, "message": "Model zoo is empty or unavailable."}
+
+        if model_id is None:
+            model_id = next(iter(models))
+        model_entry = models.get(model_id)
+        if not isinstance(model_entry, dict):
+            return {"status": False, "message": f"Unknown model id '{model_id}'."}
+
+        variants = model_entry.get("variants") or []
+        if not isinstance(variants, list) or not (0 <= index < len(variants)):
+            return {"status": False, "message": "Index out of bounds."}
+
+        variant = variants[index]
+        repo = model_entry.get("repo")
+        local_name = variant.get("local_name") or model_entry.get("local_name")
+        if not repo:
+            return {"status": False, "message": "Zoo entry missing repo."}
+
+        return self.pull_model(
+            repo_id=repo,
+            local_name=local_name,
+            progress_callback=progress_callback,
+        )
+
     def ps(self) -> List[Dict[str, Any]]:
-        results = []
-        for rf in list(self.servers_dir.glob("*.json")):
+        """Returns currently running server daemons with process resource stats."""
+        results: List[Dict[str, Any]] = []
+        for rf, data in self._iter_live_servers():
             try:
-                with open(rf, "r", encoding="utf-8") as f:
-                    data = json.load(f)
                 pid = data.get("pid")
-                if not pid or not psutil.pid_exists(pid):
-                    rf.unlink(missing_ok=True)
-                    continue
                 proc = psutil.Process(pid)
                 mem = proc.memory_info()
                 results.append({
@@ -968,7 +1311,9 @@ class VLLMBinding(LollmsLLMBinding):
                     "url": data.get("url"),
                     "clients": data.get("clients", []),
                     "rss_mb": round(mem.rss / 1024 / 1024, 1),
+                    "vms_mb": round(mem.vms / 1024 / 1024, 1),
                     "started_at": data.get("started_at"),
+                    "last_used": data.get("last_used"),
                 })
             except Exception:
                 pass

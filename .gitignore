@@ -191,3 +191,5 @@ MagicMock
 .vscode
 
 lollms_code_test
+
+.pytest_rm_data

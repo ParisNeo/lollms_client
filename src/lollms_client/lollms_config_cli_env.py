@@ -1658,24 +1658,21 @@ def _commands_menu(b_type: str, binding_alias: str, config_map: Dict[str, str]) 
             b_type, binding_alias, binding_name, target, config_map
         )
 
-def _build_client_from_binding_alias(
+def _binding_config_from_alias(
     b_type: str,
     binding_alias: str,
     binding_name: str,
     config_map: Dict[str, str],
-):
-    """Constructs a LollmsClient bound to a specific binding alias's saved config.
+) -> Dict[str, Any]:
+    """Builds a binding-constructor config dict strictly scoped to one alias.
 
-    Reuses the alias-scoped config extraction in ``_fetch_available_models`` so
-    parameter typing (int/bool/float coercion) stays identical. Returns the raw
-    binding object (e.g. ``client.llm``) so the caller can invoke declared
-    commands (``pull_model``, ``update``, ``bind_multimodal_model`` …) which
-    live as methods on the binding itself.
-
-    Raises RuntimeError if the binding cannot be instantiated.
+    Only keys declared under ``<MOD>_BINDINGS_<ALIAS>_`` are considered, so
+    profile keys, command keys, or other bindings' parameters can never leak
+    into the binding config (the historical bug: a catch-all ``<MOD>_`` prefix
+    strip polluted the config and built the client against the wrong settings).
+    Values are coerced using the parameter types declared in the binding's
+    ``description.yaml`` (``global_input_parameters`` + ``model_input_parameters``).
     """
-    from lollms_client import LollmsClient
-
     desc = _get_binding_description(binding_name, b_type) or {}
     params_meta = {
         p.get("name", "").lower(): p
@@ -1685,23 +1682,19 @@ def _build_client_from_binding_alias(
         )
     }
 
-    prefix = f"{b_type.upper()}_BINDINGS_{binding_alias.upper()}_"
+    # ``_get_binding_keys`` returns UPPER-cased param names with the alias prefix
+    # stripped, matched case-insensitively against ``<MOD>_BINDINGS_<ALIAS>_``.
+    alias_keys = _get_binding_keys(b_type, binding_alias, config_map)
+
     b_config: Dict[str, Any] = {}
-    for k, v in config_map.items():
+    for key_upper, v in alias_keys.items():
         if not v:
             continue
-        key_clean = k
-        if key_clean.upper().startswith(prefix):
-            key_clean = key_clean[len(prefix):]
-        elif key_clean.upper().startswith(f"{b_type.upper()}_"):
-            key_clean = key_clean[len(f"{b_type.upper()}_"):]
-
-        key_lower = key_clean.lower()
+        key_lower = key_upper.lower()
         if key_lower == "binding_name":
             continue
 
-        p_meta = params_meta.get(key_lower, {})
-        p_type = str(p_meta.get("type", "str")).lower()
+        p_type = str(params_meta.get(key_lower, {}).get("type", "str")).lower()
 
         if p_type == "bool":
             b_config[key_lower] = _convert_to_bool(v)
@@ -1719,6 +1712,29 @@ def _build_client_from_binding_alias(
             b_config[key_lower] = None
         else:
             b_config[key_lower] = v
+
+    return b_config
+
+
+def _build_client_from_binding_alias(
+    b_type: str,
+    binding_alias: str,
+    binding_name: str,
+    config_map: Dict[str, str],
+):
+    """Constructs a LollmsClient bound to a specific binding alias's saved config.
+
+    Uses :func:`_binding_config_from_alias` so the client is built strictly from
+    the selected binding instance's own parameters (never profile/command/foreign
+    keys). Returns the raw binding object (e.g. ``client.llm``) so the caller can
+    invoke declared commands (``pull_model``, ``update``, ``bind_multimodal_model``
+    …) which live as methods on the binding itself.
+
+    Raises RuntimeError if the binding cannot be instantiated.
+    """
+    from lollms_client import LollmsClient
+
+    b_config = _binding_config_from_alias(b_type, binding_alias, binding_name, config_map)
 
     try:
         client = LollmsClient(
@@ -2355,48 +2371,64 @@ def _extract_model_name(m: Any) -> Optional[str]:
     return None
 
 def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str], b_alias: Optional[str] = None) -> List[str]:
-    """Fetches available model names for a given binding instance."""
+    """Fetches available model names for a given binding instance.
+
+    The temporary client is built strictly from the selected binding instance's
+    own parameters (``<MOD>_BINDINGS_<ALIAS>_*``) via
+    :func:`_binding_config_from_alias`. When no alias is given (legacy callers),
+    only bare, *declared* ``<MOD>_<PARAM>`` keys are accepted — profile, command
+    and other bindings' keys are ignored so they can never poison the config.
+    """
     try:
         from lollms_client import LollmsClient
 
-        b_config = {}
         desc = _get_binding_description(b_name, b_type) or {}
-        params_meta = {p.get("name", "").lower(): p for p in (desc.get("global_input_parameters", []) + desc.get("model_input_parameters", []))}
+        params_meta = {
+            p.get("name", "").lower(): p
+            for p in (
+                desc.get("global_input_parameters", [])
+                + desc.get("model_input_parameters", [])
+            )
+        }
 
-        prefix = f"{b_type.upper()}_BINDINGS_{b_alias.upper()}_" if b_alias else None
-
-        for k, v in config_map.items():
-            if not v:
-                continue
-            key_clean = k
-            if prefix and key_clean.startswith(prefix):
-                key_clean = key_clean[len(prefix):]
-            elif key_clean.startswith(f"{b_type.upper()}_"):
-                key_clean = key_clean[len(f"{b_type.upper()}_"):]
-
-            key_lower = key_clean.lower()
-            if key_lower == "binding_name":
-                continue
-
-            p_meta = params_meta.get(key_lower, {})
-            p_type = p_meta.get("type", "str").lower()
-
-            if p_type == "bool":
-                b_config[key_lower] = _convert_to_bool(v)
-            elif p_type == "int":
-                try:
-                    b_config[key_lower] = int(v)
-                except ValueError:
-                    pass
-            elif p_type == "float":
-                try:
-                    b_config[key_lower] = float(v)
-                except ValueError:
-                    pass
-            elif v.lower() in ("null", "none"):
-                b_config[key_lower] = None
-            else:
-                b_config[key_lower] = v
+        if b_alias:
+            b_config = _binding_config_from_alias(b_type, b_alias, b_name, config_map)
+        else:
+            # Legacy path: no alias-scoped block available. Accept only bare
+            # ``<MOD>_<PARAM>`` keys that match a *declared* parameter, never
+            # ``<MOD>_PROFILES_*`` / ``<MOD>_BINDINGS_*`` / ``<MOD>_CMDS_*``.
+            mod_prefix = f"{b_type.upper()}_"
+            b_config = {}
+            for k, v in config_map.items():
+                if not v:
+                    continue
+                k_upper = k.upper()
+                if not k_upper.startswith(mod_prefix):
+                    continue
+                key_upper = k_upper[len(mod_prefix):]
+                if "_" in key_upper:
+                    # Composite key (PROFILES/BINDINGS/CMDS) — not a bare param.
+                    continue
+                key_lower = key_upper.lower()
+                if key_lower == "binding_name" or key_lower not in params_meta:
+                    continue
+                p_type = str(params_meta[key_lower].get("type", "str")).lower()
+                if p_type == "bool":
+                    b_config[key_lower] = _convert_to_bool(v)
+                elif p_type == "int":
+                    try:
+                        b_config[key_lower] = int(v)
+                    except (TypeError, ValueError):
+                        pass
+                elif p_type == "float":
+                    try:
+                        b_config[key_lower] = float(v)
+                    except (TypeError, ValueError):
+                        pass
+                elif isinstance(v, str) and v.strip().lower() in ("null", "none"):
+                    b_config[key_lower] = None
+                else:
+                    b_config[key_lower] = v
 
         kwargs = {f"{b_type}_binding_name": b_name, f"{b_type}_binding_config": b_config}
         temp_client = LollmsClient(**kwargs)
@@ -2432,15 +2464,20 @@ def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str]
 def _get_model_profile_schema(b_type: str, binding_name: Optional[str]) -> List[Dict[str, Any]]:
     """Returns the per-model (per-profile) parameter declarations for a binding.
 
-    A binding opts into per-model configuration by declaring a
-    ``model_profiles_input_parameters`` list in its ``description.yaml``.
-    Each entry has the same shape as ``global_input_parameters``
+    A binding declares, in its ``description.yaml`` under
+    ``model_input_parameters``, the parameters the app sends to *define a
+    profile*: the model identity plus any per-model launch knobs. Each entry
+    has the same shape as ``global_input_parameters``
     (``name``/``type``/``mandatory``/``default``/``description``).
 
     These keys belong to *each profile* of the binding — not to the binding
     instance itself — so spawning bindings (llama_cpp_server, llama_cpp, vLLM,
     etc.) can vary ``n_gpu_layers``, ``context_size``, ``flash_attn``, ... per
     model without duplicating the whole binding configuration.
+
+    For backward compatibility, bindings that still split their per-model
+    knobs into a legacy ``model_profiles_input_parameters`` block are merged
+    in (deduplicated by name) so both declarations are honoured.
 
     Returns an empty list when the binding does not declare any per-model
     parameters (backward compatible with existing descriptions).
@@ -2451,12 +2488,20 @@ def _get_model_profile_schema(b_type: str, binding_name: Optional[str]) -> List[
         desc = _get_binding_description(binding_name, b_type) or {}
     except Exception:
         return []
-    raw = desc.get("model_profiles_input_parameters")
-    if not isinstance(raw, list):
-        return []
+    # ``model_input_parameters`` is the single canonical declaration of the
+    # parameters the app sends to the binding to *define a profile* (model
+    # identity + per-model launch knobs). Some existing bindings still split
+    # their extra knobs into a legacy ``model_profiles_input_parameters`` block,
+    # so we merge BOTH lists (deduplicated by name) to stay backward compatible
+    # while converging on the unified block over time.
+    merged: List[Any] = []
+    for key in ("model_input_parameters", "model_profiles_input_parameters"):
+        block = desc.get(key)
+        if isinstance(block, list):
+            merged.extend(block)
     normalized: List[Dict[str, Any]] = []
     seen: set = set()
-    for entry in raw:
+    for entry in merged:
         if not isinstance(entry, dict):
             continue
         name = entry.get("name")
@@ -2488,12 +2533,15 @@ def _configure_model_profile_parameters(
 ) -> None:
     """Prompts for a binding's declared per-model parameters.
 
-    Bindings declare ``model_profiles_input_parameters`` in ``description.yaml``.
-    This routine walks that list and asks the user for each value, writing
-    ``<KEY_UPPER>`` directly into the in-progress profile dict. Blank / back
-    inputs fall through to the declared ``default`` so every profile ends up
-    with all required keys populated — critically important for local spawner
-    bindings, where a partial profile yields an unbootable server.
+    Bindings declare these under the ``model_input_parameters`` block in
+    ``description.yaml`` (the model identity plus every per-model launch knob);
+    a legacy ``model_profiles_input_parameters`` block is merged in
+    transparently by :func:`_get_model_profile_schema`. This routine walks the
+    merged schema and asks the user for each value, writing ``<KEY_UPPER>``
+    directly into the in-progress profile dict. Blank / back inputs fall
+    through to the declared ``default`` so every profile ends up with all
+    required keys populated — critically important for local spawner bindings,
+    where a partial profile yields an unbootable server.
     """
     schema = _get_model_profile_schema(b_type, b_name)
     if not schema:

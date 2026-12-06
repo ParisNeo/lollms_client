@@ -28,8 +28,6 @@ _DESC: Dict[str, Any] = {
     ],
     "model_input_parameters": [
         {"name": "model_name", "type": "str", "default": ""},
-    ],
-    "model_profiles_input_parameters": [
         {"name": "ctx_size", "type": "int", "default": 4096},
         {"name": "n_gpu_layers", "type": "int", "default": -1},
     ],

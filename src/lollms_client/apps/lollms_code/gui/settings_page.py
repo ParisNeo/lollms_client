@@ -5,12 +5,21 @@ binding/profile managers, and complete preference curation.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from nicegui import ui, run
 
 from env_config import EnvStore, MODALITIES, MODALITY_LABELS
 from gui_prefs import GuiPrefs, SHELL_AUTONOMY_LEVELS, SKILLS_MODES, ACCENT_PRESETS
+
+try:
+    from lollms_client.lollms_bindings_utils import ASCIIColors
+except Exception:  # pragma: no cover - optional dependency at GUI boot time
+    class ASCIIColors:  # minimal fallback so logging never crashes the GUI
+        @staticmethod
+        def warning(msg, *args, **kwargs):
+            print(f"[warning] {msg}")
 
 try:
     from folder_picker import pick_folder
@@ -475,15 +484,29 @@ def _render_profiles_cards(env: EnvStore, modality: str, container: ui.column, r
                             ui.badge(f"{forced_ctx} ctx", color="slate").props("rounded dense")
 
                     with ui.row().classes("items-center gap-1"):
+                        _p_binding_name = env.binding_name_for_alias(modality, b_alias)
+                        _p_cmds = _get_binding_commands_schema(env, modality, _p_binding_name) if _p_binding_name else []
+                        if _p_cmds:
+                            ui.button(
+                                icon="bolt",
+                                on_click=lambda a=b_alias, bn=_p_binding_name: _open_binding_commands_dialog(env, modality, a, bn),
+                            ).props("flat round dense size=sm color=amber").tooltip(
+                                f"Binding commands ({len(_p_cmds)}) for {_p_binding_name}"
+                            )
+
                         if not is_default:
-                            def make_def(a=alias):
+                            def make_def(a=alias, k=keys):
                                 env.save_profile(
                                     modality, a,
-                                    binding_alias=keys.get("BINDING_ALIAS", ""),
-                                    model_name=keys.get("MODEL_NAME", ""),
+                                    binding_alias=k.get("BINDING_ALIAS", ""),
+                                    model_name=k.get("MODEL_NAME", ""),
                                     is_default=True,
-                                    vision_enabled=keys.get("VISION_ENABLED", "").lower() == "true",
-                                    forced_context_size=keys.get("FORCED_CONTEXT_SIZE", ""),
+                                    vision_enabled=k.get("VISION_ENABLED", "").lower() == "true",
+                                    video_enabled=k.get("VIDEO_ENABLED", "").lower() == "true",
+                                    glm_image_embedding=k.get("GLM_IMAGE_EMBEDDING", "").lower() == "true",
+                                    supported_reasoning_efforts=k.get("SUPPORTED_REASONING_EFFORTS", ""),
+                                    forced_context_size=k.get("FORCED_CONTEXT_SIZE", ""),
+                                    extra_params=env.profile_extra_params(modality, a),
                                 )
                                 ui.notify(f"Profile '{a}' set as default.", type="positive")
                                 refresh()
@@ -506,6 +529,12 @@ def _render_profiles_cards(env: EnvStore, modality: str, container: ui.column, r
                     ui.label(f"Model: {model}")
                     ui.label("·")
                     ui.label(f"Via: {b_alias}")
+                    _extra = env.profile_extra_params(modality, alias)
+                    if _extra:
+                        ui.label("·")
+                        ui.badge(f"⚙️ {len(_extra)} param(s)", color="slate").props("rounded dense").tooltip(
+                            ", ".join(f"{k}={v}" for k, v in list(_extra.items())[:8])
+                        )
 
 
 # ==============================================================================
@@ -1427,7 +1456,7 @@ def _open_edit_profile_dialog(env: EnvStore, modality: str, alias: str, refresh)
             ui.label(f"Edit Profile: {alias}").classes("text-base font-bold")
             ui.button(icon="close", on_click=dialog.close).props("flat round dense size=xs")
 
-        reader = _profile_form_body(env, modality, existing=existing)
+        reader = _profile_form_body(env, modality, existing=existing, alias=alias)
 
         def do_save():
             if not reader:
@@ -1448,7 +1477,88 @@ def _open_edit_profile_dialog(env: EnvStore, modality: str, alias: str, refresh)
     dialog.open()
 
 
-def _profile_form_body(env: EnvStore, modality: str, existing: Optional[Dict[str, str]] = None):
+def _render_model_params_form(
+    env: EnvStore,
+    modality: str,
+    binding_name: str,
+    existing: Optional[Dict[str, str]] = None,
+) -> Callable[[], Dict[str, Any]]:
+    """Renders the per-model (execution-layer) parameter widgets a binding
+    declares in its description.yaml ``model_input_parameters`` block.
+
+    These are the launch knobs that vary *per model* on a shared server
+    (n_gpu_layers, ctx_size, flash_attn, …). Values are read back as a plain
+    dict keyed by the declared parameter name so they can be persisted on the
+    model profile (and forwarded to the binding at instantiation).
+
+    Returns a ``read()`` callable yielding ``{param_name: value}``.
+    """
+    existing = existing or {}
+    schema = env.model_profile_schema(modality, binding_name) if binding_name else []
+    widgets: Dict[str, Any] = {}
+
+    if not schema:
+        return lambda: {}
+
+    for p in schema:
+        pname = p.get("name", "")
+        ptype = p.get("type", "str")
+        pdesc = p.get("description", "")
+        pdefault = p.get("default")
+        existing_val = existing.get(pname.upper())
+        if existing_val is None:
+            existing_val = existing.get(pname.lower())
+
+        with ui.column().classes("w-full gap-0.5 mb-1"):
+            if ptype == "bool":
+                if existing_val is not None and not isinstance(existing_val, bool):
+                    init = str(existing_val).lower().strip() in ("true", "1", "yes", "y", "on")
+                elif isinstance(existing_val, bool):
+                    init = existing_val
+                else:
+                    init = bool(pdefault)
+                widgets[pname] = ui.switch(pname.replace("_", " ").title(), value=init).props("dense")
+            elif ptype in ("int", "float"):
+                init = existing_val if existing_val is not None else pdefault
+                try:
+                    init = float(init) if ptype == "float" else int(init)
+                except (TypeError, ValueError):
+                    init = 0
+                widgets[pname] = ui.number(
+                    pname.replace("_", " ").title(),
+                    value=init,
+                    step=1 if ptype == "int" else 0.1,
+                ).classes("w-full").props("outlined dense")
+            else:
+                init = existing_val if existing_val is not None else (pdefault or "")
+                is_secret = any(s in pname.lower() for s in ("key", "token", "password", "secret"))
+                widgets[pname] = ui.input(
+                    pname.replace("_", " ").title(),
+                    value=str(init),
+                    password=is_secret,
+                    password_toggle_button=is_secret,
+                ).classes("w-full").props("outlined dense clearable")
+            if pdesc:
+                ui.label(pdesc[:140]).classes("text-[11px] text-slate-500 pl-1")
+
+    def read_values() -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for name, w in widgets.items():
+            val = w.value
+            if isinstance(val, str):
+                val = val.strip()
+            out[name] = val
+        return out
+
+    return read_values
+
+
+def _profile_form_body(
+    env: EnvStore,
+    modality: str,
+    existing: Optional[Dict[str, str]] = None,
+    alias: str = "",
+):
     existing = existing or {}
     binding_aliases = env.configured_binding_aliases(modality)
 
@@ -1579,6 +1689,39 @@ def _profile_form_body(env: EnvStore, modality: str, existing: Optional[Dict[str
                     ["1", "2", "3"], value=existing.get("ROUTING_COMPLEXITY", "1") or "1", label="Complexity Tier"
                 ).classes("flex-1").props("outlined dense")
 
+    # ── Per-model binding parameters (dynamic, driven by description.yaml) ──
+    # The linked binding may declare model_input_parameters (n_gpu_layers,
+    # ctx_size, flash_attn, reasoning, …). These vary per model on a shared
+    # server and belong on THIS profile, not on the binding instance.
+    existing_extra = env.profile_extra_params(modality, alias) if (alias and existing) else {}
+    binding_params_area = ui.column().classes("w-full gap-1")
+    binding_params_reader: Dict[str, Any] = {"read": lambda: {}}
+    binding_params_state: Dict[str, Any] = {"binding_name": ""}
+
+    def _rebuild_binding_params():
+        binding_name = env.binding_name_for_alias(modality, binding_alias_select.value)
+        binding_params_state["binding_name"] = binding_name
+        binding_params_area.clear()
+        schema = env.model_profile_schema(modality, binding_name) if binding_name else []
+        if not schema:
+            binding_params_reader["read"] = lambda: {}
+            return
+        with binding_params_area:
+            with ui.expansion(
+                f"⚙️ Model Parameters ({len(schema)}) — {binding_name}",
+                icon="tune",
+            ).classes("w-full text-slate-900 dark:text-slate-100").props("dense"):
+                ui.label(
+                    "Launch parameters applied when this model is loaded on the server "
+                    "(e.g. GPU layers, context size, flash attention)."
+                ).classes("text-[11px] text-slate-500 pb-1")
+                binding_params_reader["read"] = _render_model_params_form(
+                    env, modality, binding_name, existing=existing_extra
+                )
+
+    binding_alias_select.on_value_change(lambda _: _rebuild_binding_params())
+    _rebuild_binding_params()
+
     def read():
         routing = {}
         if routing_widgets:
@@ -1599,6 +1742,7 @@ def _profile_form_body(env: EnvStore, modality: str, existing: Optional[Dict[str
             supported_reasoning_efforts=efforts_input.value if efforts_input else "",
             forced_context_size=ctx_input.value if ctx_input else "",
             routing=routing,
+            extra_params=binding_params_reader["read"](),
         )
 
     return read

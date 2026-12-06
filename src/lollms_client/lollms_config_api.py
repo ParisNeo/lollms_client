@@ -368,12 +368,14 @@ def get_binding_params(config_map: Dict[str, str], modality: str, alias: str) ->
 def get_model_profile_schema(modality: str, binding_name: str) -> List[Dict[str, Any]]:
     """
     Returns the *per-model* parameter schema declared by a binding in its
-    ``description.yaml`` under ``model_profiles_input_parameters``.
+    ``description.yaml`` under ``model_input_parameters``.
 
-    These are the parameters a spawned model profile may set independently
-    (e.g. ``n_gpu_layers``, ``context_size``, ``flash_attn`` for
-    ``llama_cpp_server``) — distinct from the binding-instance parameters
-    returned by ``get_binding_schema``.
+    These are the parameters the app sends to the binding to define a profile
+    — the model identity plus per-model launch knobs (e.g. ``n_gpu_layers``,
+    ``context_size``, ``flash_attn`` for ``llama_cpp_server``) — distinct from
+    the binding-instance parameters returned by ``get_binding_schema``.
+    Bindings that still declare a legacy ``model_profiles_input_parameters``
+    block are read from there as a fallback.
 
     Args:
         modality: one of SUPPORTED_MODALITIES.

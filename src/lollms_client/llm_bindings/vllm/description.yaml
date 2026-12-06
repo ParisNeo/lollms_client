@@ -1,17 +1,48 @@
-title: vLLM (Mutualized Daemon Server)
+title: vLLM (Managed Models / External Service)
 author: ParisNeo
 creation_date: 2025-08-13
-last_update_date: 2026-09-25
+last_update_date: 2026-12-06
 description: >
-  High-performance vLLM binding with cross-process server mutualization.
-  The first instance launches a detached OpenAI-compatible server daemon,
-  and subsequent instances across processes automatically share the same
-  running model, memory pools, and continuous batching engine. Includes
-  production-grade recipes for MTP, quantized KV cache, and chunked prefill.
+  High-performance vLLM binding with two deployment modes and cross-process
+  server mutualization.
+
+  In **managed** mode the binding owns a models folder (default
+  `data/llm/vllm/models`), downloads models into it, and lazily spawns detached
+  OpenAI-compatible vLLM server daemons on demand — one daemon per model profile.
+  It can run several profiles simultaneously and evicts the Least-Recently-Used
+  model when `max_active_models` is reached, or auto-stops idle daemons after
+  `idle_timeout` seconds. The first instance to load a model launches the daemon;
+  subsequent instances across processes share the same running server.
+
+  In **external** mode the binding only connects to a pre-existing vLLM service
+  reachable at `host_address` (no local spawning).
 global_input_parameters:
+  - name: deployment_mode
+    type: str
+    description: "Deployment mode: 'managed' (local daemons + models folder) or 'external' (connect to a remote vLLM service)."
+    mandatory: false
+    default: "managed"
+    options:
+      - managed
+      - external
+  - name: host_address
+    type: str
+    description: "External mode: full base URL of a remote vLLM OpenAI-compatible service (e.g. 'http://localhost:8000'). Used only when deployment_mode is 'external'."
+    mandatory: false
+    default: ""
+  - name: models_folder
+    type: str
+    description: "Managed mode: folder that holds downloaded models (created if missing)."
+    mandatory: false
+    default: "data/llm/vllm/models"
+  - name: max_active_models
+    type: int
+    description: "Maximum simultaneous model daemons (-1 = unlimited). Least-Recently-Used models are evicted when the cap is reached."
+    mandatory: false
+    default: 1
   - name: host
     type: str
-    description: "The host interface for the vLLM server (default: 127.0.0.1)."
+    description: "The host interface for the local vLLM server (default: 127.0.0.1)."
     mandatory: false
     default: "127.0.0.1"
   - name: port
@@ -19,134 +50,32 @@ global_input_parameters:
     description: "Specific port for the vLLM server (leave blank/0 for auto-free port)."
     mandatory: false
     default: 0
-  - name: tensor_parallel_size
-    type: int
-    description: "Number of GPUs for tensor parallelism (default: 1)."
-    mandatory: false
-    default: 1
-  - name: pipeline_parallel_size
-    type: int
-    description: "Number of pipeline stages across multiple nodes/GPUs (default: 1)."
-    mandatory: false
-    default: 1
-  - name: gpu_memory_utilization
-    type: float
-    description: "Fraction of GPU VRAM to reserve for vLLM (0.0 to 1.0, default: 0.9)."
-    mandatory: false
-    default: 0.9
-  - name: max_model_len
-    type: int
-    description: "Maximum context length in tokens (leave blank for model default)."
-    mandatory: false
-    default: null
-  - name: dtype
-    type: str
-    description: "Data type for model weights ('auto', 'bfloat16', 'float16')."
-    mandatory: false
-    default: "auto"
-    options:
-      - auto
-      - bfloat16
-      - float16
-  - name: quantization
-    type: str
-    description: "Weight quantization method ('awq', 'gptq', 'fp8', 'bitsandbytes')."
-    mandatory: false
-    default: ""
-  - name: kv_cache_dtype
-    type: str
-    description: "Data type for KV cache storage ('auto', 'fp8', 'fp8_e4m3', 'fp8_e5m2'). Using fp8 halves KV cache VRAM."
-    mandatory: false
-    default: "auto"
-    options:
-      - auto
-      - fp8
-      - fp8_e4m3
-      - fp8_e5m2
-  - name: block_size
-    type: int
-    description: "Token block size for contiguous chunks in PagedAttention (16 or 32)."
-    mandatory: false
-    default: 16
-    options:
-      - 16
-      - 32
-  - name: enable_prefix_caching
-    type: bool
-    description: "Enables automatic prefix caching to reuse KV blocks for repeated system prompts."
-    mandatory: false
-    default: true
-  - name: enable_chunked_prefill
-    type: bool
-    description: "Enables chunked prefill to interleave prompt prefill chunks with token generation."
-    mandatory: false
-    default: true
-  - name: max_num_batched_tokens
-    type: int
-    description: "Maximum number of batched tokens per iteration (e.g. 4096 or 8192)."
-    mandatory: false
-    default: null
-  - name: max_num_seqs
-    type: int
-    description: "Maximum number of concurrent sequences to schedule."
-    mandatory: false
-    default: null
-  - name: speculative_config
-    type: str
-    description: "JSON string for speculative decoding / MTP (e.g. '{\"method\":\"mtp\",\"num_speculative_tokens\":1}')."
-    mandatory: false
-    default: ""
-  - name: tool_call_parser
-    type: str
-    description: "Native tool parser for OpenAI tool calling ('hermes', 'llama3_json', 'mistral', 'qwen3_coder')."
-    mandatory: false
-    default: ""
-    options:
-      - hermes
-      - llama3_json
-      - mistral
-      - qwen3_coder
-      - deepseek_v32
-  - name: reasoning_parser
-    type: str
-    description: "Reasoning parser for thinking models ('deepseek_r1', 'qwen3')."
-    mandatory: false
-    default: ""
-    options:
-      - deepseek_r1
-      - qwen3
-  - name: enable_expert_parallel
-    type: bool
-    description: "Enable expert parallelism for MoE models (DeepSeek, MiMo, Qwen-MoE)."
-    mandatory: false
-    default: false
-  - name: trust_remote_code
-    type: bool
-    description: "Whether to trust remote code from Hugging Face."
-    mandatory: false
-    default: false
-  - name: enforce_eager
-    type: bool
-    description: "Enforce eager execution mode instead of CUDA graphs."
-    mandatory: false
-    default: false
-  - name: cpu_offload_gb
-    type: float
-    description: "GiB of CPU RAM to allocate for offloading weights or KV blocks."
-    mandatory: false
-    default: null
   - name: idle_timeout
     type: float
-    description: "Seconds of inactivity before daemon automatically terminates (default: 600)."
+    description: "Seconds of inactivity before a managed daemon is auto-stopped (<= 0 disables the watchdog)."
     mandatory: false
     default: 600.0
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Per-profile (per-model) parameters — the single canonical block the app sends
+# to the binding to *define a profile*.
+#
+# It holds the model identity plus every knob that legitimately differs from one
+# model to another and maps directly to vLLM's OpenAI server CLI flags (e.g. a
+# 70B needs tensor_parallel_size=2; a reasoning model needs a reasoning_parser;
+# a long-context model needs a big max_model_len). The wizard, profile
+# auto-generation, and the headless API read this block to populate each profile;
+# the client forwards the chosen keys into `binding_config`, which this binding
+# consumes from `kwargs` verbatim.
+# ─────────────────────────────────────────────────────────────────────────────
 model_input_parameters:
+  # ── Model identity ──
   - name: model_name
     type: str
     description: "The Hugging Face repo ID or local path of the model."
     mandatory: true
     default: ""
+  # ── Multimodal / reasoning capability flags ──
   - name: glm_image_embedding
     type: bool
     description: "Enable GLM-5.3-Flash / GLM-4V compatible sequential image embedding format."
@@ -162,6 +91,111 @@ model_input_parameters:
     description: "Comma-separated list of reasoning effort levels (e.g. 'low, medium, high')."
     mandatory: false
     default: ""
+  # ── Parallelism / memory budget ──
+  - name: tensor_parallel_size
+    type: int
+    description: "Number of GPUs for tensor parallelism for this model."
+    mandatory: false
+    default: 1
+  - name: pipeline_parallel_size
+    type: int
+    description: "Number of pipeline stages for this model."
+    mandatory: false
+    default: 1
+  - name: gpu_memory_utilization
+    type: float
+    description: "Fraction of GPU VRAM to reserve for this model (0.0-1.0)."
+    mandatory: false
+    default: 0.9
+  - name: max_model_len
+    type: int
+    description: "Maximum context length in tokens for this model (blank = model default)."
+    mandatory: false
+    default: null
+  - name: cpu_offload_gb
+    type: float
+    description: "GiB of CPU RAM to offload weights/KV to."
+    mandatory: false
+    default: null
+  # ── Numerics / quantisation ──
+  - name: dtype
+    type: str
+    description: "Weight data type ('auto', 'bfloat16', 'float16')."
+    mandatory: false
+    default: "auto"
+    options: [auto, bfloat16, float16]
+  - name: quantization
+    type: str
+    description: "Weight quantization method ('awq', 'gptq', 'fp8', 'bitsandbytes')."
+    mandatory: false
+    default: ""
+  - name: kv_cache_dtype
+    type: str
+    description: "KV cache data type ('auto', 'fp8', 'fp8_e4m3', 'fp8_e5m2')."
+    mandatory: false
+    default: "auto"
+    options: [auto, fp8, fp8_e4m3, fp8_e5m2]
+  - name: block_size
+    type: int
+    description: "Token block size for PagedAttention (16 or 32)."
+    mandatory: false
+    default: 16
+    options: [16, 32]
+  # ── Scheduling / throughput ──
+  - name: enable_prefix_caching
+    type: bool
+    description: "Reuse KV blocks for repeated prompts."
+    mandatory: false
+    default: true
+  - name: enable_chunked_prefill
+    type: bool
+    description: "Interleave prompt prefill with token generation."
+    mandatory: false
+    default: true
+  - name: max_num_batched_tokens
+    type: int
+    description: "Maximum batched tokens per iteration."
+    mandatory: false
+    default: null
+  - name: max_num_seqs
+    type: int
+    description: "Maximum concurrent sequences."
+    mandatory: false
+    default: null
+  # ── Advanced features ──
+  - name: speculative_config
+    type: str
+    description: "JSON string for speculative decoding / MTP."
+    mandatory: false
+    default: ""
+  - name: enable_expert_parallel
+    type: bool
+    description: "Enable expert parallelism for MoE models."
+    mandatory: false
+    default: false
+  - name: enforce_eager
+    type: bool
+    description: "Enforce eager execution mode instead of CUDA graphs."
+    mandatory: false
+    default: false
+  - name: trust_remote_code
+    type: bool
+    description: "Whether to trust remote code from Hugging Face."
+    mandatory: false
+    default: false
+  # ── Parsers (native tool calling & reasoning) ──
+  - name: tool_call_parser
+    type: str
+    description: "Native tool parser ('hermes', 'llama3_json', 'mistral', 'qwen3_coder', 'deepseek_v32')."
+    mandatory: false
+    default: ""
+    options: [hermes, llama3_json, mistral, qwen3_coder, deepseek_v32]
+  - name: reasoning_parser
+    type: str
+    description: "Reasoning parser for thinking models ('deepseek_r1', 'qwen3')."
+    mandatory: false
+    default: ""
+    options: [deepseek_r1, qwen3]
 
 presets:
   - id: deepseek_r1_mtp
@@ -239,6 +273,93 @@ presets:
       enable_chunked_prefill: true
 
 commands:
+  - name: pull_model
+    title: Download Model from Hugging Face
+    description: "Downloads a full model snapshot from Hugging Face into the managed models folder."
+    parameters:
+      - name: repo_id
+        type: str
+        description: "Hugging Face repository ID (e.g. 'Qwen/Qwen2.5-7B-Instruct')."
+        mandatory: true
+      - name: local_name
+        type: str
+        description: "Folder name under models_folder (defaults to the repo id with '/' replaced by '__')."
+        mandatory: false
+        default: ""
+      - name: revision
+        type: str
+        description: "Git revision / branch / tag to download (optional)."
+        mandatory: false
+        default: ""
+    output:
+      - name: status
+        type: bool
+        description: "True on success."
+      - name: message
+        type: str
+        description: "Result message."
+      - name: model_name
+        type: str
+        description: "The folder name under which the model was stored."
+    callback:
+      - name: status
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: Qwen2.5 7B Instruct (general chat)
+        description: Balanced 7B chat model, good on a single 24GB GPU.
+        size: "~15 GB (bfloat16)"
+        parameters:
+          repo_id: Qwen/Qwen2.5-7B-Instruct
+          local_name: Qwen2.5-7B-Instruct
+      - name: Qwen2.5-Coder 7B Instruct (coding)
+        description: Strong coding assistant.
+        size: "~15 GB (bfloat16)"
+        parameters:
+          repo_id: Qwen/Qwen2.5-Coder-7B-Instruct
+          local_name: Qwen2.5-Coder-7B-Instruct
+      - name: Llama 3.1 8B Instruct
+        description: Meta Llama 3.1 8B instruction-tuned model.
+        size: "~16 GB (bfloat16)"
+        parameters:
+          repo_id: meta-llama/Llama-3.1-8B-Instruct
+          local_name: Llama-3.1-8B-Instruct
+      - name: Mistral 7B Instruct v0.3
+        description: Fast, capable 7B Mistral model.
+        size: "~15 GB (bfloat16)"
+        parameters:
+          repo_id: mistralai/Mistral-7B-Instruct-v0.3
+          local_name: Mistral-7B-Instruct-v0.3
+    zoo:
+      models:
+        qwen2_5_7b:
+          repo: Qwen/Qwen2.5-7B-Instruct
+          local_name: Qwen2.5-7B-Instruct
+          variants:
+            - name: "Qwen2.5 7B Instruct"
+              local_name: Qwen2.5-7B-Instruct
+        qwen2_5_coder_7b:
+          repo: Qwen/Qwen2.5-Coder-7B-Instruct
+          local_name: Qwen2.5-Coder-7B-Instruct
+          variants:
+            - name: "Qwen2.5-Coder 7B Instruct"
+              local_name: Qwen2.5-Coder-7B-Instruct
+        llama_3_1_8b:
+          repo: meta-llama/Llama-3.1-8B-Instruct
+          local_name: Llama-3.1-8B-Instruct
+          variants:
+            - name: "Llama 3.1 8B Instruct"
+              local_name: Llama-3.1-8B-Instruct
+        mistral_7b:
+          repo: mistralai/Mistral-7B-Instruct-v0.3
+          local_name: Mistral-7B-Instruct-v0.3
+          variants:
+            - name: "Mistral 7B Instruct v0.3"
+              local_name: Mistral-7B-Instruct-v0.3
+
   - name: install_vllm
     title: Install vLLM
     description: "Installs vLLM and optimal PyTorch dependencies using uv or pip."

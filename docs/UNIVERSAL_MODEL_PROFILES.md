@@ -1369,9 +1369,12 @@ from `description.yaml`** (§9.5) is mandatory before writing a profile.
 1. `list_bindings(modality)` → does the binding exist? (§9.4.1)
 2. `get_binding_schema(binding_name, modality)` → which params? (§9.5.1)
 3. Cross-check heavy/optional params against the binding's `description.yaml`
-   `model_profiles_input_parameters` (e.g. `llama_cpp_server` declares
+   `model_input_parameters` block (e.g. `llama_cpp_server` declares
    `ctx_size`, `n_gpu_layers`, `flash_attn`, `reasoning`, …, which is where
-   per-model tuning belongs).
+   per-model tuning belongs). Older bindings may declare these under a legacy
+   `model_profiles_input_parameters` block; `get_model_profile_schema` merges
+   both, so read per-model fields through that helper rather than picking one
+   block by hand.
 4. Write `binding_config` for the **connection-scoped** params only; per-model
    params go in the **model profile**, not the binding config.
 
@@ -1395,9 +1398,10 @@ for p in schema:
     print(f"{p['name']:<22} {p['type']:<6} default={p['default']!r}")
 
 # 3. Fetch per-model parameters (these belong to LollmsModelProfile)
-from lollms_client.lollms_bindings_utils import get_binding_desc
-desc = get_binding_desc("llama_cpp_server", "llm")
-profile_params = desc.get("model_profiles_input_parameters", [])
+#    get_model_profile_schema merges model_input_parameters + the legacy
+#    model_profiles_input_parameters block (deduplicated by name).
+from lollms_client.lollms_config_api import get_model_profile_schema
+profile_params = get_model_profile_schema("llm", "llama_cpp_server")
 for p in profile_params:
     print(f"{p['name']:<22} {p['type']:<6} default={p['default']!r}")
 ```
@@ -1410,7 +1414,7 @@ constructing a binding profile. If you skip it, you are guessing at the
 
 > **Common pitfall — "I set `n_gpu_layers=32` but the model is CPU-only."**
 > `n_gpu_layers` is a **model-profile** parameter of `llama_cpp_server`
-> (declared under `model_profiles_input_parameters`), not a **binding-level**
+> (declared under `model_input_parameters`), not a **binding-level**
 > parameter. `build_client_config` copies it into the model profile's
 > execution kwargs and the binding reads it from `kwargs` at construction.
 > If you put it inside `binding_config` on a *different* profile that shares
@@ -1480,17 +1484,22 @@ client = LollmsClient(
 )
 ```
 
-#### 9.5.1b Reading `model_profiles_input_parameters` from the description
+#### 9.5.1b Reading per-model parameters from the description
 
-`get_binding_schema` intentionally merges **`global_input_parameters`** and
-**`model_input_parameters`**, but *skips* the more granular
-**`model_profiles_input_parameters`** block — that block is reserved for the
-**execution layer** (model profile) and must be staged separately by host apps
-that build both tiers. Example — the block from
+`get_binding_schema` merges **`global_input_parameters`** with the model
+identity (`model_name` from **`model_input_parameters`**) for the
+**connection layer**. The **execution layer** (model profile) is declared under
+the same **`model_input_parameters`** block — the model identity *plus* every
+per-model launch knob. Read it through
+`get_model_profile_schema(modality, binding_name)`, which also merges a legacy
+`model_profiles_input_parameters` block (deduplicated by name) for older
+bindings. Example — the per-model block from
 `llama_cpp_server/description.yaml`:
 
 ```yaml
-model_profiles_input_parameters:
+model_input_parameters:
+  - name: model_name
+    type: str
   - name: ctx_size
     type: int
   - name: n_gpu_layers
@@ -1534,11 +1543,12 @@ These are the fields you place **inside a `LollmsModelProfile` as
 server launch command on load.
 
 > **Practical rule**: `global_input_parameters` → binding profile's
-> `binding_config`. `model_input_parameters` → the `model_name` field (already
-> documented above). `model_profiles_input_parameters` → per-model launch
-> args, forwarded to the binding constructor *via the model profile*. Any
-> launch arg that is *legitimate per model* (VRAM budget, context size,
-> quantization paths) belongs here.
+> `binding_config`. `model_input_parameters` → the per-profile fields: the
+> `model_name` identity **and** the per-model launch args, forwarded to the
+> binding constructor *via the model profile*. Any launch arg that is
+> *legitimate per model* (VRAM budget, context size, quantization paths)
+> belongs here. Legacy `model_profiles_input_parameters` is read and merged
+> transparently — do not depend on it in new bindings.
 
 #### 9.5.2 `get_binding_desc` — Low-Level Description Loader (from `lollms_bindings_utils`)
 
@@ -1824,7 +1834,7 @@ A single-page summary for the three attachment commands described in
 |---|---|---|
 | `list_bindings("llm")` | available binding names | profile `binding_name` |
 | `get_binding_schema(name, "llm")` | connection-layer params | `binding_config` |
-| `get_binding_desc(name, "llm")["model_profiles_input_parameters"]` | per-model launch flags | model profile kwargs |
+| `get_model_profile_schema("llm", name)` *(merges `model_input_parameters` + legacy `model_profiles_input_parameters`)* | per-model launch flags | model profile kwargs |
 | `get_binding_desc(name, "llm")["commands"]` | command list + param schemas | direct `binding.<cmd>(**params)` |
 | `get_binding_desc(name, "llm")["commands"][i]["templates"]` | pre-baked parameter recipes | `pull_model` / `download_from_zoo` |
 | `binding.get_zoo()` | zoo entries derived from `templates` | `download_from_zoo(index)` |

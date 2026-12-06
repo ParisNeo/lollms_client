@@ -7,7 +7,7 @@ Two files describe everything you need:
 
 | File | Purpose |
 |------|---------|
-| `llm_bindings/<binding>/description.yaml` | Declares the configurable fields (`global_input_parameters`, `model_input_parameters`, `model_profiles_input_parameters`) plus `commands` (e.g. `pull_model`) and their `templates`. |
+| `llm_bindings/<binding>/description.yaml` | Declares the configurable fields (`global_input_parameters`, `model_input_parameters`) plus `commands` (e.g. `pull_model`) and their `templates`. |
 | `llm_bindings/<binding>/zoo.yaml` | Curated catalog of downloadable models (repo ids, GGUF variants, size, mmproj files). |
 
 Both are plain YAML and are exposed to Python through public APIs, so you never have to hard-code a binding's field names.
@@ -16,11 +16,12 @@ Both are plain YAML and are exposed to Python through public APIs, so you never 
 
 ## 1. Discover the binding's fields
 
-Every binding ships a `description.yaml`. Its parameters are split into three tiers:
+Every binding ships a `description.yaml`. Its parameters are split into two tiers:
 
 - **`global_input_parameters`** — one-time, instance-level settings (server host/port, paths, capacity limits). Passed once when creating the binding.
-- **`model_input_parameters`** — the bare minimum needed to select a model (usually just `model_name`).
-- **`model_profiles_input_parameters`** — the per-model launch knobs that legitimately differ from one model to the next (`ctx_size`, `n_gpu_layers`, `n_parallel`, `flash_attn`, …). These are the fields you populate per model when configuring from the zoo.
+- **`model_input_parameters`** — the **single canonical** declaration of everything the app sends to *define a profile*: the model identity (`model_name`) **and** the per-model launch knobs that legitimately differ from one model to the next (`ctx_size`, `n_gpu_layers`, `n_parallel`, `flash_attn`, …). These are the fields you populate per model when configuring from the zoo.
+
+> **Legacy fallback:** older bindings may still split their per-model knobs into a separate `model_profiles_input_parameters` block. The configuration engine (`get_model_profile_schema` / `_get_model_profile_schema`) **merges** both blocks, deduplicating by parameter name, so either declaration is honoured. New bindings should declare every per-model knob under `model_input_parameters` only.
 
 Load the raw description via the manager:
 
@@ -35,8 +36,11 @@ bindings = manager.get_available_bindings()
 llama_desc = next(b for b in bindings if b["binding_name"] == "llama_cpp_server")
 
 global_fields   = llama_desc.get("global_input_parameters", [])
-model_fields    = llama_desc.get("model_input_parameters", [])
-profile_fields  = llama_desc.get("model_profiles_input_parameters", [])
+
+# Per-profile fields: model identity + per-model launch knobs, declared under
+# `model_input_parameters` (the engine also merges a legacy
+# `model_profiles_input_parameters` block when present).
+profile_fields  = llama_desc.get("model_input_parameters", [])
 
 for f in profile_fields:
     print(f["name"], f["type"], f.get("default"))
@@ -91,14 +95,14 @@ A zoo entry tells you **which repo + file to download**, and its `context_size` 
 A model configuration combines:
 
 1. **The zoo entry** — `repo`, `variants[i].file`, optional `mmproj_files`.
-2. **The profile fields** — every `model_profiles_input_parameters` key, seeded with defaults and overridden by your choices.
+2. **The profile fields** — every `model_input_parameters` key, seeded with defaults and overridden by your choices.
 
 ```python
 from lollms_client.lollms_llm_binding import LollmsLLMBindingManager
 
 manager = LollmsLLMBindingManager()
 desc = next(b for b in manager.get_available_bindings() if b["binding_name"] == "llama_cpp_server")
-profile_fields = desc["model_profiles_input_parameters"]
+profile_fields = desc["model_input_parameters"]
 
 # ---- choose a zoo model + quant ----
 probe = manager.create_binding("llama_cpp_server", models_path="data/models/llama_cpp_models")
@@ -122,7 +126,7 @@ for spec in profile_fields:
     name = spec["name"]
     model_profile_config[name] = overrides.get(name, spec.get("default"))
 
-# selected GGUF file drives model_name (from model_input_parameters)
+# the selected GGUF file drives model_name (also a model_input_parameters key)
 model_profile_config["model_name"] = variant["file"]
 ```
 
@@ -202,7 +206,7 @@ desc    = next(b for b in manager.get_available_bindings()
                if b["binding_name"] == "llama_cpp_server")
 
 global_fields  = desc["global_input_parameters"]
-profile_fields = desc["model_profiles_input_parameters"]
+profile_fields = desc["model_input_parameters"]
 
 # instance-level config, defaults from the global tier
 binding_config = {f["name"]: f.get("default") for f in global_fields}
@@ -231,7 +235,7 @@ Because every key comes from the binding's own `description.yaml`, this pattern 
 
 | Need | Where |
 |------|-------|
-| Configurable fields for a binding | `description.yaml` → `global_input_parameters`, `model_input_parameters`, `model_profiles_input_parameters` |
+| Configurable fields for a binding | `description.yaml` → `global_input_parameters`, `model_input_parameters` (per-profile: model identity + launch knobs; legacy `model_profiles_input_parameters` is still merged) |
 | Downloadable models, quants, sizes, mmproj | `zoo.yaml` → `models.<repo>.{repo, variants, mmproj_files, context_size}` |
 | Programmatic description access | `LollmsLLMBindingManager().get_available_bindings()` |
 | Programmatic zoo access | `binding.get_zoo()` |

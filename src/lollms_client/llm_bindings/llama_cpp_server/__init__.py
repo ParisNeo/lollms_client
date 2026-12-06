@@ -269,11 +269,12 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         # The description.yaml declares launch-related knobs (ctx_size,
         # n_gpu_layers, n_threads, n_parallel, batch_size, flash_attn, mmap,
         # mlock, rope_*, tensor_split, main_gpu, cache_type_k/v, multimodal,
-        # reasoning, reasoning_budget) under `model_profiles_input_parameters`,
-        # so per-profile values flow here inside `binding_config` and land in
-        # `kwargs` unchanged. Binding-level defaults (from the global tier)
-        # remain valid as fallbacks for callers that bypass profiles entirely.
-        # We read the ones that exist in kwargs with their historical defaults.
+        # reasoning, reasoning_budget) under the per-profile
+        # `model_input_parameters` block, so per-profile values flow here
+        # inside `binding_config` and land in `kwargs` unchanged. Binding-level
+        # defaults (from the global tier) remain valid as fallbacks for callers
+        # that bypass profiles entirely. We read the ones that exist in kwargs
+        # with their historical defaults.
         super().__init__(BindingName, **kwargs)
         self.config = kwargs
 

@@ -1,9 +1,13 @@
 """Regression tests for per-model (per-profile) parameter declaration.
 
 A binding opts into per-model configuration by declaring, in its
-``description.yaml``::
+``description.yaml``, the model identity **and** every per-model launch knob
+inside the single canonical ``model_input_parameters`` block::
 
-    model_profiles_input_parameters:
+    model_input_parameters:
+      - name: model_name
+        type: str
+        default: ""
       - name: n_gpu_layers
         type: int
         mandatory: false
@@ -13,6 +17,10 @@ A binding opts into per-model configuration by declaring, in its
 Those parameters belong to *each profile* of the binding — not to the
 binding instance — so a spawner binding can vary ``n_gpu_layers``,
 ``context_size``, ``flash_attn``, ``chat_format``, ... per model.
+
+Legacy bindings that still declare a separate ``model_profiles_input_parameters``
+block are supported: the schema helper merges both blocks (see
+``test_legacy_profile_block_is_merged``).
 
 The mechanism is validated end-to-end through the visible wizard helpers:
 schema discovery, profile configuration, edit-menu backfill, auto-generation
@@ -34,11 +42,9 @@ _FAKE_LLAMACPP_DESC: Dict[str, Any] = {
     "global_input_parameters": [
         {"name": "host", "type": "str", "mandatory": False, "default": "127.0.0.1"},
     ],
+    # Single canonical block: model identity + per-model launch knobs.
     "model_input_parameters": [
         {"name": "model_name", "type": "str", "mandatory": True, "default": ""},
-    ],
-    # The mechanism being tested:
-    "model_profiles_input_parameters": [
         {"name": "n_gpu_layers", "type": "int", "mandatory": False, "default": -1,
          "description": "Layers offloaded to GPU (-1 = all)."},
         {"name": "context_size", "type": "int", "mandatory": False, "default": 4096,
@@ -125,7 +131,7 @@ def test_schema_skips_framework_keys(monkeypatch):
     """Framework-managed keys (MODEL_NAME, BINDING_ALIAS, IS_DEFAULT) must not
     leak into user-declared per-model parameters even if the YAML tries to."""
     desc = {
-        "model_profiles_input_parameters": [
+        "model_input_parameters": [
             {"name": "model_name", "type": "str"},
             {"name": "binding_alias", "type": "str"},
             {"name": "is_default", "type": "bool"},
@@ -135,6 +141,29 @@ def test_schema_skips_framework_keys(monkeypatch):
     monkeypatch.setattr(wizard, "_get_binding_description", lambda *a, **kw: desc)
     schema = wizard._get_model_profile_schema("llm", "llama_cpp_server")
     assert [p["name"] for p in schema] == ["context_size"]
+
+
+def test_legacy_profile_block_is_merged(monkeypatch):
+    """Backward compatibility: a binding that still splits knobs into the legacy
+    ``model_profiles_input_parameters`` block must be merged with the canonical
+    ``model_input_parameters`` block (deduplicated by name, framework keys
+    filtered)."""
+    desc = {
+        "model_input_parameters": [
+            {"name": "model_name", "type": "str"},          # framework key → filtered
+            {"name": "ctx_size", "type": "int", "default": 8192},
+        ],
+        "model_profiles_input_parameters": [
+            {"name": "ctx_size", "type": "int", "default": 4096},  # duplicate → dropped
+            {"name": "n_gpu_layers", "type": "int", "default": -1},
+        ],
+    }
+    monkeypatch.setattr(wizard, "_get_binding_description", lambda *a, **kw: desc)
+    schema = wizard._get_model_profile_schema("llm", "llama_cpp_server")
+    names = [p["name"] for p in schema]
+    assert names == ["ctx_size", "n_gpu_layers"]
+    # The canonical model_input_parameters value wins on the duplicate name.
+    assert {p["name"]: p for p in schema}["ctx_size"]["default"] == 8192
 
 
 # ── Profile creation writes per-model parameters ─────────────────────────────
@@ -227,6 +256,65 @@ def test_config_api_get_model_profile_schema(fake_binding_desc):
 
 
 # ── Profile → binding_config propagation (unchanged contract, verified) ─────
+
+# ── Binding config scoping (no profile/command/foreign-key pollution) ───────
+
+def test_binding_config_scoped_to_selected_alias_only(monkeypatch):
+    """When building a profile, the temporary client / binding must be
+    constructed from ONLY the selected binding alias's own keys. Profile keys,
+    command keys, and other bindings' parameters must never leak in — the
+    historical bug built the client against the wrong binding config."""
+    desc = {
+        "global_input_parameters": [
+            {"name": "models_path", "type": "str"},
+            {"name": "host", "type": "str"},
+            {"name": "max_active_models", "type": "int", "default": 1},
+        ],
+        "model_input_parameters": [
+            {"name": "model_name", "type": "str"},
+        ],
+    }
+    monkeypatch.setattr(wizard, "_get_binding_description", lambda *a, **kw: desc)
+
+    cfg: Dict[str, str] = {
+        "LLM_BINDINGS_MAIN_BINDING_NAME": "llama_cpp_server",
+        "LLM_BINDINGS_MAIN_MODELS_PATH": "data/models/main_models",
+        "LLM_BINDINGS_MAIN_HOST": "127.0.0.1",
+        "LLM_BINDINGS_MAIN_MAX_ACTIVE_MODELS": "3",
+        # Foreign binding — must not leak.
+        "LLM_BINDINGS_OTHER_BINDING_NAME": "ollama",
+        "LLM_BINDINGS_OTHER_HOST": "http://foreign:1234",
+        # Profile keys — must not leak.
+        "LLM_PROFILES_BIG_BINDING_ALIAS": "main",
+        "LLM_PROFILES_BIG_MODEL_NAME": "qwen.gguf",
+        "LLM_PROFILES_BIG_N_GPU_LAYERS": "24",
+        # Command keys — must not leak.
+        "LLM_CMDS_MAIN_PULL_REPO_ID": "x/y",
+    }
+
+    built = wizard._binding_config_from_alias("llm", "main", "llama_cpp_server", cfg)
+
+    assert built["models_path"] == "data/models/main_models"
+    assert built["host"] == "127.0.0.1"
+    assert built["max_active_models"] == 3  # int coerced from declared type
+    assert "n_gpu_layers" not in built
+    assert "repo_id" not in built
+    assert built.get("host") != "http://foreign:1234"
+
+
+def test_binding_config_from_alias_is_case_insensitive(monkeypatch):
+    """Config map keys may be lowercase; alias-scoped extraction must still
+    match them (the historical bug used a case-sensitive startswith)."""
+    desc = {"global_input_parameters": [{"name": "host", "type": "str"}]}
+    monkeypatch.setattr(wizard, "_get_binding_description", lambda *a, **kw: desc)
+
+    cfg = {
+        "llm_bindings_main_binding_name": "llama_cpp_server",
+        "llm_bindings_main_host": "127.0.0.1",
+    }
+    built = wizard._binding_config_from_alias("llm", "main", "llama_cpp_server", cfg)
+    assert built.get("host") == "127.0.0.1"
+
 
 def test_declared_params_propagate_into_binding_config(fake_binding_desc):
     """Unknown profile keys are merged into ``binding_config`` at client

@@ -73,28 +73,32 @@ global_input_parameters:
     mandatory: false
     default: "data/bin/llama_cpp_bin"
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Per-model (per-profile) parameters.
+#
+# ``model_input_parameters`` is the single canonical declaration of the
+# parameters the app sends to the binding to *define a profile*: the model
+# identity plus every per-model launch knob. These knobs drive llama-server
+# launch flags and legitimately differ from one model to another (a 7B Q4
+# fits fully on GPU with -1 layers, a 70B needs tensor_split; a 128k-context
+# model needs a big ctx_size while a 4k model would waste VRAM). They are
+# therefore declared at the *profile* level so the wizard, auto-generation,
+# and headless API can populate them per model — not once per binding instance.
+#
+# The client forwards each profile's non-framework keys into `binding_config`,
+# which the binding already consumes verbatim from `kwargs`. Nothing else is
+# required to plumb them.
+#
+# (The legacy ``model_profiles_input_parameters`` block is still merged by
+# ``_get_model_profile_schema`` for third-party bindings that have not yet
+# converged, but this binding declares everything here.)
+# ─────────────────────────────────────────────────────────────────────────────
 model_input_parameters:
   - name: model_name
     type: str
     description: "Filename of the GGUF model to load on startup."
     mandatory: false
     default: ""
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Per-model (per-profile) parameters.
-#
-# These knobs drive llama-server launch flags and legitimately differ from one
-# model to another (a 7B Q4 fits fully on GPU with -1 layers, a 70B needs
-# tensor_split; a 128k-context model needs a big ctx_size while a 4k model
-# would waste VRAM). They are therefore declared at the *profile* level so the
-# wizard, auto-generation, and headless API can populate them per model —
-# not once per binding instance.
-#
-# The client forwards each profile's non-framework keys into `binding_config`,
-# which the binding already consumes verbatim from `kwargs`. Nothing else is
-# required to plumb them.
-# ─────────────────────────────────────────────────────────────────────────────
-model_profiles_input_parameters:
   - name: ctx_size
     type: int
     description: "Per-model context window size (tokens). Larger contexts consume more VRAM."
