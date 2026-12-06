@@ -6,6 +6,10 @@ operator stays in control of long-running executions.
 
 > **Applies to**: `execute_python/sandbox_kernel.py ≥ current`,
 > `execute_python/execute_python.py`, `execute_python_data_query/execute_python_data_query.py`.
+>
+> **Companion doc**: [`SANDBOX_MODULE_ALLOWLIST.md`](SANDBOX_MODULE_ALLOWLIST.md)
+> — which modules user code may import and how the `data_query` / `standard` /
+> `authorized` profiles enforce it.
 
 ---
 

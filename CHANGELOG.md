@@ -3,7 +3,8 @@
 
 All notable changes to this project will be documented in this file.
 #
-- docs(discussion:forms): comprehensively document interactive `<lollms_form>` creation, grammar, events, and resume workflow in `lollms_discussion/README.md`
+- docs(sandbox:module_allowlist): add `docs/SANDBOX_MODULE_ALLOWLIST.md` documenting the `execute_python` import policy — `data_query`/`standard`/`authorized` profiles, the `DATA_QUERY_ALLOWED_MODULES` allowlist, every policy constant, and the dual enforcement layers (static AST gate + runtime import hook); cross-link from `TOOLSET_STAGING_AND_SANDBOX.md` and `execute_python_timeout_policy.md`
+- docs(discussion:forms): comprehensively document interactive `&lt;lollms_form>` creation, grammar, events, and resume workflow in `lollms_discussion/README.md`
 - perf(diffusers:daemon): prevent long test stalls and redundant dependency downloads by adding `auto_start_server` check in `ensure_server_is_running` across TTI, TTM, and TTV diffusers bindings
 - fix(discussion:create_new): reload existing discussion record when `id` is already in database instead of raising SQLite UNIQUE constraint error
 - fix(lcp:execute_tool): dynamically inspect `lcp_binding.execute_tool` parameter signatures before forwarding `tool_context` to support mock bindings

@@ -1013,31 +1013,174 @@ class WhisperSTTBinding(LollmsSTTBinding):
             worker.start()
 
     def _spawn_under_lock(self, wait: bool, timeout_s: int) -> None:
-        """
-        Does the actual provision+spawn under the cross-process FileLock.
+        """Provision + spawn the shared daemon under the cross-process FileLock.
 
-        Must never be called from the background worker thread (it would try to
-        acquire the same lock twice, or attempt to join itself). The worker uses
-        this directly; ``ensure_server_is_running`` uses this after its own
-        cooperative-join front matter.
+        This is the single, non-recursive lock-guarded worker: it acquires the
+        cross-process ``FileLock`` exactly once and then performs the real
+        launch via ``_launch_daemon``. It must never call ``start_server`` (that
+        would re-enter this method and re-acquire the same lock, deadlocking for
+        the full lock timeout).
         """
         lock_path = self.cache_dir / "whisper_server_spawn.lock"
         lock = FileLock(lock_path, timeout=timeout_s)
         try:
             with lock:
                 if self.is_server_running():
-                    ASCIIColors.green(
+                    ASCIIColors.debug(
                         f"Whisper shared daemon detected on {self.base_url}. Attached successfully."
                     )
                     return
                 ASCIIColors.info(f"Spawning shared Whisper server daemon on {self.base_url}...")
-                self.start_server(wait=wait, timeout_s=timeout_s)
+                self._launch_daemon(wait=wait, timeout_s=timeout_s)
         except Timeout:
+            # The lock is held by another live process that is spawning the
+            # daemon. If it came up meanwhile, attach to it; otherwise report a
+            # clear, actionable error (never a bare lock timeout).
             if self.is_server_running():
                 return
             raise RuntimeError(
-                f"Timed out waiting for Whisper shared daemon to start after {timeout_s}s."
+                f"Timed out after {timeout_s}s waiting for another process to "
+                "finish spawning the Whisper daemon, and the daemon is still not "
+                f"reachable at {self.base_url}. If a stale lock persists at "
+                f"'{lock_path}', delete it and retry."
             )
+
+    def _daemon_command(self) -> Optional[List[str]]:
+        """Builds the argv used to launch the FastAPI daemon (``server/main.py``).
+
+        The daemon parses its configuration exclusively from command-line flags
+        via ``argparse`` (``--host``, ``--port``, ``--cache-dir``, ...). In
+        particular ``--cache-dir`` is ``required=True`` in the child's parser, so
+        omitting it makes the child exit immediately with a usage error. Returns
+        ``None`` when the entry point cannot be located so the caller can raise a
+        precise error instead of spawning a doomed child.
+        """
+        server_main = Path(__file__).resolve().parent / "server" / "main.py"
+        if not server_main.exists():
+            return None
+        try:
+            python_exe = self._resolve_server_python()
+        except Exception:
+            python_exe = Path(sys.executable)
+
+        cache_dir = self.cache_dir
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        models_dir = self.models_dir or (cache_dir / "models")
+        try:
+            models_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        pid_file = cache_dir / "whisper_server.pid"
+
+        cmd = [
+            str(python_exe),
+            str(server_main),
+            "--host", str(self.host or "127.0.0.1"),
+            "--port", str(self.port),
+            "--cache-dir", str(cache_dir),
+            "--models-dir", str(models_dir),
+            "--pid-file", str(pid_file),
+        ]
+        token = self.service_key
+        if token:
+            cmd += ["--token", str(token)]
+        return cmd
+
+
+
+    def _launch_daemon(self, wait: bool, timeout_s: int) -> None:
+        """Spawns the daemon once (if not already up) and optionally waits.
+
+        Split out of ``_spawn_under_lock`` so the lock wrapper stays a pure
+        single-acquire guard. Never recurses back into the lock.
+        """
+        if self.is_server_running():
+            return
+        if self.server_process is not None and self.server_process.poll() is None:
+            # We already have a live child attached to this binding.
+            if wait:
+                self._wait_for_server(timeout_s)
+            return
+
+        cmd = self._daemon_command()
+        if cmd is None:
+            raise RuntimeError(
+                "Whisper server entry point 'server/main.py' could not be found "
+                "next to the binding module; cannot launch the daemon."
+            )
+
+        log_path = self.cache_dir / "whisper_server.log"
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            )
+        try:
+            log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+        except Exception:
+            log_handle = subprocess.DEVNULL
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                creationflags=creationflags,
+                start_new_session=(sys.platform != "win32"),
+            )
+        finally:
+            if hasattr(log_handle, "close") and log_handle is not subprocess.DEVNULL:
+                try:
+                    log_handle.close()
+                except Exception:
+                    pass
+
+        self.server_process = process
+        try:
+            self._write_pid_file(process.pid)
+        except Exception:
+            pass
+
+        if wait:
+            self._wait_for_server(timeout_s, process=process, log_path=log_path)
+
+    def _wait_for_server(
+        self,
+        timeout_s: int,
+        process: Optional[subprocess.Popen] = None,
+        log_path: Optional[Path] = None,
+    ) -> None:
+        """Polls ``is_server_running`` until the daemon answers or times out."""
+        deadline = time.time() + max(1, timeout_s)
+        while time.time() < deadline:
+            if self.is_server_running():
+                return
+            if process is not None and process.poll() is not None:
+                tail = ""
+                if log_path is not None:
+                    try:
+                        tail = self._read_log_tail(log_path, max_chars=2000)
+                    except Exception:
+                        tail = ""
+                raise RuntimeError(
+                    "Whisper daemon process exited before becoming ready "
+                    f"(exit code {process.returncode})."
+                    + (f"\n--- server log tail ---\n{tail}" if tail else "")
+                )
+            time.sleep(0.25)
+        tail = ""
+        if log_path is not None:
+            try:
+                tail = self._read_log_tail(log_path, max_chars=2000)
+            except Exception:
+                tail = ""
+        raise RuntimeError(
+            f"Whisper daemon did not become ready within {timeout_s}s."
+            + (f"\n--- server log tail ---\n{tail}" if tail else "")
+        )
 
     def _background_start_worker(self) -> None:
         """Body of the background starter: provision + launch, capturing errors."""
@@ -1456,107 +1599,60 @@ class WhisperSTTBinding(LollmsSTTBinding):
         return [m for m in modules if m in failures]
 
     def start_server(self, wait: bool = True, timeout_s: int = 120):
-        server_script = self.server_dir / "main.py"
-        if not server_script.exists():
-            raise FileNotFoundError(f"Whisper server script not found at {server_script}")
+        """Public entry point: attach to the daemon or spawn it under lock.
 
-        # Re-provision only when the interpreter is unknown or the venv it points
-        # at has since disappeared. In host-fallback mode `_venv_is_usable()` is
-        # always False, so we key the decision off `_server_python` alone.
-        needs_provisioning = (
-            self._server_python is None
-            or not Path(self._server_python).exists()
-        )
-        if needs_provisioning:
-            self.install_server_dependencies()
-
-        python_executable = self._server_python
-        if python_executable is None or not Path(python_executable).exists():
-            raise RuntimeError(
-                "Whisper server interpreter could not be resolved. "
-                f"Expected venv interpreter at '{self._venv_python_path(self.venv_dir)}' "
-                f"or a usable host interpreter. Check installed Python version (>= 3.9)."
-            )
-
-        log_path = self.cache_dir / "whisper_server.log"
-        log_handle = None
-        try:
-            # Line-buffered append so logs land on disk immediately.
-            log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
-
-            cmd = [
-                str(python_executable),
-                str(server_script),
-                "--host", str(self.host),
-                "--port", str(self.port),
-                "--cache-dir", str(self.cache_dir),
-                "--models-dir", str(self.models_dir),
-                "--batch-window", str(self.batch_window),
-                "--max-batch-size", str(self.max_batch_size),
-                "--pid-file", str(self.pid_file),
-            ]
-            if self.service_key:
-                cmd += ["--token", self.service_key]
-
-            ASCIIColors.info(f"Launching Whisper server: {' '.join(cmd)}")
-
-            creationflags = 0
-            if sys.platform == "win32":
-                # DETACHED_PROCESS so the daemon outlives this client; CREATE_NO_WINDOW
-                # to suppress a console window when launched from a GUI context.
-                creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-
-            # 🎬 Make the daemon inherit a PATH where the REAL ffmpeg/ffprobe win
-            # over any 0-byte Store alias stub, so whisper.load_audio/transcribe
-            # can decode compressed audio. Prepending the resolved bin dir is
-            # required because Windows search order would otherwise hit the
-            # WindowsApps stub first.
-            daemon_env = os.environ.copy()
-            if self._ffmpeg_dir:
-                daemon_env["PATH"] = self._ffmpeg_dir + os.pathsep + daemon_env.get("PATH", "")
-
-            self.server_process = subprocess.Popen(
-                cmd,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                creationflags=creationflags,
-                start_new_session=(sys.platform != "win32"),
-                env=daemon_env,
-            )
-            self._write_pid_file(self.server_process.pid)
-        except Exception:
-            if log_handle is not None:
-                log_handle.close()
-            raise
-        else:
-            if log_handle is not None:
-                log_handle.close()
-
-        if not wait:
+        This is intentionally a thin wrapper: the real, single-acquire spawn work
+        lives in ``_spawn_under_lock`` (which must NOT call back into this
+        method — doing so re-acquired the spawn FileLock and deadlocked).
+        """
+        if self.is_server_running():
             return
+        self._spawn_under_lock(wait=wait, timeout_s=timeout_s)
 
-        # Poll the health/status endpoint until the daemon answers or times out.
-        deadline = time.time() + timeout_s
-        last_error: Optional[str] = None
-        while time.time() < deadline:
+    def _reap_stale_port_listener(self) -> None:
+        """Free the configured port from a stale/foreign Whisper listener.
+
+        Called immediately before we spawn our own server so a daemon left
+        behind by a previous session (e.g. launched from a different venv)
+        can never make our child fail to bind with WinError 10048. Only
+        processes that actually look like a Whisper server are terminated;
+        unrelated programs holding the port are left untouched.
+        """
+        try:
             if self.is_server_running():
-                ASCIIColors.green(f"Whisper server is up on {self.base_url}.")
                 return
-            if self.server_process is not None and self.server_process.poll() is not None:
-                # Process exited early → surface the tail of the log.
-                last_error = self._read_log_tail(log_path)
+        except Exception:
+            pass
+        try:
+            pids = self._find_pids_listening_on_port(self.port)
+        except Exception:
+            return
+        for pid in pids:
+            if not pid or pid == os.getpid():
+                continue
+            try:
+                if not self._looks_like_whisper_server(pid):
+                    continue
+                ASCIIColors.warning(
+                    f"Reaping stale Whisper server (pid={pid}) listening on "
+                    f"port {self.port} before restart."
+                )
+                self._terminate_pid(pid)
+            except Exception:
+                continue
+        # Give the OS a brief moment to release the socket.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                if not self._find_pids_listening_on_port(self.port):
+                    break
+            except Exception:
                 break
-            time.sleep(0.5)
-
-        # Timed out or exited. Capture diagnostics and clean up.
-        tail = last_error or self._read_log_tail(log_path)
-        self._terminate_spawned_process()
-        raise RuntimeError(
-            f"Whisper server failed to become responsive within {timeout_s}s at {self.base_url}.\n"
-            f"Server log tail ({log_path}):\n{tail}"
-        )
-
+            time.sleep(0.2)
+        try:
+            self._delete_pid_file()
+        except Exception:
+            pass
     def _terminate_spawned_process(self) -> None:
         """Best-effort cleanup of a Popen process this binding just spawned."""
         proc = self.server_process
@@ -2200,6 +2296,128 @@ class WhisperSTTBinding(LollmsSTTBinding):
             return False
         return ("whisper" in cmdline) and ("main.py" in cmdline or "server" in cmdline)
 
+    def diagnose_port(self) -> dict:
+        """Report which processes are monopolizing the daemon port.
+
+        Returns a structured snapshot so an operator can decide whether the
+        occupant is a friendly Whisper daemon (spawned by us, or a sibling
+        instance) or an unrelated process squatting on the port. Each entry
+        carries the PID, process name, command line, and whether it looks like
+        a genuine Whisper server.
+
+        Returns:
+            dict: ``{"status": bool, "port": int, "pids": [...], "listeners": [...]}``
+            where ``listeners`` is a list of per-process metadata dicts. Status
+            is ``True`` when at least one listener was found.
+        """
+        port = int(getattr(self, "port", 0) or 0)
+        listeners: List[dict] = []
+
+        pids = self._find_pids_listening_on_port(port)
+        for pid in pids:
+            info = self._describe_process(pid)
+            info["is_whisper"] = self._looks_like_whisper_server(pid)
+            info["is_ours"] = self._is_our_server_process(pid)
+            listeners.append(info)
+
+        if not listeners:
+            return {
+                "status": False,
+                "port": port,
+                "pids": [],
+                "listeners": [],
+                "message": f"No process is listening on port {port}.",
+            }
+
+        friendly = sum(1 for entry in listeners if entry["is_whisper"])
+        return {
+            "status": True,
+            "port": port,
+            "pids": pids,
+            "listeners": listeners,
+            "message": (
+                f"{len(listeners)} process(es) listening on port {port}; "
+                f"{friendly} look(s) like a Whisper server."
+            ),
+        }
+
+    @staticmethod
+    def _describe_process(pid: int) -> dict:
+        """Best-effort metadata snapshot for ``pid`` (never raises)."""
+        entry = {"pid": int(pid), "name": None, "cmdline": None, "status": "unknown"}
+        try:
+            import psutil  # local import: optional dependency, degrade gracefully
+        except Exception:
+            return entry
+        try:
+            proc = psutil.Process(int(pid))
+            entry["name"] = proc.name()
+            try:
+                entry["cmdline"] = proc.cmdline()
+            except Exception:
+                entry["cmdline"] = None
+            entry["status"] = proc.status()
+        except Exception:
+            pass
+        return entry
+
+    def kill_port_owner(self, force: bool = False) -> dict:
+        """Terminate any process listening on the daemon port.
+
+        Unlike :meth:`kill`, this does NOT depend on our PID file: it finds
+        whoever currently holds the port and terminates it. Whisper-like
+        listeners are always terminated; unrelated processes are only
+        terminated when ``force=True`` (guard against collateral damage).
+
+        Args:
+            force (bool): Also terminate non-Whisper processes holding the port.
+
+        Returns:
+            dict: ``{"status": bool, "message": str, "killed_pids": [...],
+            "skipped_pids": [...]}``.
+        """
+        port = int(getattr(self, "port", 0) or 0)
+        pids = self._find_pids_listening_on_port(port)
+
+        if not pids:
+            return {
+                "status": True,
+                "message": f"No process is listening on port {port}.",
+                "killed_pids": [],
+                "skipped_pids": [],
+            }
+
+        killed: List[int] = []
+        skipped: List[int] = []
+        for pid in pids:
+            if not force and not self._looks_like_whisper_server(pid):
+                skipped.append(pid)
+                continue
+            if self._terminate_pid(pid):
+                killed.append(pid)
+
+        parts = []
+        if killed:
+            parts.append(f"Terminated {len(killed)} process(es) on port {port}.")
+            # Drop our own PID/token bookkeeping if we killed the port occupant.
+            try:
+                self._delete_pid_file()
+            except Exception:
+                pass
+        if skipped:
+            parts.append(
+                f"Skipped {len(skipped)} non-Whisper process(es) (use force=True to kill)."
+            )
+        if not parts:
+            parts.append(f"Failed to terminate the process(es) holding port {port}.")
+
+        return {
+            "status": bool(killed) or (not skipped),
+            "message": " ".join(parts),
+            "killed_pids": killed,
+            "skipped_pids": skipped,
+        }
+
     def reap(self, timeout_s: float = _FORCE_KILL_GRACE_S) -> dict:
         """
         Deterministically terminate ANY Whisper daemon on the configured port.
@@ -2246,39 +2464,31 @@ class WhisperSTTBinding(LollmsSTTBinding):
                     "not look like a Whisper server; leaving it untouched."
                 )
                 continue
-            if self._terminate_pid(pid):
+            if self._terminate_pid(pid) and pid not in killed:
                 killed.append(pid)
 
-        # 4. Confirm the port is free.
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
-            if not self._find_pids_listening_on_port(self.port) and not self.is_server_running():
-                if killed:
-                    ASCIIColors.success(
-                        f"Reaped {len(killed)} Whisper daemon(s) on port {self.port}: {killed}"
-                    )
-                    return {
-                        "status": True,
-                        "message": f"Reaped Whisper daemon(s): {killed}",
-                        "killed_pids": killed,
-                    }
-                return {
-                    "status": True,
-                    "message": "No Whisper daemon was running.",
-                    "killed_pids": [],
-                }
+        # 4. Wait for the port to be released.
+        deadline = time.time() + max(0.0, float(timeout_s))
+        while time.time() < deadline and self._find_pids_listening_on_port(self.port):
             time.sleep(0.2)
 
-        remaining = self._find_pids_listening_on_port(self.port)
-        if remaining:
+        still_held = self._find_pids_listening_on_port(self.port)
+        if still_held:
             return {
                 "status": False,
-                "message": f"Port {self.port} still occupied by offending PID(s) {remaining}.",
+                "message": (
+                    f"Port {self.port} is still held by PID(s) {sorted(still_held)} "
+                    "after reaping. They may not look like Whisper servers."
+                ),
                 "killed_pids": killed,
             }
         return {
             "status": True,
-            "message": f"Reaped Whisper daemon(s): {killed}" if killed else "Port already free.",
+            "message": (
+                f"Port {self.port} freed; killed PID(s) {sorted(killed)}."
+                if killed
+                else f"Port {self.port} already free."
+            ),
             "killed_pids": killed,
         }
 
@@ -2320,17 +2530,128 @@ class WhisperSTTBinding(LollmsSTTBinding):
         Returns:
             dict: {"status": bool, "message": str, "data": dict}
         """
-        if self.is_server_running():
+        if not self.is_server_running():
             return {
-                "status": True,
-                "message": f"Whisper server is running on {self.base_url}.",
-                "data": {"running": True, "base_url": self.base_url},
+                "status": False,
+                "message": f"Whisper server is not running (expected at {self.base_url}).",
+                "data": {
+                    "running": False,
+                    "base_url": self.base_url,
+                    "health": None,
+                    "resources": self._server_process_resources(),
+                },
             }
+
+        health = self._fetch_health() or {}
+        resources = health.get("resources") or self._server_process_resources()
+        model = health.get("model")
+        device = health.get("device")
+        loaded = health.get("models") or []
+        device_desc = self._describe_device(device)
+
+        if model is None and not loaded:
+            state = "idle (no model loaded)"
+        elif not loaded:
+            state = f"model '{model}' loaded"
+        else:
+            state = (
+                f"model '{model}' loaded; "
+                f"{len(loaded)} resident: {', '.join(map(str, loaded))}"
+            )
+
+        usage = self._format_resource_usage(resources)
+        summary = (
+            f"Whisper server running on {self.base_url} | {state} | "
+            f"device: {device_desc}"
+        )
+        if usage:
+            summary += f" | {usage}"
         return {
-            "status": False,
-            "message": "Whisper server is not running.",
-            "data": {"running": False, "base_url": self.base_url},
+            "status": True,
+            "message": summary,
+            "data": {
+                "running": True,
+                "base_url": self.base_url,
+                "model": model,
+                "device": device,
+                "device_desc": device_desc,
+                "models": loaded,
+                "auth_required": health.get("auth_required"),
+                "resources": resources,
+                "health": health,
+            },
         }
+
+    def _fetch_health(self) -> Optional[dict]:
+        """Return the server ``/health`` payload, or ``None`` if unreachable."""
+        try:
+            resp = _module_get(
+                f"{self.base_url}/health",
+                session=self._session,
+                headers=self._get_headers(),
+                timeout=5,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            return payload if isinstance(payload, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _describe_device(device) -> str:
+        """Human-readable compute-device label from the server's device string."""
+        if not device:
+            return "unknown (no model loaded)"
+        text = str(device).lower()
+        if text.startswith("cuda"):
+            return f"GPU ({device})"
+        if text.startswith("mps"):
+            return f"GPU ({device}, Apple MPS)"
+        if text == "cpu" or text.startswith("cpu"):
+            return "CPU"
+        return str(device)
+
+    @staticmethod
+    def _format_resource_usage(resources: dict) -> str:
+        """Compact one-line summary of a resource snapshot (empty if none)."""
+        if not isinstance(resources, dict):
+            return ""
+        parts = []
+        if resources.get("rss_mb") is not None:
+            parts.append(f"RAM {resources['rss_mb']} MB")
+        if resources.get("vram_allocated_mb") is not None:
+            parts.append(f"VRAM {resources['vram_allocated_mb']} MB allocated")
+        if resources.get("vram_reserved_mb") is not None:
+            parts.append(f"{resources['vram_reserved_mb']} MB reserved")
+        gpu = resources.get("gpu")
+        if isinstance(gpu, dict) and gpu.get("name"):
+            parts.append(f"GPU '{gpu['name']}' ({gpu.get('total_mb')} MB total)")
+        if resources.get("cpu_percent") is not None:
+            parts.append(f"CPU {resources['cpu_percent']}%")
+        if resources.get("threads") is not None:
+            parts.append(f"{resources['threads']} threads")
+        return "; ".join(parts)
+
+    def _server_process_resources(self) -> dict:
+        """Best-effort RAM/CPU footprint of the daemon process (never raises)."""
+        info = {"pid": None, "rss_mb": None, "cpu_percent": None, "threads": None}
+        pid = self._read_pid_file()
+        if pid is None:
+            pids = self._find_pids_listening_on_port(self.port)
+            pid = pids[0] if pids else None
+        if pid is None:
+            return info
+        info["pid"] = pid
+        try:
+            import psutil
+
+            proc = psutil.Process(int(pid))
+            info["rss_mb"] = round(proc.memory_info().rss / (1024 * 1024), 1)
+            info["cpu_percent"] = proc.cpu_percent(interval=0.0)
+            info["threads"] = proc.num_threads()
+        except Exception:
+            pass
+        return info
 
 
 def _build_cli_binding(args: argparse.Namespace) -> WhisperSTTBinding:
@@ -2357,6 +2678,8 @@ def main() -> None:
     subparsers.add_parser("ps", help="List loaded models and queue state")
     subparsers.add_parser("kill", help="Terminate the daemon (graceful, then force)")
     subparsers.add_parser("restart", help="Force-kill and relaunch the daemon")
+    subparsers.add_parser("port", help="Diagnose and show the process listening on the daemon port")
+    subparsers.add_parser("free-port", help="Kill whatever process is listening on the daemon port")
 
     args = parser.parse_args()
 
@@ -2364,6 +2687,9 @@ def main() -> None:
 
     if args.command == "status":
         result = binding.status()
+        message = result.get("message")
+        if message:
+            print(message)
         print(json.dumps(result.get("data", result), indent=2))
         sys.exit(0 if result.get("status") else 1)
     elif args.command == "ps":
@@ -2374,6 +2700,14 @@ def main() -> None:
         sys.exit(0 if result.get("status") else 1)
     elif args.command == "restart":
         result = binding.restart()
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result.get("status") else 1)
+    elif args.command == "port":
+        result = binding.diagnose_port()
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result.get("status") else 1)
+    elif args.command == "free-port":
+        result = binding.kill_port_owner()
         print(json.dumps(result, indent=2))
         sys.exit(0 if result.get("status") else 1)
 

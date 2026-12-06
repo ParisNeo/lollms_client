@@ -346,15 +346,38 @@ def _ensure_ffmpeg() -> None:
             return
         try:
             found = _search_ffmpeg()
-            if found:
-                _FFMPEG_REPORT["binary"] = found
-            else:
+            if not found:
+                # Fast package-manager route (winget/choco/brew/apt). Often
+                # unavailable or needs elevation, so treat it as a bonus.
                 _FFMPEG_REPORT["install_attempted"] = True
                 ok, err = _try_install_ffmpeg()
                 _FFMPEG_REPORT["installed"] = ok
                 _FFMPEG_REPORT["install_error"] = err
                 if ok:
-                    _FFMPEG_REPORT["binary"] = _search_ffmpeg()
+                    found = _search_ffmpeg()
+                # Robust non-interactive fallback: imageio-ffmpeg wheel, then
+                # a direct static-binary download (no admin, no package mgr).
+                if not found:
+                    install_log: List[str] = []
+                    try:
+                        found = _attempt_ffmpeg_install(install_log)
+                    except Exception as _inst_exc:  # noqa: BLE001
+                        install_log.append(f"_attempt_ffmpeg_install raised: {_inst_exc}")
+                    if found:
+                        _FFMPEG_REPORT["installed"] = True
+                    else:
+                        _FFMPEG_REPORT["install_error"] = (err or "") + " | " + " | ".join(install_log)
+            if found:
+                _FFMPEG_REPORT["binary"] = found
+                # Make the resolved binary discoverable to child processes
+                # (whisper.load_audio shells out to `ffmpeg`).
+                try:
+                    _ff_dir = str(Path(found).parent)
+                    _cur = os.environ.get("PATH", "")
+                    if _ff_dir.lower() not in _cur.lower():
+                        os.environ["PATH"] = _ff_dir + os.pathsep + _cur
+                except Exception:  # noqa: BLE001
+                    pass
             # Probe the pure-Python fallback (soundfile) regardless.
             try:
                 import soundfile  # noqa: F401
@@ -746,6 +769,13 @@ def _decode_audio_with_fallback(audio_path: str) -> "np.ndarray":
     On total failure, raises ``RuntimeError`` naming the FILE and the attempts.
     """
     _ensure_transcription_stack()
+    _ensure_ffmpeg()
+    _ff_bin = _FFMPEG_REPORT.get('binary')
+    if _ff_bin:
+        _ff_dir = str(Path(_ff_bin).parent)
+        _path_parts = os.environ.get('PATH', '').split(os.pathsep)
+        if _ff_dir and _ff_dir not in _path_parts:
+            os.environ['PATH'] = _ff_dir + os.pathsep + os.environ.get('PATH', '')
     attempts: List[str] = []
 
     # Attempt 1: whisper (needs FFmpeg for compressed formats).

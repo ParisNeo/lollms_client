@@ -119,6 +119,15 @@ _APPROVED_CATEGORIES: frozenset = frozenset()
 # means "at least one category has been pre-approved".
 _AUTO_APPROVE_PYTHON: bool = False
 _CONFIRM_HANDLER: Optional[Any] = None
+# Canonical restriction families accepted by `set_restriction_defaults`.
+_RESTRICTION_FAMILIES: frozenset = frozenset(
+    {"network", "process", "filesystem", "env", "delete"}
+)
+# Discussion-scoped per-family default policy. Maps a restriction family
+# ("network", "process", "filesystem", "env", "delete") to one of
+# "allow" | "ask" | "deny". Set once per discussion via
+# `set_restriction_defaults(...)`; absent families keep legacy behaviour.
+_DISCUSSION_RESTRICTION_DEFAULTS: Dict[str, str] = {}
 
 # ── Package-install policy ─────────────────────────────────────────────────────
 # "gated"  (default): a pip install in user code is a GATEABLE operation — the
@@ -545,7 +554,49 @@ def _categories_for(source: str, workspace_root: Optional[Path] = None) -> froze
     return frozenset(categories)
 
 
+def set_restriction_defaults(defaults: Optional[Dict[str, str]]) -> None:
+    """Set the discussion-scoped per-family restriction policy.
+
+    ``defaults`` maps a family name ("network", "process", "filesystem",
+    "env", "delete") to one of ``"allow"`` | ``"ask"`` | ``"deny"``.
+    Families not present keep legacy behaviour ("ask" in safe mode, block in
+    strict). Passing ``None`` or an empty dict clears the policy. Unknown
+    family names and invalid statuses are silently ignored so a caller can
+    never accidentally loosen security via a typo.
+    """
+    global _DISCUSSION_RESTRICTION_DEFAULTS
+    if not defaults:
+        _DISCUSSION_RESTRICTION_DEFAULTS = {}
+        return
+    allowed_statuses = {"allow", "ask", "deny"}
+    clean: Dict[str, str] = {}
+    if isinstance(defaults, dict):
+        for family, status in defaults.items():
+            fam = str(family).lower().strip()
+            st = str(status).lower().strip()
+            if fam in _RESTRICTION_FAMILIES and st in allowed_statuses:
+                clean[fam] = st
+    _DISCUSSION_RESTRICTION_DEFAULTS = clean
+
+
+def _denied_families(risky_reason: Optional[str], source: Optional[str] = None) -> frozenset:
+    """Families explicitly set to ``"deny"`` that are present in the snippet.
+
+    A snippet is hard-blocked (no prompt) only when a family it exercises has
+    a discussion default of ``"deny"``. Returns the intersection so callers
+    can report exactly which families triggered the denial.
+    """
+    if not _DISCUSSION_RESTRICTION_DEFAULTS:
+        return frozenset()
+    present = _classify_risk_categories(risky_reason)
+    if source:
+        present = present | _categories_for(source)
+    denied = {f for f in present if _DISCUSSION_RESTRICTION_DEFAULTS.get(f) == "deny"}
+    return frozenset(denied)
+
+
 def _is_category_approved(risky_reason: Optional[str], source: Optional[str] = None) -> bool:
+
     """True iff *every* category of `risky_reason` is already pre-approved.
 
     Only when ALL present categories are approved may the prompt be skipped.
@@ -760,12 +811,16 @@ def init_tools_library(config: dict = None) -> None:
     """
     global AUTONOMY_LEVEL, _CONFIRM_HANDLER
 
+
     # ── Autonomy configuration (existing feature, trust-neutral) ──
     if config and isinstance(config, dict):
+        # Discussion-scoped restriction defaults (optional; None/absent is
+        # a no-op preserving legacy prompt behaviour).
+        if "restriction_defaults" in config:
+            set_restriction_defaults(config.get("restriction_defaults"))
         autonomy = str(config.get("autonomy_level", "safe")).lower().strip()
         if autonomy in ("strict", "safe", "full_access"):
             AUTONOMY_LEVEL = autonomy
-            ASCIIColors.info(f"[execute_python] Configured autonomy level: {AUTONOMY_LEVEL}")
         else:
             AUTONOMY_LEVEL = "safe"
         # Package-install policy: "gated" (prompt the operator, default) or
@@ -1726,6 +1781,23 @@ def _run_python_source(
     _env_ops = _detect_env_mutation_ops(source)
     _has_env = bool(_env_ops)
 
+    # Discussion-scoped hard DENY: a family set to "deny" blocks execution
+    # outright (no prompt) unless autonomy is full_access.
+    if AUTONOMY_LEVEL != "full_access":
+        _denied_now = _denied_families(risky_reason, source)
+        if _denied_now:
+            _denied_display = ", ".join(sorted(_denied_now))
+            return {
+                "success": False,
+                "error": (
+                    "BLOCKED BY DISCUSSION RESTRICTION POLICY: " + _denied_display
+                    + " operation(s) are denied for this discussion."
+                ),
+                "output": "",
+                "stderr": "Denied restriction family(ies): " + _denied_display,
+            }
+
+
     if not pre_authorized and not auto_approved:
         if AUTONOMY_LEVEL == "strict":
             requires_user_prompt = True
@@ -1740,6 +1812,7 @@ def _run_python_source(
             if _has_env:
                 label_parts.append(f"ENV: {', '.join(_env_ops)}")
             prompt_label = f"[{' | '.join(label_parts)}] {script_label}"
+
 
     if requires_user_prompt:
         decision, rejection_reason = _prompt_user_validation(source, prompt_label, argv)
@@ -2727,7 +2800,24 @@ def tool_create_and_execute_python_file(
                 label_parts.append(f"DELETES: {', '.join(_deletion_ops)}")
             if _has_env:
                 label_parts.append(f"ENV: {', '.join(_env_ops)}")
-            prompt_label = f"[{' | '.join(label_parts)}] {clean_name}"
+            prompt_label = f"[{' | '.join(label_parts)}] {script_label}"
+
+    # Discussion-scoped hard DENY: a family explicitly set to "deny" for this
+    # discussion blocks execution outright (no prompt) unless autonomy is
+    # full_access. "ask"/"allow" families fall through to the normal logic.
+    if AUTONOMY_LEVEL != "full_access":
+        _denied_now = _denied_families(risky_reason, source)
+        if _denied_now:
+            _denied_display = ", ".join(sorted(_denied_now))
+            return {
+                "success": False,
+                "error": (
+                    f"🛑 BLOCKED BY DISCUSSION RESTRICTION POLICY: "
+                    f"{_denied_display} operation(s) are denied for this discussion."
+                ),
+                "output": "",
+                "stderr": f"Denied restriction family(ies): {_denied_display}",
+            }
 
     if requires_user_prompt:
         decision, rejection_reason = _prompt_user_validation(code_str, prompt_label, args)

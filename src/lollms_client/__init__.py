@@ -2,6 +2,29 @@
 # Configure per-module file routing with rolling rotation BEFORE any other imports
 import ascii_colors as logging
 
+
+def _install_quiet_default_log_level() -> None:
+    """Silence the library's INFO-level chatter unless the host opts in.
+
+    ``ascii_colors`` defaults to ``LogLevel.INFO`` (20). On a fresh interpreter we
+    raise that to ``WARNING`` so lifecycle messages routed through ``info()`` do
+    not pollute the host application's stdout/logs. If the host has already
+    customised the level (any value other than the untouched INFO default), we
+    respect it and do nothing — host applications can also call
+    ``ASCIIColors.set_log_level(...)`` at any time afterwards to opt back in.
+    """
+    try:
+        from ascii_colors import ASCIIColors, LogLevel
+
+        if int(ASCIIColors._global_level) == int(LogLevel.INFO):
+            ASCIIColors.set_log_level(LogLevel.WARNING)
+    except Exception:
+        # Logging configuration must never break package import.
+        pass
+
+
+_install_quiet_default_log_level()
+
 # Now import the rest of the library
 from lollms_client.lollms_core import LollmsClient, ELF_COMPLETION_FORMAT, LollmsBindingProfile, LollmsModelProfile
 from lollms_client.lollms_types import MSG_TYPE

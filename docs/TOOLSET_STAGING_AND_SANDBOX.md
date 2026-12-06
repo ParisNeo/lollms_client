@@ -172,6 +172,12 @@ Separate from toolset editing: when an agent runs Python, it does so through
 `SandboxContext`. The child dies at the end of the call; nothing is patched in
 the parent.
 
+> **Module import policy** is documented separately in
+> [`SANDBOX_MODULE_ALLOWLIST.md`](SANDBOX_MODULE_ALLOWLIST.md) — the
+> `data_query` / `standard` / `authorized` profiles, the `DATA_QUERY_ALLOWED_MODULES`
+> allowlist, and the two enforcement layers (static AST gate + runtime import
+> hook).
+
 ### 5.1 Risk categories and operator consent
 
 Risky operations are grouped into categories (`network`, `process`, `dynamic`,

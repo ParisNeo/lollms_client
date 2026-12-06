@@ -216,6 +216,14 @@ sub-attributes must be feature-checked for None.
         self._discussion_gates: Dict[Any, set] = {}
         self._no_discussion_scope: str = "__host__"
 
+        # Last toolset init failure, keyed by module identity. When a toolset's
+        # ``TOOLS.py`` fails during import/exec (e.g. ``ModuleNotFoundError``),
+        # ``_get_or_load_tool_module`` returns ``None`` and ``execute_tool``
+        # returns an error envelope. Storing the real formatted traceback here
+        # lets ``execute_tool`` surface the true cause instead of the useless
+        # generic "Tool initialization failed" message.
+        self._last_tool_init_error: Dict[str, str] = {}
+
         # Resolve Direct Tool Files (must resolve first: explicit tool_files implies an empty folder scan)
         self.tool_files: List[Path] = []
         files_input = kwargs.get("tool_files")
@@ -1528,6 +1536,7 @@ sub-attributes must be feature-checked for None.
             # honours the current config (autonomy, pip policy, confirm
             # handler) exactly as the fresh-load path does.
             self._apply_host_config_to_module(tool_mod, python_file_path)
+            self._last_tool_init_error.pop(module_name, None)
             return tool_mod
 
         try:
@@ -1539,11 +1548,25 @@ sub-attributes must be feature-checked for None.
             sys.modules[module_name] = tool_module
             spec.loader.exec_module(tool_module)
 
-            # ── 🛡️ HOST CONFIGURATION & CONFIRMATION INJECTION ──
+            # ── 🔌 HOST CONFIGURATION & CONFIRMATION INJECTION ──
             self._apply_host_config_to_module(tool_module, python_file_path)
+            self._last_tool_init_error.pop(module_name, None)
             return tool_module
         except Exception as init_ex:
             ASCIIColors.error(f"[LCP] ❌ Toolset '{self._library_identity(python_file_path)}' FAILED lazy init: {init_ex}")
+            # Persist the REAL traceback so execute_tool can surface it to the
+            # caller instead of a useless generic message. This is the single
+            # most valuable diagnostic when a toolset's imports are broken
+            # (e.g. missing optional dependency or Python-version mismatch).
+            _tb = traceback.format_exc()
+            if isinstance(init_ex, ModuleNotFoundError):
+                _missing = getattr(init_ex, "name", None) or str(init_ex)
+                _tb = (
+                    f"Missing Python dependency detected: '{_missing}'.\n"
+                    f"Install it into the SAME interpreter that runs lollms_client "
+                    f"(e.g. `pip install {_missing}`) and retry.\n\n" + _tb
+                )
+            self._last_tool_init_error[module_name] = _tb
             if module_name in sys.modules:
                 del sys.modules[module_name]
             return None
@@ -1841,15 +1864,35 @@ sub-attributes must be feature-checked for None.
             if python_file_path:
                 tool_module = self._get_or_load_tool_module(python_file_path)
                 if not tool_module:
-                    return {"error": f"Tool initialization failed for '{python_file_path.stem}'.", "status_code": 500}
+                    stem = python_file_path.stem
+                    # The traceback is stashed under the module's canonical
+                    # identity key (``<module_name>``), not the bare file stem.
+                    # Resolve the same key, then fall back to a scan so a stale
+                    # or differently-keyed entry can still be surfaced.
+                    _init_errors = getattr(self, "_last_tool_init_error", {}) or {}
+                    _init_key = f"lollms_client.tools_bindings.lcp.persistent_{self._library_identity(python_file_path)}"
+                    init_tb = _init_errors.get(_init_key, "") or ""
+                    if not init_tb:
+                        for _k, _v in _init_errors.items():
+                            if _k.endswith(f"_{self._library_identity(python_file_path)}") or _k == stem:
+                                init_tb = _v or ""
+                                break
+                    hint = ""
+                    if "ModuleNotFoundError" in init_tb or "No module named" in init_tb:
+                        hint = (
+                            " This looks like a missing dependency: install the reported "
+                            "package into the interpreter running this toolset, then retry."
+                        )
+                    message = (
+                        f"Tool initialization failed for '{stem}'."
+                        + (f" Root cause:\n{init_tb}" if init_tb else
+                           " No traceback was captured (the module import may have failed silently).")
+                        + hint
+                    )
+                    return {"error": message, "status_code": 500, "traceback": init_tb}
                 if self.confirm_handler and hasattr(tool_module, "set_confirm_handler") and callable(tool_module.set_confirm_handler):
                     try:
                         tool_module.set_confirm_handler(self.confirm_handler)
-                    except Exception:
-                        pass
-                if self.user_interaction_handler and hasattr(tool_module, "set_user_interaction_handler") and callable(tool_module.set_user_interaction_handler):
-                    try:
-                        tool_module.set_user_interaction_handler(self.user_interaction_handler)
                     except Exception:
                         pass
                 if self.user_interaction_handler and hasattr(tool_module, "set_user_interaction_handler") and callable(tool_module.set_user_interaction_handler):

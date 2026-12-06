@@ -1501,11 +1501,13 @@ class OpenAIBinding(LollmsLLMBinding):
             if is_thinking_deactivated:
                 reasoning: Optional[Dict[str, Any]] = {"effort": "none"}
             else:
-                projected = self._project_effort(effort) or "medium"
-                reasoning = {
-                    "effort": projected,
-                    "summary": reasoning_summary or "auto",
-                }
+                # Project onto the model's supported set; never inject a
+                # literal the caller didn't request (previously defaulted to
+                # "medium", which 400s on restricted-vocabulary models).
+                projected = self._project_effort(effort)
+                reasoning = {"effort": projected} if projected else None
+                if reasoning is not None:
+                    reasoning["summary"] = reasoning_summary or "auto"
 
             refreshed = False
             while True:
@@ -1670,23 +1672,78 @@ class OpenAIBinding(LollmsLLMBinding):
 
     def _project_effort(self, effort: Optional[str]) -> Optional[str]:
         """
-        Project an incoming effort onto the model's supported_reasoning_efforts list
-        by ordinal position (closest match). Honors the description.yaml contract.
+        Project an incoming effort onto the model's ``supported_reasoning_efforts``
+        list using the shared anchor-score projection.
+
+        This delegates to :meth:`LollmsLLMBinding.translate_reasoning_effort`,
+        whose anchor-score mapping places ``low``/``medium``/``high``/``max``
+        on a 0.0–1.0 intensity scale and picks the nearest *supported* value.
+        This is strictly better than a positional index map: for a DeepSeek-V4.1
+        style vocabulary like ``[low, high, xhigh, max]`` an incoming ``medium``
+        (score 0.60) projects to ``high`` (0.85) or ``low`` (0.30) — whichever is
+        closer — never to an invalid literal such as ``medium``.
+
+        Returns ``None`` when thinking is off (``_normalize_effort`` → None).
         """
         norm = self._normalize_effort(effort)
         if norm is None:
             return None
-        supported = [str(e).strip().lower() for e in (self.supported_reasoning_efforts or []) if str(e).strip()]
+        supported = [
+            str(e).strip()
+            for e in (self.supported_reasoning_efforts or [])
+            if str(e).strip()
+        ]
         if not supported:
             return norm
-        if norm in supported:
-            return norm
-        # Map by ordinal position: low→first, medium→middle, high→last, max→last
-        ordinal = {"low": 0, "medium": 1, "high": 2, "max": 2}
-        idx = ordinal.get(norm, 1)
-        if idx >= len(supported):
-            idx = len(supported) - 1
-        return supported[idx]
+        projected = LollmsLLMBinding.translate_reasoning_effort(
+            reasoning_effort=norm,
+            supported_efforts=supported,
+            think=True,
+        )
+        if projected is None:
+            # No supported literal for this intensity; fall back to the
+            # normalized value only when it is itself supported.
+            return norm if norm in [s.lower() for s in supported] else supported[0]
+        return projected
+
+    def _resolve_forwarded_effort(
+        self,
+        think: Optional[bool],
+        reasoning_effort: Optional[Union[str, bool]],
+    ) -> Tuple[Optional[bool], Optional[str]]:
+        """
+        Single source of truth for what reasoning controls to forward.
+
+        Contracts honored here:
+
+        * ``think is False`` — the caller EXPLICITLY disabled thinking. This is
+          never overridden: returns ``(False, None)`` so no effort is sent and
+          no escalation to ``think=True`` can occur on any retry path.
+        * ``reasoning_effort`` — always projected through
+          :meth:`translate_reasoning_effort` against the model's declared
+          ``supported_reasoning_efforts`` so we never emit a literal the target
+          model rejects (e.g. ``"medium"`` against DeepSeek's
+          ``[low, high, xhigh, max]``). No default effort is ever injected: an
+          absent effort stays absent.
+
+        Returns ``(think_to_send, effort_to_send)``.
+        """
+        if think is False:
+            return False, None
+
+        effort = LollmsLLMBinding.translate_reasoning_effort(
+            reasoning_effort=reasoning_effort,
+            supported_efforts=getattr(self, "supported_reasoning_efforts", None),
+            think=think,
+        )
+        normalized = self._normalize_effort(effort)
+        if normalized != self._normalize_effort(reasoning_effort):
+            ASCIIColors.debug(
+                f"[OpenAIBinding] reasoning_effort projected: "
+                f"requested={reasoning_effort!r} sent={normalized!r} "
+                f"(supported={getattr(self, 'supported_reasoning_efforts', None)})"
+            )
+        return think, normalized
 
     def _apply_thinking_params(
         self,
@@ -1706,15 +1763,40 @@ class OpenAIBinding(LollmsLLMBinding):
         projected = None if is_deactivated else self._project_effort(effort)
         thinking_on = projected is not None
 
+        # When thinking is deactivated we want to say "no reasoning". The
+        # literal sent for that depends on the model's supported vocabulary:
+        #   - If the supported set declares a disabled literal (none/off/...),
+        #     reuse it verbatim.
+        #   - If it does NOT (e.g. DeepSeek V4.1: [low, high, xhigh, max]), there
+        #     is no valid "off" literal — sending "none" would trigger a hard
+        #     HTTP 400. In that case OMIT the field (None) instead.
+        disabled_literal: Optional[str] = None
+        if not thinking_on:
+            for cand in (self.supported_reasoning_efforts or []):
+                if str(cand).strip().lower() in self._EFFORT_OFF_VALUES:
+                    disabled_literal = str(cand).strip().lower()
+                    break
+        send_effort = projected if thinking_on else disabled_literal
+
         # 1) Top-level reasoning_effort — only for models that accept it.
         if self._is_reasoning_model():
-            params["reasoning_effort"] = projected if thinking_on else "none"
+            if send_effort is not None:
+                params["reasoning_effort"] = send_effort
+            else:
+                params.pop("reasoning_effort", None)
         elif thinking_on:
             # Non-reasoning models: don't send reasoning_effort at all.
             params.pop("reasoning_effort", None)
+        else:
+            params.pop("reasoning_effort", None)
 
         # 2) extra_body.reasoning_effort — for OpenAI-compatible backends.
-        extra_body["reasoning_effort"] = projected if thinking_on else "none"
+        # Only forward a value when there is a valid literal to send; when the
+        # model has no "off" tier we omit it rather than emit an invalid one.
+        if send_effort is not None:
+            extra_body["reasoning_effort"] = send_effort
+        else:
+            extra_body.pop("reasoning_effort", None)
 
         # 3) Backend-specific thinking flags.
         if is_vllm:
@@ -1845,17 +1927,14 @@ class OpenAIBinding(LollmsLLMBinding):
 
         self._ensure_client()
 
-        if think is True:
-            effort = self.get_effective_reasoning_effort(think=True, reasoning_effort=reasoning_effort)
-            effort = self._normalize_effort(effort)
-            is_thinking_deactivated = effort is None
-        else:
-            is_thinking_deactivated = True
-            effort = None
+        # Single-source resolution: honors think=False (no escalation) and
+        # projects the caller's effort onto the model's supported set.
+        forwarded_think, effort = self._resolve_forwarded_effort(think, reasoning_effort)
+        is_thinking_deactivated = forwarded_think is not True or effort is None
 
         ASCIIColors.info(
             f"[OpenAIBinding.generate_text] think={think}, reasoning_effort={reasoning_effort} "
-            f"-> effective_effort={effort}, deactivated={is_thinking_deactivated}"
+            f"-> forwarded_think={forwarded_think}, effective_effort={effort}, deactivated={is_thinking_deactivated}"
         )
 
         messages: List[Dict[str, Any]] = [
@@ -2501,20 +2580,44 @@ class OpenAIBinding(LollmsLLMBinding):
         # A reasoning-only model under think=False can emit ONLY reasoning,
         # which the binding suppresses — leaving an empty visible answer.
         # Escalating that into a fatal {"status": "error"} makes the whole
-        # turn fail with HTTP 500 (see: "[OpenAIBinding] Tool loop completed
-        # with an EMPTY final answer ... Enable think=True"). That error is a
-        # knowable condition, not a fatal server fault: recover gracefully.
-        #   1. Retry ONCE with think=True — this surfaces whatever reasoning
-        #      was being suppressed and almost always produces real content
-        #      or a genuine tool call.
-        #   2. If the retry is also empty, return a legible placeholder string
-        #      instead of a fatal error so the agentic loop can close the
-        #      turn cleanly (never a 500).
+        # turn fail with HTTP 500. That error is a knowable condition, not a
+        # fatal server fault: recover gracefully WITHOUT violating the caller.
+        #
+        # CRITICAL: we do NOT silently override an explicit think=False, nor
+        # do we inject an effort the caller never asked for. If the caller
+        # explicitly disabled thinking, a retry that forces think=True would
+        # break their contract (and could 400 on models with a restricted
+        # effort vocabulary) — so in that case we skip escalation and surface
+        # the empty result clearly instead.
         if isinstance(last_output, str) and not last_output.strip():
+            # Resolve what we are allowed to forward on any retry, honoring
+            # think=False and projecting the caller's effort onto the model's
+            # supported set (never a hardcoded literal like "medium").
+            retry_think, retry_effort = self._resolve_forwarded_effort(
+                think, reasoning_effort
+            )
+
+            if retry_think is False:
+                # Caller explicitly disabled thinking — an escalation retry
+                # is meaningless (it would re-suppress the same reasoning).
+                # Do NOT override; surface the empty result clearly.
+                ASCIIColors.warning(
+                    "[OpenAIBinding._run_tool_loop] Empty final answer with "
+                    "think=False (caller disabled thinking). Not escalating to "
+                    "think=True (caller contract honored)."
+                )
+                return (
+                    "[The model produced an empty response with thinking "
+                    "disabled (think=False). No content, no reasoning, and no "
+                    "tool_calls were emitted. If this model requires reasoning "
+                    "to answer, call with think=True (or a reasoning_effort), "
+                    "or raise n_predict. This is NOT a tool-calling failure.]"
+                )
+
             ASCIIColors.warning(
                 "[OpenAIBinding._run_tool_loop] Empty final answer detected "
                 "(no content, no reasoning, no tool_calls). Retrying once "
-                "with think=True to recover reasoning-only output."
+                "with the caller's original reasoning settings."
             )
             retry_result, _ = self._generate_one_round(
                 conversation,
@@ -2526,8 +2629,8 @@ class OpenAIBinding(LollmsLLMBinding):
                 repeat_penalty=repeat_penalty,
                 seed=seed,
                 streaming_callback=streaming_callback,
-                think=True,
-                reasoning_effort=reasoning_effort or "medium",
+                think=retry_think,
+                reasoning_effort=retry_effort,
                 reasoning_summary=reasoning_summary,
                 tools=tools,
                 tool_choice=tool_choice,
@@ -2535,24 +2638,23 @@ class OpenAIBinding(LollmsLLMBinding):
             )
             if isinstance(retry_result, str) and retry_result.strip():
                 ASCIIColors.warning(
-                    "[OpenAIBinding._run_tool_loop] Empty answer recovered by "
-                    "retry with think=True."
+                    "[OpenAIBinding._run_tool_loop] Empty answer recovered on "
+                    "retry with the caller's reasoning settings."
                 )
                 return retry_result
             ASCIIColors.warning(
                 "[OpenAIBinding._run_tool_loop] Empty answer persisted after "
-                "think=True retry. Returning a graceful placeholder instead "
-                "of a fatal 500."
+                "retry. Returning a graceful placeholder instead of a fatal 500."
             )
             return (
                 "[The model produced an empty response across retries — no "
                 "content, no reasoning, and no tool_calls were emitted. "
-                "Common causes: (1) a reasoning-only model under think=False "
-                "(DeepSeek V4.1/R1, QwQ, o-series) — retry with think=True; "
-                "(2) a prompt truncated below the reasoning budget — raise "
-                "n_predict; (3) an unsupported chat template — check the "
-                "server log for template warnings. This is NOT a tool-calling "
-                "failure; the model simply returned no visible output.]"
+                "Common causes: (1) a reasoning-only model — retry with "
+                "think=True / a higher reasoning_effort; (2) a prompt "
+                "truncated below the reasoning budget — raise n_predict; "
+                "(3) an unsupported chat template — check the server log for "
+                "template warnings. This is NOT a tool-calling failure; the "
+                "model simply returned no visible output.]"
             )
         return last_output
 
@@ -2717,17 +2819,15 @@ class OpenAIBinding(LollmsLLMBinding):
 
         params = {k: v for k, v in params.items() if v is not None}
 
-        if think is True:
-            effort = self.get_effective_reasoning_effort(think=True, reasoning_effort=reasoning_effort)
-            effort = self._normalize_effort(effort)
-            is_thinking_deactivated = effort is None
-        else:
-            is_thinking_deactivated = True
-            effort = None
+        # Resolve forwarded reasoning controls through the single helper so an
+        # explicit think=False is never escalated and the effort is always
+        # projected onto the model's supported vocabulary.
+        forwarded_think, effort = self._resolve_forwarded_effort(think, reasoning_effort)
+        is_thinking_deactivated = forwarded_think is not True or effort is None
 
         ASCIIColors.info(
             f"[OpenAIBinding.generate_from_messages] think={think}, reasoning_effort={reasoning_effort} "
-            f"-> effective_effort={effort}, deactivated={is_thinking_deactivated}"
+            f"-> forwarded_think={forwarded_think}, effective_effort={effort}, deactivated={is_thinking_deactivated}"
         )
 
         if self.auth_method == "oauth":

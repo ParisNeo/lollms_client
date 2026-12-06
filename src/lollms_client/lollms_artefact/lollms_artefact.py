@@ -354,6 +354,11 @@ _KNOWN_EXTENSIONLESS_FILES = {
     "copying", "install", "news",
 }
 
+# Scratch directories the sandboxed executor writes transient caches/temp files
+# into. Kept as a dedicated set so both the disk-discovery filter
+# (``_IGNORED_ARTEFACT_DIRS``) and the user-facing ``list()`` filter stay in sync.
+SANDBOX_DIR_NAMES = {".sandbox_cache", ".sandbox_tmp", ".sandbox"}
+
 # Directories and extensions to strictly ignore during artifact discovery, indexing, and context injection
 _IGNORED_ARTEFACT_DIRS = {
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -364,7 +369,7 @@ _IGNORED_ARTEFACT_DIRS = {
     ".cache", ".tox", ".hg", ".svn", ".next", ".nuxt",
     "out", "target", "obj", "bin",
     ".ipynb_checkpoints"
-}
+} | SANDBOX_DIR_NAMES
 
 _VISIBLE_DOTFILES = {
     ".gitignore", ".env", ".dockerignore", ".npmrc",
@@ -1310,8 +1315,25 @@ class ArtefactManager:
         )
         return record
 
+    @staticmethod
+    def _record_is_sandbox(record: Dict[str, Any]) -> bool:
+        """True if an artefact record points into a sandbox scratch directory.
+
+        Sandbox execution redirects caches/temp files into
+        ``<workspace>/.sandbox_cache`` (see ``sandbox_kernel.SANDBOX_CACHE_DIRNAME``).
+        Those transient files must never surface in the user-facing artefacts
+        list, even when a stale record was persisted before the directory was
+        added to ``_IGNORED_ARTEFACT_DIRS``.
+        """
+        for field in ("physical_path", "title"):
+            raw = record.get(field) or ""
+            parts = str(raw).replace("\\", "/").split("/")
+            if SANDBOX_DIR_NAMES.intersection(p for p in parts if p):
+                return True
+        return False
+
     def list(self, artefact_type: Optional[str] = None, active_only: bool = False, tags: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-        result = self._get_all_raw()
+        result = [a for a in self._get_all_raw() if not self._record_is_sandbox(a)]
         if artefact_type:
             result = [a for a in result if a.get('type') == artefact_type]
         if active_only:

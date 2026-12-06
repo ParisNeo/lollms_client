@@ -1144,6 +1144,20 @@ class _AgentStreamState:
             art_type = self.live_artifact_meta.get("art_type", "code") if self.live_artifact_meta else "code"
             art_title = self.live_artifact_meta.get("title", "artifact") if self.live_artifact_meta else "artifact"
 
+            # ── 🚧 SANITIZE STREAMED PEEK: never expose the closing tag or trailing
+            #    scaffolding (</artifact>, <done/>, fences) to the live preview. Only the
+            #    body portion of this chunk may reach the UI; _try_complete_artifact()
+            #    parses the full buffer (incl. close tag) downstream.
+            close_match = re.search(r'</art(?:ifact|efact)>', self._tool_buffer, re.IGNORECASE)
+            if close_match:
+                body_upto_close = self._tool_buffer[:close_match.start()]
+                # Emit only the newly-arrived portion that precedes the close tag.
+                already_streamed = len(self._tool_buffer) - len(incoming_chunk)
+                emit_end = len(body_upto_close) - already_streamed
+                streamable_chunk = incoming_chunk[:emit_end] if emit_end > 0 else ""
+            else:
+                streamable_chunk = incoming_chunk
+
             # ── 🔄 DYNAMIC PATCH DETECTION IN STREAM BUFFER ──
             if self.live_artifact_meta and not self.live_artifact_meta.get("is_patch"):
                 if (
@@ -1167,7 +1181,9 @@ class _AgentStreamState:
                         })
 
             # Stream whole generated content directly into content container
-            self.content += incoming_chunk
+            # (only the sanitized body portion — never the closing tag/scaffolding)
+            if streamable_chunk:
+                self.content += streamable_chunk
 
             # Parse structural symbols in active buffer
             symbols = _detect_structural_symbols(self._tool_buffer, art_lang, art_type)
@@ -1202,23 +1218,24 @@ class _AgentStreamState:
                             "artifact_title": art_title
                         })
 
-            if self._event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
-                self._cb(incoming_chunk, MSG_TYPE.MSG_TYPE_CHUNK, {
-                    "live_artifact_chunk": True,
-                    "artifact_title": art_title,
-                    "artifact_lang": art_lang,
-                    "is_patch": self.live_artifact_meta.get("is_patch", False) if self.live_artifact_meta else False,
-                    "operation": self.live_artifact_meta.get("operation", "full_rewrite") if self.live_artifact_meta else "full_rewrite"
-                })
-            elif self._event_mode == EventMode.PROCESSING_TAG_MODE:
-                self._cb(incoming_chunk, MSG_TYPE.MSG_TYPE_CHUNK, {
-                    "was_processed": True, 
-                    "event_type": "artifact_chunk",
-                    "artifact_title": art_title,
-                    "is_patch": self.live_artifact_meta.get("is_patch", False) if self.live_artifact_meta else False,
-                    "operation": self.live_artifact_meta.get("operation", "full_rewrite") if self.live_artifact_meta else "full_rewrite",
-                    "live_artifact_chunk": True
-                })
+            if streamable_chunk:
+                if self._event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                    self._cb(streamable_chunk, MSG_TYPE.MSG_TYPE_CHUNK, {
+                        "live_artifact_chunk": True,
+                        "artifact_title": art_title,
+                        "artifact_lang": art_lang,
+                        "is_patch": self.live_artifact_meta.get("is_patch", False) if self.live_artifact_meta else False,
+                        "operation": self.live_artifact_meta.get("operation", "full_rewrite") if self.live_artifact_meta else "full_rewrite"
+                    })
+                elif self._event_mode == EventMode.PROCESSING_TAG_MODE:
+                    self._cb(streamable_chunk, MSG_TYPE.MSG_TYPE_CHUNK, {
+                        "was_processed": True, 
+                        "event_type": "artifact_chunk",
+                        "artifact_title": art_title,
+                        "is_patch": self.live_artifact_meta.get("is_patch", False) if self.live_artifact_meta else False,
+                        "operation": self.live_artifact_meta.get("operation", "full_rewrite") if self.live_artifact_meta else "full_rewrite",
+                        "live_artifact_chunk": True
+                    })
 
             self._try_complete_artifact()
 

@@ -425,7 +425,7 @@ class LollmsClient():
 
             if target_alias:
                 bound_model = getattr(model_registry.get(target_alias), "model_name", None) or "(server default)"
-                ASCIIColors.success(
+                ASCIIColors.debug(
                     f"[LollmsClient] Active {modality_name} default: "
                     f"'{target_alias}' -> model '{bound_model}'."
                 )

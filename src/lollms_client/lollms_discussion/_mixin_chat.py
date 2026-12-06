@@ -3117,10 +3117,10 @@ class _StreamState:
                 # <artifact type="scratchpad"> and <scratchpad> are two spellings
                 # of the same operation. Both MUST consult _scratchpad_guard so a
                 # model cannot dodge the streak by switching tag shapes.
-                _block_reason = self._scratchpad_guard(title, body)
+                _block_reason, _block_kind = self._scratchpad_guard(title, body)
                 if _block_reason is not None:
                     self._last_dispatch_failed = True
-                    self._last_failure_kind = "scratchpad_duplicate"
+                    self._last_failure_kind = _block_kind or "scratchpad_duplicate"
                     ASCIIColors.warning(
                         f"[StreamState] Scratchpad artifact write blocked: {_block_reason}"
                     )
@@ -3431,6 +3431,25 @@ class _StreamState:
                         f"'{title}' to disk: {_sanitize_host_paths(str(sync_ex))}"
                     )
 
+            # ── 🧹 STRIP LEAKED BODY FROM VISIBLE MESSAGE ──
+            # While streaming, State-1 appends the raw artifact body to
+            # ai_message.content so the <processing> progress block renders.
+            # That body MUST NOT survive in the final visible message — the
+            # artifact lives in the artifact store and is rendered by the UI
+            # from _ARTEFACT_BUILD_END. Without this strip, the full file body
+            # leaks inline into the chat transcript (duplicated content).
+            if body and body in self.ai_message.content:
+                # Exact match (streamed chunk kept original whitespace == body).
+                self.ai_message.content = self.ai_message.content.replace(body, "", 1)
+            elif body:
+                # Whitespace-tolerant match: streamed content may differ in
+                # leading/trailing whitespace from the stripped `body`.
+                _body_pattern = re.compile(
+                    r'[ \t]*' + re.escape(body).replace(r'\ ', r'[ \t]*') + r'[ \t]*',
+                    re.DOTALL,
+                )
+                self.ai_message.content = _body_pattern.sub("", self.ai_message.content, count=1)
+
             # Fire an event update to the UI so it cleanly rebuilds and replaces the code block
             meta_info = _extract_artefact_meta(body, lang, atype)
             if self.event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
@@ -3688,7 +3707,7 @@ class _StreamState:
             # Both the dedicated <scratchpad> tag and <artifact type="scratchpad">
             # funnel through _scratchpad_guard(), so their verdicts are identical
             # and a model cannot bypass the streak by switching tag shapes.
-            _block_reason = self._scratchpad_guard(title, body)
+            _block_reason, _block_kind = self._scratchpad_guard(title, body)
             # Redundant-rewrite check (NOT byte-identical to the last dispatch,
             # but byte-identical to the CURRENT stored content) is folded in
             # here too: re-writing the stored content changes nothing and is a
@@ -3705,10 +3724,11 @@ class _StreamState:
                 existing_hash = hashlib.sha256(existing_content.strip().encode("utf-8", errors="ignore")).hexdigest()
                 if new_body_hash == existing_hash:
                     _block_reason = f"scratchpad '{title}' already contains exactly this content."
+                _block_kind = "scratchpad_duplicate"
 
             if _block_reason is not None:
                 self._last_dispatch_failed = True
-                self._last_failure_kind = "scratchpad_duplicate"
+                self._last_failure_kind = _block_kind or "scratchpad_duplicate"
                 ASCIIColors.warning(
                     f"[StreamState] Scratchpad write blocked: {_block_reason}"
                 )
@@ -5927,12 +5947,19 @@ class _StreamState:
         body_hash = hashlib.sha256(body.strip().encode("utf-8", errors="ignore")).hexdigest()
         return last_write == (title, body_hash)
 
-    def _scratchpad_guard(self, title: str, body: str) -> Optional[str]:
+    def _scratchpad_guard(self, title: str, body: str):
         """Unified scratchpad admission gate shared by BOTH dispatch shapes.
 
         Returns ``None`` when the write is admitted (the caller then calls
-        ``_register_scratchpad_write`` exactly once), or a human-readable
-        failure reason string when it must be blocked.
+        ``_register_scratchpad_write`` exactly once). Otherwise returns a
+        ``(reason, kind)`` tuple:
+
+          * ``reason`` — a precise, human-readable failure message injected
+            into the correction turn so the model knows exactly what to do.
+          * ``kind``   — a stable machine tag (``"scratchpad_duplicate"`` or
+            ``"scratchpad_streak"``) the caller stores in
+            ``_last_failure_kind`` so the correction dispatcher picks the
+            matching branch.
 
         Rationale: the dedicated ``<scratchpad>`` tag and the
         ``<artifact type="scratchpad">`` tag address the SAME planning
@@ -5947,8 +5974,11 @@ class _StreamState:
         The gate enforces two independent rules, in order:
           1. IDENTICAL-RETRY: reject a byte-identical re-emission of the
              immediately preceding write (a hallucinated duplicate).
-          2. STREAK: reject a second write with no intervening informational
-             step (tool call, context change, memory search).
+          2. STREAK: reject a solo write whose only predecessor this round was
+             another scratchpad write with NO intervening informational step
+             (tool call, context change, memory search). The message names the
+             anchoring write so the agent can differentiate it from a genuine
+             duplicate and recover by doing real work first.
 
         A pure patch (``<<<<<<< SEARCH``) is NOT exempt from the streak: a
         patch is still a write, and re-emitting patches round after round
@@ -5956,16 +5986,35 @@ class _StreamState:
         """
         if self._is_identical_scratchpad_retry(title, body):
             return (
-                f"'{title}' was already written with EXACTLY this content on the "
-                f"previous round. Re-emitting identical content is a loop error. "
-                f"Change the content (fix the SEARCH block, add new findings, or "
-                f"alter the update), or move on to another action."
+                (
+                    f"'{title}' was already written with EXACTLY this content on the "
+                    f"previous round. Re-emitting identical content is a loop error. "
+                    f"Change the content (fix the SEARCH block, add new findings, or "
+                    f"alter the update), or move on to another action."
+                ),
+                "scratchpad_duplicate",
             )
         if self._scratchpad_write_streak() >= 1:
+            anchor_title = ""
+            last_write = getattr(self.discussion, "_last_scratchpad_write", None)
+            if isinstance(last_write, (tuple, list)) and last_write:
+                anchor_title = str(last_write[0] or "").strip()
+            anchor_note = (
+                f" (your previous scratchpad write was on '{anchor_title}')"
+                if anchor_title
+                else ""
+            )
             return (
-                "the scratchpad was already written on the previous round without "
-                "any intervening informational step. Perform a tool call, document "
-                "read, or memory search first, then patch the scratchpad."
+                (
+                    "BLOCKED: this is your SECOND scratchpad write in a row with no "
+                    "work in between — not a duplicate. The scratchpad gate requires "
+                    "an informational step (a real tool call, document/file read, or "
+                    "memory search) BETWEEN consecutive scratchpad edits, so that the "
+                    "next write is driven by fresh evidence" + anchor_note + ". "
+                    "Do that informational step now, THEN re-issue this scratchpad "
+                    "write with your updated findings."
+                ),
+                "scratchpad_streak",
             )
         return None
 
