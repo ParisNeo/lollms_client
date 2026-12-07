@@ -203,22 +203,89 @@ def _embedding_dim() -> int:
     return 2 * _N_MFCC + 8 + 3 + 2
 
 
-def cluster_speaker_embeddings(
-    embeddings: Sequence[np.ndarray], threshold: float = 0.72
-) -> List[int]:
-    """Clusters speaker embeddings via agglomerative (average-linkage) merging.
+def _centered_cosine_similarity(matrix: np.ndarray) -> np.ndarray:
+    """Cosine similarity after removing the shared (global-mean) component.
 
-    Unlike greedy online clustering, this computes a full cosine-similarity
-    matrix and repeatedly merges the two closest clusters whose similarity
-    exceeds ``threshold``. This is order-independent and far less prone to
-    splitting one voice into several speakers.
+    Speaker embeddings share a large common component (every human voice has
+    similar formant/spectral structure), so raw cosine similarities between
+    *different* speakers are inflated (often 0.75-0.90) and a fixed threshold
+    collapses all voices into one cluster. Centering each dimension by its
+    cross-segment mean cancels that common direction so the residual similarity
+    reflects *speaker-discriminative* differences.
+    """
+    centered = matrix - matrix.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(centered, axis=1, keepdims=True)
+    # A segment whose centered vector collapses to zero (degenerate) is left as
+    # a zero row -> zero similarity with everything -> it forms its own cluster.
+    safe_norms = np.where(norms > 1e-8, norms, 1.0)
+    normalized = centered / safe_norms
+    return normalized @ normalized.T
+
+
+def _adaptive_threshold(sim: np.ndarray, floor: float, ceil: float) -> float:
+    """Derives a data-driven merge cut from the similarity distribution.
+
+    Takes the strict upper-triangle pairwise similarities, sorts them, and
+    locates the single largest gap between consecutive values. That gap is the
+    natural boundary between "same speaker" (high) and "different speaker"
+    (low) similarities, making the cut robust to how tightly/loosely the
+    embedding model packs a particular recording. The result is clamped to
+    ``[floor, ceil]`` so pathological distributions cannot produce absurd cuts.
+    """
+    n = sim.shape[0]
+    if n < 2:
+        return floor
+    upper = sim[np.triu_indices(n, k=1)]
+    if upper.size == 0:
+        return floor
+    ordered = np.sort(upper)
+    if ordered.size == 1:
+        return float(np.clip(ordered[0], floor, ceil))
+    gaps = np.diff(ordered)
+    gap_idx = int(np.argmax(gaps))
+    # Merge cut sits just below the higher side of the biggest gap.
+    cut = float(ordered[gap_idx + 1] - gaps[gap_idx] / 2.0)
+    return float(np.clip(cut, floor, ceil))
+
+
+def _pairwise_average_similarity(sim: np.ndarray, a: List[int], b: List[int]) -> float:
+    """Mean cross-cluster similarity between member sets ``a`` and ``b``."""
+    return float(sim[np.ix_(a, b)].mean())
+
+
+def cluster_speaker_embeddings(
+    embeddings: Sequence[np.ndarray],
+    threshold: Optional[float] = None,
+    expected_speakers: Optional[int] = None,
+) -> List[int]:
+    """Clusters speaker embeddings into distinct voices (order-independent).
+
+    Strategy
+    --------
+    1. **Center** the embeddings to cancel the common "human voice" component
+       before measuring similarity (see :func:`_centered_cosine_similarity`).
+    2. **Agglomerative average-linkage merging** over that centered cosine
+       similarity, which is far less prone to splitting one voice than greedy
+       online clustering.
+    3. **Data-adaptive cut**: when ``threshold`` is None, the merge cut is
+       derived from the largest gap in the similarity distribution rather than a
+       fixed constant — this is what prevents all voices from collapsing into a
+       single cluster when inter-speaker similarity is high.
+    4. **Expected-count guard**: when the caller knows the number of speakers
+       (e.g. from named ``participants``), merging stops exactly at that count
+       so two speakers are never silently merged into one.
 
     Args:
         embeddings: List of unit-norm embedding vectors.
-        threshold: Minimum average cosine similarity to merge two clusters.
+        threshold: Optional explicit merge cut on centered cosine similarity.
+            When None, an adaptive threshold is computed per call.
+        expected_speakers: Optional known speaker count. When provided and
+            ``>= 1``, clustering stops merging once exactly this many clusters
+            remain (a hard upper bound on how far to collapse).
 
     Returns:
-        A list of cluster labels (0..K-1), aligned with ``embeddings``.
+        A list of cluster labels (0..K-1), aligned with ``embeddings`` and
+        ordered by first appearance for deterministic, readable output.
     """
     n = len(embeddings)
     if n == 0:
@@ -227,23 +294,41 @@ def cluster_speaker_embeddings(
         return [0]
 
     matrix = np.vstack([np.asarray(e, dtype=np.float64) for e in embeddings])
-    sim = matrix @ matrix.T
+    sim = _centered_cosine_similarity(matrix)
+
+    floor = 0.10
+    ceil = 0.95
+    cut = float(np.clip(threshold, floor, ceil)) if threshold is not None else _adaptive_threshold(sim, floor, ceil)
 
     # Each sample starts as its own cluster; `clusters[i]` is the member set.
     clusters: List[List[int]] = [[i] for i in range(n)]
     active = list(range(n))
+
+    # Never merge below the known/expected number of speakers.
+    known_count = (
+        min(int(expected_speakers), n)
+        if (expected_speakers is not None and expected_speakers >= 1)
+        else None
+    )
 
     while len(active) > 1:
         best_pair = None
         best_sim = -np.inf
         for ai in range(len(active)):
             for bi in range(ai + 1, len(active)):
-                ca, cb = clusters[active[ai]], clusters[active[bi]]
-                avg = float(sim[np.ix_(ca, cb)].mean())
+                avg = _pairwise_average_similarity(sim, clusters[active[ai]], clusters[active[bi]])
                 if avg > best_sim:
                     best_sim = avg
                     best_pair = (active[ai], active[bi])
-        if best_pair is None or best_sim < threshold:
+        if best_pair is None:
+            break
+        # Hard stop: never collapse below the caller's known speaker count.
+        if known_count is not None and len(active) <= known_count:
+            break
+        # Otherwise stop once the closest remaining pair no longer looks like
+        # the same speaker (adaptive cut). When a known count is given we keep
+        # merging to honour it regardless of the cut.
+        if known_count is None and best_sim < cut:
             break
         left, right = best_pair
         clusters[left].extend(clusters[right])

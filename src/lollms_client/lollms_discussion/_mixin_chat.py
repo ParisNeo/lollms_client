@@ -687,9 +687,41 @@ def _canonicalize_tool_params(params: Any) -> str:
         return str(sorted(cleaned.items())) if isinstance(cleaned, dict) else str(cleaned)
 
 
-# ── Native tool-calling bridge ───────────────────────────────────────────────
-# The LLM bindings now support OpenAI Chat Completions native tool calls:
-#   • The caller passes ``tools=[...]`` (JSON Schema) and ``tool_choice="auto"``.
+def _detect_action_cycle(window: List[str]) -> Optional[int]:
+    """Detects a repeating PERIOD in a rolling window of canonical action keys.
+
+    Returns the smallest period ``p`` (2 ≤ p ≤ len(window)//2) such that the
+    most recent ``p`` keys repeat at least twice consecutively at the tail of
+    the window — i.e. the agent is cycling through a fixed set of distinct
+    tool calls (A→B→C→A→B→C …) and making no forward progress. Returns
+    ``None`` when no such cycle is present.
+
+    This complements the consecutive-identical and exact-repeat guards: those
+    catch the SAME call re-issued back-to-back, but a rotation of DISTINCT
+    tools resets every per-signature counter, so only a period test over the
+    window can see the loop.
+    """
+    n = len(window)
+    for period in range(2, n):
+        # (a) FULL repeat: the last `period` keys equal the `period` before it.
+        if 2 * period <= n:
+            tail = window[-period:]
+            prev = window[-2 * period:-period]
+            if tail == prev and len(set(tail)) >= 2:
+                return period
+        # (b) PARTIAL next-cycle: the newest key already equals the key one
+        # period earlier, AND that earlier span is itself a distinct multi-tool
+        # sequence. This lets us intervene ONE step into the second cycle
+        # (e.g. window ABCA → the 2nd "A") instead of waiting for a full
+        # ABCABC. Pure single-key repetition is left to the consecutive guard.
+        if n >= period + 1:
+            if window[-1] == window[-1 - period] and len(set(window[-period:])) >= 2:
+                return period
+    return None
+
+
+# ── ⟳ Native tool-calling bridge ─────────────────────────────────────────────
+#   �?� The caller passes ``tools=[...]`` (JSON Schema) and ``tool_choice="auto"``.
 #   • The binding translates native ``tool_calls`` into ``<tool>{json}</tool>``
 #     XML and dispatches each one to ``streaming_callback`` with
 #     ``meta={"tool_call_id": ..., "tool_name": ...}``.
@@ -1414,6 +1446,17 @@ class _StreamState:
         self._in_inline_code = False
         self._is_accumulating_tool = False
         self._tool_buffer = ""
+        # ── XML-tag-per-tool Accumulation State (`<tool_NAME>…</tool_NAME>`) ──
+        # The model sometimes emits the XML-tag-per-tool form instead of the
+        # canonical `<tool>{json}</tool>`. Without a dedicated accumulation
+        # state, a block split across many stream chunks leaks its inner body
+        # to the UI (each partial chunk is default-forwarded before the closing
+        # tag arrives, so a whole-block regex at Default Forwarding never sees
+        # the complete block). These attributes buffer the entire block —
+        # regardless of chunking — and suppress it verbatim.
+        self._is_accumulating_tool_name = False
+        self._tool_name_buffer = ""
+        self._tool_name_closing = ""
         self._artefact_buffer = ""
         self._in_thought_stream = False
         self._in_think_block = False
@@ -1809,6 +1852,34 @@ class _StreamState:
             else:
                 self._tool_buffer += self._pending_buffer
                 self._pending_buffer = ""
+            return True
+
+        # ── XML-tag-per-tool Accumulation (<tool_NAME>…</tool_NAME>) ──
+        # Buffers the ENTIRE XML-tag-per-tool block until its matching closing
+        # tag arrives, then discards it wholesale. This is what prevents the
+        # inner `<code>` body from leaking when the block is split across
+        # chunks — the whole block stays parked in `_tool_name_buffer` and never
+        # reaches Default Forwarding. It is NOT the canonical dispatch shape for
+        # `_StreamState` (a parallel path may dispatch it), so we suppress and
+        # continue WITHOUT setting `_action_dispatched` (surrounding prose must
+        # keep streaming to the UI).
+        if self._is_accumulating_tool_name:
+            self._tool_name_buffer += self._pending_buffer
+            self._pending_buffer = ""
+
+            close_match = re.search(
+                re.escape(self._tool_name_closing), self._tool_name_buffer, re.IGNORECASE
+            )
+            if close_match:
+                remaining = self._tool_name_buffer[close_match.end():]
+                self._is_accumulating_tool_name = False
+                self._tool_name_buffer = ""
+                self._tool_name_closing = ""
+                if remaining.strip():
+                    # Re-process any trailing prose that followed the block.
+                    self._pending_buffer = remaining
+                    return self.feed(self._pending_buffer)
+                return True
             return True
 
         # ── Tag Detection (Buffering) ──
@@ -2633,6 +2704,62 @@ class _StreamState:
                 # Continue processing the rest of the buffer
                 return self.feed(self._pending_buffer)
 
+        # ── XML-tag-per-tool Detection (`<tool_NAME ...>`) ──
+        # When a complete XML-tag-per-tool opening tag is present at line start
+        # (and outside a code fence — fenced documentation must pass through
+        # verbatim), enter accumulation so the whole block is buffered and
+        # suppressed. Guarded exactly like the `<tool>` handler so artifacts,
+        # secondary tags, and code fences retain ownership of their content.
+        if (
+            not self._in_code_fence
+            and not self._is_accumulating_tool
+            and not self._is_accumulating_secondary
+            and not self.artefact_tracker.is_inside_artefact
+        ):
+            tn_open_match = re.search(
+                r'(?m)^[ \t]*<(tool_[a-z0-9_]+)\b[^>]*>',
+                self._pending_buffer,
+                re.IGNORECASE,
+            )
+            if tn_open_match:
+                tn_tag_name = tn_open_match.group(1)
+                tn_opening_tag = tn_open_match.group(0)
+                text_before_tn = self._pending_buffer[:tn_open_match.start()]
+                if text_before_tn.strip():
+                    self.ai_message.content += text_before_tn
+                    _cb(self.callback, text_before_tn, MSG_TYPE.MSG_TYPE_CHUNK)
+
+                # ── SELF-CLOSING TAG (<tool_NAME ... />) ──
+                # A self-closing tag has no body and no closing tag, so entering
+                # accumulation would swallow ALL subsequent prose (it would wait
+                # forever for a `</tool_NAME>` that never arrives). Suppress just
+                # this tag and re-process the remainder immediately.
+                if tn_opening_tag.rstrip().endswith("/>"):
+                    remaining = self._pending_buffer[tn_open_match.end():]
+                    self._pending_buffer = ""
+                    if remaining.strip():
+                        return self.feed(remaining)
+                    return True
+
+                self._is_accumulating_tool_name = True
+                self._tool_name_closing = f"</{tn_tag_name}>"
+                self._tool_name_buffer = self._pending_buffer[tn_open_match.start():]
+                self._pending_buffer = ""
+
+                # The closing tag may already be present in the same chunk.
+                close_match = re.search(
+                    re.escape(self._tool_name_closing), self._tool_name_buffer, re.IGNORECASE
+                )
+                if close_match:
+                    remaining = self._tool_name_buffer[close_match.end():]
+                    self._is_accumulating_tool_name = False
+                    self._tool_name_buffer = ""
+                    self._tool_name_closing = ""
+                    if remaining.strip():
+                        self._pending_buffer = remaining
+                        return self.feed(self._pending_buffer)
+                return True
+
         # ── Default Forwarding ──
         # Robust partial tag detection: Check if the buffer ends with a prefix of any known tag.
         # This prevents raw XML from leaking when the LLM streams tokens with trailing spaces or partial attributes.
@@ -2739,6 +2866,26 @@ class _StreamState:
         # occupy an entire line, never legitimate inline documentation.
         safe_buffer = re.sub(
             r'(?im)^[ \t]*</(?:artifact|artefact)\b[^>]*[ \t]*$',
+            '',
+            safe_buffer,
+        )
+        # ── 🛡️ RAW <tool_NAME> XML TAG SUPPRESSION (LEAK FIX) ──
+        # The model sometimes emits the XML-tag-per-tool form
+        # `<tool_execute_python_code>...</tool_execute_python_code>` (optionally
+        # wrapping a `<code>` body). _StreamState.feed() has no dispatch handler
+        # for this shape, so without this scrub it reaches Default Forwarding and
+        # leaks verbatim into the visible chat while the tool still runs (yielding
+        # the "raw XML text + green COMPLETE card" artifact seen in the UI).
+        # Strip the full block, then any orphan/self-closing tags left behind.
+        # The generic `<tool>` scrub is NOT duplicated here — that shape is owned
+        # by the tool-accumulation path above.
+        safe_buffer = re.sub(
+            r'(?is)<(tool_[a-z0-9_]+)\b[^>]*>.*?</\1\s*>',
+            '',
+            safe_buffer,
+        )
+        safe_buffer = re.sub(
+            r'(?is)</?tool_[a-z0-9_]+\b[^>]*/?>',
             '',
             safe_buffer,
         )
@@ -6119,6 +6266,19 @@ class _StreamState:
             self._dispatch_closed_tag("tool", "", json_body, full_tool_call)
             return  # Exit early; the tool call has been dispatched
 
+        # ── Discard incomplete XML-tag-per-tool accumulation (unclosed block) ──
+        # Generation ended mid-block without a closing `</tool_NAME>`. The XML
+        # form is never dispatched from `_StreamState`, so the partial body is
+        # suppressed wholesale (never leaked). Any trailing prose after an
+        # (impossible) partial close is discarded with it — a truncated block
+        # is not a complete action and must not surface in the chat transcript.
+        if self._is_accumulating_tool_name:
+            self._is_accumulating_tool_name = False
+            self._tool_name_buffer = ""
+            self._tool_name_closing = ""
+            self._pending_buffer = ""
+            return
+
         # ── Force-dispatch incomplete secondary tags (unclosed <skill>, <note>, etc.) ──
         if self._is_accumulating_secondary:
             # Merge any body text still parked in the pending buffer (single-chunk
@@ -7159,17 +7319,14 @@ class ChatMixin:
                 # the store consistent with a fraction of the latency.
                 _needs_commit = True
 
-                if self.active_branch_id:
-                    ai_msg_local = self.get_message(self.active_branch_id)
-                    if ai_msg_local:
-                        tag = (
-                            f'<artefact_image id="{file_name}::0" />'
-                            if atype == ArtefactType.IMAGE
-                            else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
-                        )
-                        if tag not in ai_msg_local.content:
-                            ai_msg_local.content += f'\n\n{tag}\n'
-                        self.commit()
+                # Defer the artifact-card anchor: see _pending_artifact_card_tags.
+                _tag = (
+                    f'<artefact_image id="{file_name}::0" />'
+                    if atype == ArtefactType.IMAGE
+                    else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
+                )
+                self._pending_artifact_card_tags.append(_tag)
+                _coalesced_commit()
                 continue
 
             existing_art = self.artefacts.get(file_name)
@@ -7192,16 +7349,13 @@ class ChatMixin:
                     commit_message=f"Created by tool '{tool_name}'"
                 )
 
-            if self.active_branch_id:
-                ai_msg_local = self.get_message(self.active_branch_id)
-                if ai_msg_local:
-                    tag = (
-                        f'<artefact_image id="{file_name}::0" />'
-                        if atype == ArtefactType.IMAGE
-                        else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
-                    )
-                    if tag not in ai_msg_local.content:
-                        ai_msg_local.content += f'\n\n{tag}\n'
+            # Defer the artifact-card anchor: see _pending_artifact_card_tags.
+            _tag = (
+                f'<artefact_image id="{file_name}::0" />'
+                if atype == ArtefactType.IMAGE
+                else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
+            )
+            self._pending_artifact_card_tags.append(_tag)
             _coalesced_commit()
 
         # Detect MODIFIED files
@@ -7351,16 +7505,13 @@ class ChatMixin:
                         except Exception as ex:
                             trace_exception(ex)
 
-                    if self.active_branch_id:
-                        ai_msg_local = self.get_message(self.active_branch_id)
-                        if ai_msg_local:
-                            tag = (
-                                f'<artefact_image id="{file_name}::0" />'
-                                if atype == ArtefactType.IMAGE
-                                else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
-                            )
-                            if tag not in ai_msg_local.content:
-                                ai_msg_local.content += f'\n\n{tag}\n'
+                    # Defer the artifact-card anchor: see _pending_artifact_card_tags.
+                    _tag = (
+                        f'<artefact_image id="{file_name}::0" />'
+                        if atype == ArtefactType.IMAGE
+                        else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
+                    )
+                    self._pending_artifact_card_tags.append(_tag)
                     _coalesced_commit()
                     continue
 
@@ -7387,20 +7538,45 @@ class ChatMixin:
                         commit_message=f"Created by tool '{tool_name}'"
                     )
 
-                if self.active_branch_id:
-                    ai_msg_local = self.get_message(self.active_branch_id)
-                    if ai_msg_local:
-                        tag = (
-                            f'<artefact_image id="{file_name}::0" />'
-                            if atype == ArtefactType.IMAGE
-                            else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
-                        )
-                        if tag not in ai_msg_local.content:
-                            ai_msg_local.content += f'\n\n{tag}\n'
+                # Defer the artifact-card anchor: see _pending_artifact_card_tags.
+                _tag = (
+                    f'<artefact_image id="{file_name}::0" />'
+                    if atype == ArtefactType.IMAGE
+                    else f'<lollms_artifact id="{file_name}" type="{atype}" version="{art.get("version", 1)}" />'
+                )
+                self._pending_artifact_card_tags.append(_tag)
                 _coalesced_commit()
 
         # Flush any deferred batched commit accumulated during this diff pass.
         _flush_batch_commit()
+
+    def _flush_pending_artifact_card_tags(self, ai_msg) -> None:
+        """Emits buffered artifact-card rendering anchors onto the assistant
+        message AFTER the surrounding `<processing>` block has closed.
+
+        `_sync_tool_artifacts` detects files created/modified by a tool and
+        needs the client to render an artifact card, but it runs WHILE the
+        tool-execution `<processing>` block is still open in `ai_msg.content`.
+        Appending the `<lollms_artifact .../>` anchor there (the historical
+        behaviour) embedded it inside the processing block, so clients
+        rendered it as if it were a tool call — the reported bug.
+
+        This flush is called from `chat()` immediately AFTER the tool's
+        `<processing>` close tag is written, so the anchors land OUTSIDE any
+        processing block and render as proper artifact cards at the message
+        tail. Anchors already present in `ai_msg.content` are skipped, making
+        the flush idempotent and safe to call on every tool round.
+        """
+        pending = getattr(self, "_pending_artifact_card_tags", None)
+        if not pending or ai_msg is None:
+            return
+        content = ai_msg.content or ""
+        for tag in pending:
+            if tag and tag not in content:
+                content += f"\n\n{tag}\n"
+        ai_msg.content = content
+        # Clear the buffer: each anchor is emitted exactly once.
+        self._pending_artifact_card_tags = []
 
     def _extract_rich_document_content(
         self,
@@ -9552,6 +9728,18 @@ class ChatMixin:
 
         # Initialize list to collect all created/modified artifacts during this turn safely
         object.__setattr__(self, "_affected_artefacts_this_turn", [])
+        # Deferred artifact-card rendering anchors. `_sync_tool_artifacts`
+        # detects files created/modified by tools and must show an artifact
+        # card in the transcript — but it runs SYNCHRONOUSLY while the tool's
+        # <processing type="tool"> block is still being written into
+        # ai_msg.content. Appending the `<lollms_artifact .../>` anchor there
+        # (the historical behaviour) embedded it INSIDE the processing block,
+        # so the client rendered it as if it were a tool call. Instead we
+        # buffer the anchor here and flush it AFTER the processing block is
+        # closed (see `_flush_pending_artifact_card_tags`), so it renders as a
+        # proper artifact card at the message tail.
+        object.__setattr__(self, "_pending_artifact_card_tags", [])
+
 
         # 🛡️ CRITICAL FIX: Preserve pre-turn cancellation signal.
         # If cancel_generation() was called BEFORE chat(), we must observe it.
@@ -10587,6 +10775,45 @@ class ChatMixin:
         consecutive_identical_calls: Dict[str, int] = {}
         last_executed_action_key: Optional[str] = None
         noncompliance_streak = 0
+        # Rolling window of recent canonical tool-call keys (period-agnostic).
+        # Feeds the periodic-cycle detector that catches A→B→C→A→B→C rotation
+        # loops which evade the consecutive/exact-repeat guards.
+        recent_action_window: List[str] = []
+        # Parallel list of the environment_epoch at the time each window key was
+        # appended. A periodic cycle is only PATHOLOGICAL when the epoch did not
+        # advance across it (no workspace writes) — a legit code→test→code→test
+        # loop bumps the epoch on every edit and is therefore never flagged.
+        recent_action_epochs: List[int] = []
+        # Mutable single-slot strike counter for the periodic-cycle guard. Kept
+        # as a list so the deeply-nested dispatch block can mutate it without a
+        # `nonlocal`; intentionally never reset mid-turn so repeated cycles
+        # escalate to a hard break.
+        nonlocal_cycle_strikes: List[int] = [0]
+        # Native-mode identical-call breaker state. In NATIVE tool-calling mode
+        # the model runs its OWN tool loop inside the binding
+        # (`_run_tool_loop`), executing tools via `_execute_native_tool_call`
+        # and feeding results back — this path does NOT pass through the XML
+        # dispatch guard block, so an identical repeated call would execute
+        # until the round budget exhausts (the observed ~40x
+        # `tool_execute_python_code` loop). These counters let
+        # `_execute_native_tool_call` intercept exact repeats.
+        _native_repeat_counts: Dict[str, int] = {}
+        _native_repeat_last_key: List[Optional[str]] = [None]
+        # Failure-signature breaker state. Catches loops where the PARAMS keep
+        # changing cosmetically (e.g. tool_write_asc called with _v1, _v2, ...
+        # output paths) but the underlying FAILURE is identical every time
+        # (same "M1: expected nets ..." error). Keyed on a normalized error
+        # signature so path/version noise does not hide the loop. A productive
+        # retry changes the error text or succeeds → counter resets.
+        _native_fail_sig_counts: Dict[str, int] = {}
+        _native_fail_last_sig: List[Optional[str]] = [None]
+        # Pending-shake request flag (mutable single-slot). The soft
+        # failure-signature guard sets this when it sees the model repeating the
+        # same failure across differently-named files/paths; the round-loop head
+        # consumes it to bump `noncompliance_streak` (engaging the existing
+        # temperature shake + [SYSTEM PERTURBATION] nudge) WITHOUT a hard break.
+        _native_shake_pending: List[bool] = [False]
+
 
         # `_current_workspace_revision` is now a class-level method (self._current_workspace_revision()).
 
@@ -10889,22 +11116,47 @@ class ChatMixin:
 
             _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_START)
 
+            # Consume a pending soft-shake request raised by the native
+            # failure-signature guard (same failure across renamed files). This
+            # nudges the model with a temperature bump + perturbation message on
+            # THIS round without ever hard-breaking a possibly-legitimate run.
+            if _native_shake_pending[0]:
+                _native_shake_pending[0] = False
+                if noncompliance_streak < 2:
+                    noncompliance_streak = 2
+                _dbg(
+                    "[ChatLoop] Soft-shake consumed: repeated same-failure across "
+                    "differently-named files; engaging perturbation."
+                )
             shake_active = noncompliance_streak >= 2
             # ── 🔁 REPETITION PRUNE (ANTI-SELF-IMITATION) ──
+            # USER DECISION: repeated rounds MUST NOT ACCUMULATE in
+            # virtual_history. The marker is a STABLE BASE position captured at
+            # the first non-compliance (streak == 1), pointing BEFORE that
+            # round's assistant text and its correction envelope. On EVERY
+            # subsequent shake round we prune everything past that base, so at
+            # most ONE repeated round survives in the transcript at any time —
+            # the model still sees that its last attempt failed/was corrected,
+            # but the identical near-copies can never pile up and crowd out the
+            # real context.
+            #
+            # The marker is intentionally NOT cleared: it stays the anchor for
+            # the whole repetition episode. `round_count` is left untouched —
+            # the previous `round_count -= _dropped` decrement was corrupting
+            # the round budget (it subtracted a MESSAGE count from a ROUND
+            # count), which could stall the loop when many messages were pruned;
+            # the loop is instead bounded normally by `resolved_max_rounds`.
             if shake_active and repetition_rewind_marker is not None:
                 _rewind_to = repetition_rewind_marker
                 _dropped = 0
                 if len(virtual_history) > _rewind_to:
                     _dropped = len(virtual_history) - _rewind_to
                     del virtual_history[_rewind_to:]
-                    round_count = max(1, round_count - _dropped)
                     _dbg(
                         f"[ChatLoop] Repetition prune: dropped {_dropped} repeated "
-                        f"message(s) from virtual_history; round counter rewound to "
-                        f"{round_count}."
+                        f"message(s) from virtual_history (stable base retained at "
+                        f"{_rewind_to}); repeated rounds no longer accumulate."
                     )
-                # Reset the marker so we only rewind once per repetition episode.
-                repetition_rewind_marker = None
             if shake_active:
                 base_temp = kwargs.get("temperature")
                 if isinstance(base_temp, (int, float)):
@@ -11157,6 +11409,10 @@ class ChatMixin:
                 processing blocks in the transcript, which is the "no processing
                 shown during computer use" symptom.
                 """
+                # Mutated by the soft failure-signature guard below so the round
+                # loop's shake/perturbation machinery engages on the next round.
+                nonlocal noncompliance_streak
+
                 tool_res: Any = None
                 tool_success = False
                 clean_result_str = ""
@@ -11200,6 +11456,102 @@ class ChatMixin:
                         "tool_call_id": tool_call_id,
                         "content": json.dumps({"success": False, "error": err}),
                     }]}
+
+                # ── ⟳ NATIVE-MODE IDENTICAL-CALL BREAKER ──
+                # The binding runs its own tool loop (`_run_tool_loop`) and calls
+                # back here per tool call. This path never reaches the XML
+                # dispatch guard block, so a model that re-emits the SAME call
+                # would execute it on every round until the budget runs out.
+                # Count exact repeats keyed on the canonical (name, params):
+                #   • 2nd identical call   → skip execution, feed a hard STOP
+                #                            correction so the model changes tack;
+                #   • 3rd+ identical call  → return empty tool_results, which
+                #                            makes the binding's loop `break`
+                #                            (see `if not tool_results: break`).
+                # Observation tools (screenshots etc.) are legitimately
+                # repeatable and exempt.
+                _native_key = None
+                try:
+                    _native_key = f"{tool_name}::{_canonicalize_tool_params(tool_params)}"
+                except Exception:
+                    _native_key = f"{tool_name}::{json.dumps(tool_params, sort_keys=True, default=str)}"
+                if tool_name not in _REPEATABLE_OBSERVATION_TOOLS:
+                    # An intervening DIFFERENT call means the agent made progress,
+                    # so the new call starts a fresh run — clear the stale counts
+                    # (mirrors the XML path's consecutive_identical_calls.clear()).
+                    if (
+                        _native_repeat_last_key[0] is not None
+                        and _native_repeat_last_key[0] != _native_key
+                    ):
+                        _native_repeat_counts.clear()
+                    _native_repeat_last_key[0] = _native_key
+                    _native_repeat_counts[_native_key] = (
+                        _native_repeat_counts.get(_native_key, 0) + 1
+                    )
+                    _native_attempt = _native_repeat_counts[_native_key]
+                    if _native_attempt >= 3:
+                        ASCIIColors.error(
+                            f"[ChatMixin][native] Identical tool call '{tool_name}' "
+                            f"repeated {_native_attempt} times unchanged. Terminating the "
+                            f"native tool loop to prevent an infinite repetition."
+                        )
+                        if _is_tag_mode:
+                            _term_block = (
+                                f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                                f"* ⛔ Repeated identical call terminated: '{tool_name}' was "
+                                f"requested {_native_attempt} times with identical parameters "
+                                f"and unchanged results. The turn is ending to prevent an "
+                                f"infinite loop.\n"
+                                f"<!-- status:failure -->\n</processing>\n\n"
+                            )
+                            ai_msg.content += _term_block
+                            _cb(callback, _term_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": tool_name,
+                                "success": False,
+                                "output": "",
+                                "error": "Repeated identical tool call; loop terminated.",
+                            })
+                        # Empty tool_results → binding loop breaks.
+                        return {"tool_results": []}
+                    if _native_attempt == 2:
+                        ASCIIColors.warning(
+                            f"[ChatMixin][native] Identical tool call '{tool_name}' "
+                            f"re-issued unchanged; skipping execution and injecting a "
+                            f"STOP correction."
+                        )
+                        if _is_tag_mode:
+                            _corr_block = (
+                                f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                                f"* ⚠️ Duplicate call intercepted: '{tool_name}' was already "
+                                f"executed with these exact parameters; its result is already "
+                                f"in your context. Re-execution skipped.\n"
+                                f"<!-- status:failure -->\n</processing>\n\n"
+                            )
+                            ai_msg.content += _corr_block
+                            _cb(callback, _corr_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": tool_name,
+                                "success": False,
+                                "output": "",
+                                "error": "Duplicate identical tool call intercepted.",
+                            })
+                        return {"tool_results": [{
+                            "tool_call_id": tool_call_id,
+                            "content": json.dumps({
+                                "success": False,
+                                "error": (
+                                    f"DUPLICATE CALL BLOCKED: you already executed "
+                                    f"'{tool_name}' with these EXACT parameters and its "
+                                    f"result is already in your context. Do NOT call it "
+                                    f"again. Analyze the data you already have and produce "
+                                    f"your final answer, take a materially different "
+                                    f"action, or tell the user the task cannot proceed."
+                                ),
+                            }),
+                        }]}
 
                 # ── Emit UI start events (tag mode writes the block, callback mode emits structured) ──
                 if _is_tag_mode:
@@ -11381,6 +11733,9 @@ class ChatMixin:
                     )
                     ai_msg.content += _tool_close
                     _cb(callback, _tool_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                    # Flush artifact-card anchors OUTSIDE the (now closed)
+                    # processing block so they render as cards, never as tools.
+                    self._flush_pending_artifact_card_tags(ai_msg)
                 if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                     _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
                         "tool_name": tool_name,
@@ -12103,6 +12458,12 @@ class ChatMixin:
                 ASCIIColors.warning(
                     "[ChatMixin] Round produced no <done/> tag and no dispatch. "
                     "Injecting termination correction and forcing one more round."
+                )
+                _silent_stop_full_text = ss.get_clean_text_so_far()
+                raw_round_text = (
+                    _silent_stop_full_text[current_content_length:]
+                    if current_content_length < len(_silent_stop_full_text)
+                    else _silent_stop_full_text
                 )
                 _text_only = scrub_processing_and_status_blocks(raw_round_text).strip()
                 if _text_only:
@@ -13292,6 +13653,122 @@ class ChatMixin:
                     )
 
                     canonical_call_key = f"{tool_name}::{_canonicalize_tool_params(tool_params)}"
+
+                    # ── ⟳ PERIODIC-CYCLE LOOP DETECTION ──
+                    # The three exact-repeat guards below (consecutive identical
+                    # calls, epoch-gated failure memory, success-set) all key on
+                    # the SAME call re-issued back-to-back. A small model that
+                    # rotates through a SET of distinct tools (A → B → C → A → B
+                    # → C …), each returning identical output, defeats every one
+                    # of them: every distinct call resets the consecutive counter,
+                    # never re-runs an exact signature consecutively, and never
+                    # re-issues a *succeeded* signature verbatim-adjacent. The
+                    # observed pathology is a setup/observe cycle such as
+                    # load_skill → init_engine → os.walk that loops FOREVER.
+                    #
+                    # Fix: keep a rolling window of the recent canonical action
+                    # keys (regardless of intervening distinct calls) and detect
+                    # a repeating PERIOD. If the same key recurs once per period
+                    # ≥ 2 times across a short window, the agent is cycling and
+                    # making no forward progress — escalate noncompliance so the
+                    # existing shake/perturbation machinery engages, and hard-
+                    # break once the cycle is unmistakable.
+                    recent_action_window.append(canonical_call_key)
+                    recent_action_epochs.append(environment_epoch)
+                    _CYCLE_WINDOW = 9
+                    if len(recent_action_window) > _CYCLE_WINDOW:
+                        del recent_action_window[:-_CYCLE_WINDOW]
+                        del recent_action_epochs[:-_CYCLE_WINDOW]
+
+                    _cycle_period = _detect_action_cycle(recent_action_window)
+                    # ── FORWARD-PROGRESS GATE (anti false-positive) ──
+                    # A periodic sequence is only a loop ERROR when nothing
+                    # changed across it. Legit development cycles — code → test
+                    # → code → test — look periodic too, but every edit bumps
+                    # environment_epoch, so the epoch at the newest key differs
+                    # from the epoch one period earlier. In that case the cycle
+                    # is PRODUCTIVE: clear any accumulated strikes and skip the
+                    # guard entirely. We only flag a cycle that ran end-to-end
+                    # inside a single unchanged epoch (identical no-op results).
+                    _cycle_is_productive = False
+                    if _cycle_period is not None and len(recent_action_epochs) > _cycle_period:
+                        _epoch_new = recent_action_epochs[-1]
+                        _epoch_prev = recent_action_epochs[-1 - _cycle_period]
+                        if _epoch_new != _epoch_prev:
+                            _cycle_is_productive = True
+                            if nonlocal_cycle_strikes[0] != 0:
+                                _dbg(
+                                    "[ChatLoop] Periodic pattern seen but workspace "
+                                    "advanced during the cycle (productive). Reset cycle strikes."
+                                )
+                            nonlocal_cycle_strikes[0] = 0
+                    if (
+                        _cycle_period is not None
+                        and not _cycle_is_productive
+                        and not _is_observation_tool
+                    ):
+                        cycle_rounds = len(recent_action_window)
+                        noncompliance_streak += 1
+                        ASCIIColors.warning(
+                            f"[ChatMixin] Periodic tool-call cycle detected: "
+                            f"'{tool_name}' repeats every {_cycle_period} action(s) "
+                            f"over a {cycle_rounds}-action window with NO workspace change "
+                            f"(no forward progress)."
+                        )
+                        # A dedicated counter (NOT consecutive_identical_calls,
+                        # which is .clear()'d whenever a different call arrives —
+                        # exactly what happens in a rotation loop) so the hard
+                        # break actually escalates across cycles.
+                        nonlocal_cycle_strikes[0] += 1
+                        _cycle_occurrences = nonlocal_cycle_strikes[0]
+                        _CYCLE_HARD_LIMIT = 2
+                        if _cycle_occurrences >= _CYCLE_HARD_LIMIT:
+                            _cycle_block = (
+                                f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                                f"* ⛔ Cyclic tool-call loop terminated: you are repeating the "
+                                f"same sequence of {_cycle_period} distinct action(s) "
+                                f"(e.g. setup → observe → setup …) with identical results and no "
+                                f"progress. The turn is being ended to prevent an infinite loop.\n"
+                                f"<!-- status:failure -->\n</processing>\n\n"
+                            )
+                            if event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                                ai_msg.content += _cycle_block
+                                _cb(callback, _cycle_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                                _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                    "tool_name": tool_name,
+                                    "success": False,
+                                    "output": "",
+                                    "error": "Cyclic tool-call loop: repeated setup/observe cycle with no progress.",
+                                })
+                            _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="loop_break")
+                            _persist_round_state(status_override="loop_break")
+                            break
+                        _cycle_correction = (
+                            f'<tool_result name="{tool_name}" status="FAILED">\n'
+                            "Cyclic action sequence detected. Your last "
+                            f"{cycle_rounds} actions repeat a fixed loop of {_cycle_period} "
+                            "distinct calls whose results have not changed.\n"
+                            "</tool_result>\n\n"
+                            "🛑 **Cyclic Loop Detected — Break The Cycle (MANDATORY).**\n"
+                            "You are re-running the SAME setup/observe sequence and receiving "
+                            "the SAME output each time. That information is already in your "
+                            "context; re-gathering it advances nothing. Choose exactly ONE:\n"
+                            "1. **PRODUCE THE DELIVERABLE NOW** using the information you already "
+                            "have (write the file/artifact/answer directly).\n"
+                            "2. **CHANGE APPROACH**: take a materially different action you have "
+                            "NOT repeated yet.\n"
+                            "3. **STOP AND REPORT**: tell the user what is blocking you and emit "
+                            "`<done/>`.\n"
+                            "Do NOT repeat the previous action sequence."
+                        )
+                        virtual_history.append(SimpleNamespace(
+                            sender_type="user",
+                            content=_cycle_correction,
+                        ))
+                        _persist_round_state()
+                        continue
+
                     if last_executed_action_key is not None and last_executed_action_key != canonical_call_key:
                         consecutive_identical_calls.clear()
                     last_executed_action_key = canonical_call_key
@@ -13980,6 +14457,9 @@ class ChatMixin:
                         tool_close_tag = f"{status_done_line}{details_block}<!-- status:{status_meta} -->\n</processing>\n\n"
                         ai_msg.content += tool_close_tag
                         _cb(callback, tool_close_tag, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        # Flush artifact-card anchors OUTSIDE the (now closed)
+                        # processing block so they render as cards, never as tools.
+                        self._flush_pending_artifact_card_tags(ai_msg)
 
                     if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                         cb_error = (tool_res.get("error") if isinstance(tool_res, dict) else None) if is_failure else None
@@ -14012,6 +14492,105 @@ class ChatMixin:
                         clean_result_str = re.sub(r'</processing>', '', clean_result_str, flags=re.IGNORECASE)
                         clean_result_str = re.sub(r'<tool_result[^>]*>.*?(?:</tool_result>|$)', '', clean_result_str, flags=re.DOTALL | re.IGNORECASE)
                         clean_result_str = clean_result_str.strip()
+
+                    # ── ⟳ FAILURE-SIGNATURE BREAKER ──
+                    # The identical-call breaker earlier keys on the FULL params,
+                    # so a model that "fixes" a loop by bumping a cosmetic param
+                    # (tool_write_asc called with _v1, _v2, … _v19 output paths —
+                    # same netlist, same "M1: expected nets …" error) slips past
+                    # it. This breaker keys on the FAILURE TEXT instead: if the
+                    # SAME normalized error recurs, the model is hitting the same
+                    # wall regardless of param noise. A productive retry changes
+                    # the error or succeeds, so legit retries are never blocked.
+                    if not tool_success:
+                        _fail_sig_src = (clean_result_str or "").strip()
+                        # Normalize: keep only the first ~240 chars, collapse
+                        # whitespace, drop volatile path/version fragments so
+                        # "…/boost_5v_25v_v17.asc" and "…_v18.asc" collide.
+                        _fail_sig = re.sub(r"\s+", " ", _fail_sig_src)[:240]
+                        _fail_sig = re.sub(
+                            r"[_\-\s]*v\d+\b", " v#", _fail_sig
+                        )
+                        _fail_sig = re.sub(r"[A-Za-z]:\\[^\s\"']+", "<path>", _fail_sig)
+                        _fail_sig = re.sub(r"/[^\s\"']+/[^\s\"']+", "<path>", _fail_sig)
+                        _fail_full = f"{tool_name}::{_fail_sig}"
+                        _native_fail_sig_counts[_fail_full] = (
+                            _native_fail_sig_counts.get(_fail_full, 0) + 1
+                        )
+                        _fail_attempt = _native_fail_sig_counts[_fail_full]
+                        _native_fail_last_sig[0] = _fail_full
+                        # SOFT by design: using different files (variants, backups,
+                        # comparisons) that happen to converge on the SAME error can
+                        # be legitimate. So we do NOT block or skip execution for the
+                        # first several repeats. Instead we (a) request a shake so the
+                        # round loop perturbs the model (temperature bump + a
+                        # [SYSTEM PERTURBATION] nudge) and (b) attach an explicit
+                        # warning to the tool result so the model reads it next round.
+                        # Only an unmistakable runaway (>= _SOFT_FAIL_HARD_LIMIT) is
+                        # hard-terminated.
+                        _SOFT_FAIL_WARN_AT = 2
+                        _SOFT_FAIL_HARD_LIMIT = 6
+                        _soft_fail_warning = ""
+                        if _fail_attempt >= _SOFT_FAIL_HARD_LIMIT:
+                            ASCIIColors.error(
+                                f"[ChatMixin][native] The SAME failure from '{tool_name}' "
+                                f"recurred {_fail_attempt} times (params/files vary but the "
+                                f"error is unchanged). Terminating the native tool loop."
+                            )
+                            if _is_tag_mode:
+                                _fail_term = (
+                                    f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                                    f"* ⛔ Same failure persisted {_fail_attempt} times across "
+                                    f"differently-named files/parameters. The underlying error has "
+                                    f"not changed, so the turn is ending to prevent an infinite "
+                                    f"loop. Fix the ROOT cause (inspect the error, patch the "
+                                    f"SOURCE) or report the blocker to the user.\n"
+                                    f"<!-- status:failure -->\n</processing>\n\n"
+                                )
+                                ai_msg.content += _fail_term
+                                _cb(callback, _fail_term, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                                _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                    "tool_name": tool_name,
+                                    "success": False,
+                                    "output": "",
+                                    "error": "Repeated identical failure; loop terminated.",
+                                })
+                            return {"tool_results": []}
+                        if _fail_attempt >= _SOFT_FAIL_WARN_AT:
+                            ASCIIColors.warning(
+                                f"[ChatMixin][native] Same failure from '{tool_name}' seen "
+                                f"{_fail_attempt} times across different params/files. "
+                                f"Soft-shake requested (no hard block)."
+                            )
+                            _native_shake_pending[0] = True
+                            _soft_fail_warning = (
+                                "\n\n[⚠️ REPEATED-FAILURE HEADS-UP: this is the "
+                                f"{_fail_attempt}th time this SAME error has occurred even "
+                                "though you changed the file/parameters. If reusing a new "
+                                "file was intentional, keep going — but verify you are not "
+                                "just reproducing the same defect under a new filename. The "
+                                "actual fix is usually in the SOURCE content (the netlist / "
+                                "code body), not in the output path. If you cannot fix it, "
+                                "summarize the blocker and finish.]"
+                            )
+                            if _is_tag_mode:
+                                _fail_nudge = (
+                                    f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                                    f"* ⚠️ Same error repeated across differently-named files "
+                                    f"({_fail_attempt}×). Nudging the model to change approach.\n"
+                                    f"<!-- status:failure -->\n</processing>\n\n"
+                                )
+                                ai_msg.content += _fail_nudge
+                                _cb(callback, _fail_nudge, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            # Keep the tool executed normally; just annotate its
+                            # result so the warning rides along into the next round.
+                            clean_result_str = f"{clean_result_str}{_soft_fail_warning}"
+                    elif tool_success:
+                        # Any success breaks a failure run — reset the counters so
+                        # a later unrelated failure is not mis-counted.
+                        _native_fail_sig_counts.clear()
+                        _native_fail_last_sig[0] = None
 
                     if tool_success and not _is_observation_tool:
                         # ── SUCCESS-REPEAT GUARD IS EPOCH-INDEPENDENT ──

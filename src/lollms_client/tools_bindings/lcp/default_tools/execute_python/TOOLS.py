@@ -90,12 +90,51 @@ def _import_sandbox_kernel():
     )
 
 
-_sandbox_kernel = _import_sandbox_kernel()
-_sandbox_validate_source = _sandbox_kernel.validate_source
-_SandboxViolation = _sandbox_kernel.SandboxViolation
-_SandboxPermissionError = _sandbox_kernel.SandboxPermissionError
-_run_in_sandboxed_child = _sandbox_kernel.run_in_sandboxed_child
-_pip_install_packages = getattr(_sandbox_kernel, "_pip_install_packages", None)
+# ── LAZY / NON-FATAL SANDBOX-KERNEL BINDING ──────────────────────────────────
+# The kernel is imported LAZILY here rather than eagerly at module top-level.
+# Rationale: a top-level `_import_sandbox_kernel()` call turns ANY kernel
+# resolution failure (unusual load-by-file-path, a broken install layout, a
+# transient import error) into a hard import failure of THIS ENTIRE module —
+# which makes the LCP loader silently drop the whole `execute_python` library,
+# so `init_tools_library` and all three tools vanish ("tools won't run / not
+# initialized"). Deferring resolution to first use keeps the module importable
+# in every context; a resolution failure then surfaces as a clean, actionable
+# tool-result error the model can read, never as a dead library.
+_sandbox_kernel = None
+_sandbox_kernel_error: Optional[str] = None
+_pip_install_packages = None
+
+
+def _ensure_sandbox_kernel():
+    """Resolves and caches the sandbox kernel on first use.
+
+    Returns the kernel module. Raises ImportError with a descriptive message
+    when it cannot be resolved — callers convert that into a structured
+    tool-result failure so the library stays usable for bookkeeping/diagnostics
+    even in a broken environment.
+    """
+    global _sandbox_kernel, _sandbox_kernel_error, _pip_install_packages
+    if _sandbox_kernel is not None:
+        return _sandbox_kernel
+    try:
+        _sandbox_kernel = _import_sandbox_kernel()
+        _pip_install_packages = getattr(_sandbox_kernel, "_pip_install_packages", None)
+        _sandbox_kernel_error = None
+    except Exception as exc:  # noqa: BLE001 — surface any resolution failure
+        _sandbox_kernel_error = str(exc)
+        raise
+    return _sandbox_kernel
+
+
+def _try_kernel():
+    """Best-effort accessor for OPTIONAL kernel features (path-root sync, pip
+    spec mirror, trusted-root introspection). Returns the kernel module, or
+    None when it cannot be resolved. Never raises — callers degrade to their
+    documented no-op default when this returns None."""
+    try:
+        return _ensure_sandbox_kernel()
+    except Exception:
+        return None
 
 TOOL_LIBRARY_NAME = "Execute Python"
 TOOL_LIBRARY_DESC = (
@@ -109,7 +148,26 @@ TOOL_LIBRARY_DESC = (
 )
 TOOL_LIBRARY_ICON = "🐍"
 
-AUTONOMY_LEVEL: str = "safe"
+# Autonomy level for this toolset. `init_tools_library(config)` sets it from
+# `config["autonomy_level"]`. When the host never initializes the toolset (the
+# LCP binding cache-hit path, or an app that wires no host config), the module
+# default applies. To let a host request FULL ACCESS without any init call, the
+# environment variable `LOLLMS_PYTHON_AUTONOMY_LEVEL` is honoured at import
+# time. An explicit `init_tools_library()` call always wins over the env var.
+_VALID_AUTONOMY_LEVELS = ("strict", "safe", "full_access")
+
+
+def _resolve_initial_autonomy_level() -> str:
+    """Returns the import-time autonomy level (env override, else 'safe')."""
+    raw = os.environ.get("LOLLMS_PYTHON_AUTONOMY_LEVEL", "").strip().lower()
+    if raw in _VALID_AUTONOMY_LEVELS:
+        return raw
+    return "safe"
+
+
+AUTONOMY_LEVEL: str = _resolve_initial_autonomy_level()
+# Per-slice execution timeout override (seconds). 0/absent => env/default.
+_EXECUTION_TIMEOUT_SECONDS: float = 0.0
 # Category-scoped pre-approval set (replaces the old binary `_AUTO_APPROVE_PYTHON`).
 # A category (e.g. "network") in this set means: for the rest of the session,
 # skip the prompt IF AND ONLY IF the snippet's risk categories are ALL in this
@@ -513,13 +571,14 @@ def _sync_approved_path_roots(workspace_root: Optional[Path]) -> None:
             roots.add(str(Path(workspace_root).resolve()))
         except Exception:
             pass
-    publish_extra_read_roots = getattr(_sandbox_kernel, "set_extra_read_roots", None)
+    _kernel_for_roots = _try_kernel()
+    publish_extra_read_roots = getattr(_kernel_for_roots, "set_extra_read_roots", None)
     if callable(publish_extra_read_roots):
         try:
             publish_extra_read_roots(frozenset(roots))
         except Exception:
             pass
-    publish_extra_write_roots = getattr(_sandbox_kernel, "set_extra_write_roots", None)
+    publish_extra_write_roots = getattr(_kernel_for_roots, "set_extra_write_roots", None)
     if callable(publish_extra_write_roots):
         try:
             publish_extra_write_roots(frozenset(roots))
@@ -529,8 +588,9 @@ def _sync_approved_path_roots(workspace_root: Optional[Path]) -> None:
 
 def _clear_approved_path_roots() -> None:
     """Revokes the extra roots (used when the operator resets the session)."""
+    _kernel_for_roots = _try_kernel()
     for name in ("set_extra_read_roots", "set_extra_write_roots"):
-        fn = getattr(_sandbox_kernel, name, None)
+        fn = getattr(_kernel_for_roots, name, None)
         if callable(fn):
             try:
                 fn(frozenset())
@@ -809,10 +869,10 @@ def init_tools_library(config: dict = None) -> None:
     (see `_prompt_user_validation`); it is unchanged and runs regardless of
     trust level.
     """
-    global AUTONOMY_LEVEL, _CONFIRM_HANDLER
+    global AUTONOMY_LEVEL, _CONFIRM_HANDLER, _EXECUTION_TIMEOUT_SECONDS, PIP_INSTALL_POLICY
 
 
-    # ── Autonomy configuration (existing feature, trust-neutral) ──
+    # ?? Autonomy configuration (existing feature, trust-neutral) ??
     if config and isinstance(config, dict):
         # Discussion-scoped restriction defaults (optional; None/absent is
         # a no-op preserving legacy prompt behaviour).
@@ -823,6 +883,18 @@ def init_tools_library(config: dict = None) -> None:
             AUTONOMY_LEVEL = autonomy
         else:
             AUTONOMY_LEVEL = "safe"
+        # Per-slice execution timeout override (seconds). 0/absent keeps the
+        # env/default resolution in `_resolve_execution_timeout`.
+        if "execution_timeout_seconds" in config:
+            try:
+                _configured_timeout = float(config.get("execution_timeout_seconds") or 0)
+                _EXECUTION_TIMEOUT_SECONDS = _configured_timeout if _configured_timeout > 0 else 0.0
+            except (TypeError, ValueError):
+                ASCIIColors.warning(
+                    f"[execute_python] Ignoring invalid execution_timeout_seconds "
+                    f"{config.get('execution_timeout_seconds')!r}; using default."
+                )
+                _EXECUTION_TIMEOUT_SECONDS = 0.0
         # Package-install policy: "gated" (prompt the operator, default) or
         # "blocked" (hard-refuse, for environments that forbid installs).
         pip_policy = str(config.get("pip_install_policy", "gated")).lower().strip()
@@ -1118,7 +1190,7 @@ def _perform_pip_install(packages: List[str]) -> Dict[str, Any]:
 def _is_safe_pip_spec_spec(spec: Any) -> bool:
     """Local mirror of the kernel's spec validator (single source of truth when importable)."""
     if _pip_install_packages is not None:
-        validator = getattr(_sandbox_kernel, "_is_safe_pip_spec", None)
+        validator = getattr(_try_kernel(), "_is_safe_pip_spec", None)
         if callable(validator):
             return bool(validator(spec))
     if not isinstance(spec, str):
@@ -1309,12 +1381,40 @@ def _prompt_user_validation(source: str, script_label: str, argv: Optional[List[
     )
 
 
-# Default wall-clock budget before the child is considered "long-running".
-# Raised from 180s to 3600s because legitimate analytical workloads (model
-# fitting, large-file processing, plot rendering) routinely exceed 3 minutes.
-# On expiry the operator is PROMPTED (see `_timeout_decision_prompt`) rather
-# than having the child silently killed.
-_DEFAULT_EXECUTION_TIMEOUT_SECONDS: float = 3600.0
+# Default wall-clock budget (seconds) for ONE wait slice on the sandbox child.
+#
+# HISTORY: this was raised to 3600s to accommodate long legitimate workloads,
+# but a 1-hour silent wait made a genuinely HUNG child look like an infinite
+# freeze ("⏳ Executing…" forever) with no operator feedback in GUI hosts that
+# register no timeout handler. The budget is now a MODEST 300s default so a
+# hung child surfaces a clear timeout to the model quickly instead of burning
+# the turn. Long legitimate workloads are still supported: on expiry the
+# operator is PROMPTED via `_timeout_decision_prompt`, and a "continue" answer
+# extends the wait by another full slice (repeatable). Hosts may override the
+# slice via `LOLLMS_EXECUTE_PYTHON_TIMEOUT` (seconds) or the init config key
+# `execution_timeout_seconds`.
+_DEFAULT_EXECUTION_TIMEOUT_SECONDS: float = 300.0
+
+
+def _resolve_execution_timeout(default: float = _DEFAULT_EXECUTION_TIMEOUT_SECONDS) -> float:
+    """Returns the effective per-slice wall-clock budget in seconds.
+
+    Precedence: the operator-configured module global (set by
+    `init_tools_library` from `execution_timeout_seconds`) > the
+    `LOLLMS_EXECUTE_PYTHON_TIMEOUT` environment variable > the supplied
+    default. Values are floored at 10s and capped at 6h to reject typos.
+    """
+    global _EXECUTION_TIMEOUT_SECONDS
+    configured = globals().get("_EXECUTION_TIMEOUT_SECONDS", None)
+    if isinstance(configured, (int, float)) and configured > 0:
+        candidate = float(configured)
+    else:
+        raw = os.environ.get("LOLLMS_EXECUTE_PYTHON_TIMEOUT", "").strip()
+        try:
+            candidate = float(raw) if raw else float(default)
+        except (TypeError, ValueError):
+            candidate = float(default)
+    return max(10.0, min(candidate, 21600.0))
 
 _IMPORT_CACHE: Dict[str, Any] = {}
 
@@ -1671,7 +1771,7 @@ def _looks_like_absolute_host_path(literal: str, workspace_root: Optional[Path])
         # module load with three import-context fallbacks — reuse it here so
         # this check works identically whether the toolset is imported as a
         # package, by file path, or from a dev checkout.
-        for trusted_root in getattr(_sandbox_kernel, "_TRUSTED_READ_ROOTS", ()):
+        for trusted_root in getattr(_try_kernel(), "_TRUSTED_READ_ROOTS", ()):
             try:
                 resolved_literal.relative_to(trusted_root)
                 return False  # interpreter's own tree → legitimate introspection
@@ -1863,6 +1963,18 @@ def _run_python_source(
             if not _is_headless_environment():
                 user_authorized_risky = True
 
+    # ── FULL_ACCESS: no prompt, and the child must receive the SAME scope ──
+    # In full_access the operator has opted out of prompting. The AST layer
+    # already promotes the profile to "authorized" for risky code (see
+    # `_static_profile` below); the CHILD runtime must receive the identical
+    # scope or it will still refuse gated operations (env mutation, deletions,
+    # network) with "BLOCKED BY SANDBOX" AFTER the operator chose full access —
+    # the exact "full mode still blocks me" symptom. Forcing
+    # `user_authorized_risky=True` here widens `granted_categories` so the child
+    # mirrors the parent's full-access decision.
+    if AUTONOMY_LEVEL == "full_access":
+        user_authorized_risky = True
+
     # ── LAYER 1: static AST validation ──
     # Profile selection:
     #   - "authorized" when the user explicitly approved a risky operation
@@ -1875,6 +1987,18 @@ def _run_python_source(
     if (user_authorized_risky or AUTONOMY_LEVEL == "full_access") and risky_reason:
         _static_profile = "authorized"
 
+    try:
+        _sandbox_validate_source = _ensure_sandbox_kernel().validate_source
+    except ImportError as kernel_exc:
+        return {
+            "success": False,
+            "error": (
+                "Python sandbox kernel could not be loaded, so code execution was "
+                f"refused safely (no code ran). Reason: {kernel_exc}"
+            ),
+            "output": "",
+            "stderr": "sandbox_kernel_unavailable",
+        }
     static_violation = _sandbox_validate_source(source, profile=_static_profile)
     if static_violation is not None:
         # ── Gateable pip-install escalation ──
@@ -1935,7 +2059,7 @@ def _run_python_source(
             # copy so the child does not attempt a nested install under the
             # runtime gate. The install already happened here on the host.
             source = _strip_pip_install_calls(source)
-            static_violation = _sandbox_validate_source(source, profile=_static_profile)
+            static_violation = _ensure_sandbox_kernel().validate_source(source, profile=_static_profile)
 
         if static_violation is not None:
             ASCIIColors.warning(
@@ -2190,6 +2314,18 @@ def _run_python_source(
         if _has_deletion:
             granted_categories.add("delete")
 
+    try:
+        _run_in_sandboxed_child = _ensure_sandbox_kernel().run_in_sandboxed_child
+    except ImportError as kernel_exc:
+        return {
+            "success": False,
+            "error": (
+                "Python sandbox kernel could not be loaded, so code execution was "
+                f"refused safely (no code ran). Reason: {kernel_exc}"
+            ),
+            "output": "",
+            "stderr": "sandbox_kernel_unavailable",
+        }
     envelope = _run_in_sandboxed_child(
         source=source,
         workspace_root=workspace_root,
@@ -2198,7 +2334,7 @@ def _run_python_source(
         argv=child_argv,
         seed_locals=child_seed,
         persist_df_name=None,
-        hard_timeout=_DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+        hard_timeout=_resolve_execution_timeout(),
         timeout_decision_cb=_on_exec_timeout,
         approved_categories=frozenset(granted_categories),
     )
@@ -2800,19 +2936,19 @@ def tool_create_and_execute_python_file(
                 label_parts.append(f"DELETES: {', '.join(_deletion_ops)}")
             if _has_env:
                 label_parts.append(f"ENV: {', '.join(_env_ops)}")
-            prompt_label = f"[{' | '.join(label_parts)}] {script_label}"
+            prompt_label = f"[{' | '.join(label_parts)}] {clean_name}"
 
     # Discussion-scoped hard DENY: a family explicitly set to "deny" for this
     # discussion blocks execution outright (no prompt) unless autonomy is
     # full_access. "ask"/"allow" families fall through to the normal logic.
     if AUTONOMY_LEVEL != "full_access":
-        _denied_now = _denied_families(risky_reason, source)
+        _denied_now = _denied_families(risky_reason, code_str)
         if _denied_now:
             _denied_display = ", ".join(sorted(_denied_now))
             return {
                 "success": False,
                 "error": (
-                    f"🛑 BLOCKED BY DISCUSSION RESTRICTION POLICY: "
+                    f"? BLOCKED BY DISCUSSION RESTRICTION POLICY: "
                     f"{_denied_display} operation(s) are denied for this discussion."
                 ),
                 "output": "",

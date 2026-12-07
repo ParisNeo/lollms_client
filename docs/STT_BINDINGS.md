@@ -236,12 +236,32 @@ for turn in turns:
 
 ### How Matching Works (whisper engine)
 
-The whisper daemon computes a **speaker-discriminative embedding** per speech
-segment (MFCC statistics + spectral shape + pitch + energy dynamics — *not*
+The whisper daemon computes a **speaker-discriminative embedding** per short
+speech window (MFCC statistics + spectral shape + pitch + energy dynamics — *not*
 Whisper's content encoder, which would encode what is said rather than who said
-it). Segments are then clustered by order-independent **agglomerative
-average-linkage** merging, and each cluster's mean embedding is cosine-matched
-against the enrolled references:
+it). Because a single Whisper segment often spans several seconds of a
+back-and-forth between two people, each segment is split into short
+(**1.2–3.0 s**), silence-skipping **windows** before embedding; embedding a whole
+block would average both voices into one "mean speaker" and collapse everyone
+into `"Speaker 1"`.
+
+Windows are then clustered by order-independent **agglomerative average-linkage**
+merging over **centered cosine similarity**:
+
+- Embeddings are **mean-centered** across the recording before similarity is
+  measured. Every human voice shares a large common spectral component, which
+  inflates raw inter-speaker cosine similarity (often 0.75–0.90) and makes a
+  fixed threshold merge everyone. Centering cancels that shared direction so the
+  residual similarity reflects *who* is speaking.
+- The merge cut is **data-adaptive**: it is derived from the largest gap in the
+  pairwise-similarity distribution (clamped to a sane range) rather than a single
+  hard-coded constant, so it adapts to how tightly/loosely a recording clusters.
+- When `participants` are supplied, their **count is treated as the known number
+  of speakers** — clustering refuses to collapse below that count, guaranteeing
+  two named speakers are never silently merged into one.
+
+Each cluster's mean embedding is then cosine-matched against the enrolled
+references:
 
 - A name is assigned only when the best cosine similarity clears a **confidence
   floor** (default `0.35`); weaker matches stay `"Speaker N"` rather than risk a

@@ -1,11 +1,21 @@
 import base64
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 from lollms_client.lollms_stt_binding import LollmsSTTBinding
 from lollms_client.stt_bindings.whisper import WhisperSTTBinding
 from lollms_client.lollms_core import LollmsClient, LollmsBindingProfile, LollmsModelProfile
+
+# ``server/`` is a script directory, not an importable package (main.py runs as a
+# script). Expose its sibling modules on sys.path so tests can import
+# ``speaker_features`` exactly the way main.py does.
+_SERVER_DIR = Path(__file__).resolve().parents[1] / "src" / "lollms_client" / "stt_bindings" / "whisper" / "server"
+if str(_SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(_SERVER_DIR))
 
 
 class DummySTTBinding(LollmsSTTBinding):
@@ -112,6 +122,66 @@ class TestSTTDiarization(unittest.TestCase):
             audio_source=b"dummy",
             participants=["ParisNeo"]
         )
+
+
+class TestSpeakerClustering(unittest.TestCase):
+    """Regression tests for the clustering math that separates distinct voices.
+
+    These guard against the "everyone collapses into Speaker 1" bug caused by a
+    fixed absolute cosine threshold on uncentered embeddings.
+    """
+
+    @staticmethod
+    def _make_voice(f0, formant_scale, n_seconds=2.0, seed=0, sr=16000):
+        rng = np.random.default_rng(seed)
+        t = np.arange(int(sr * n_seconds)) / sr
+        sig = np.zeros_like(t)
+        for k in range(1, 12):
+            harm = formant_scale * k * f0
+            amp = 1.0 / (1.0 + (harm - 700.0 * formant_scale) ** 2 / 1e5)
+            sig += amp * np.sin(2 * np.pi * f0 * k * t)
+        sig += 0.02 * rng.standard_normal(t.size)
+        sig *= np.hanning(t.size)
+        return (sig / (np.max(np.abs(sig)) + 1e-9)).astype(np.float32)
+
+    def test_two_voices_separate_into_two_clusters(self):
+        from speaker_features import (
+            compute_speaker_embedding,
+            cluster_speaker_embeddings,
+        )
+
+        sr = 16000
+        voice_a = [self._make_voice(120, 1.0, seed=i, sr=sr) for i in range(6)]
+        voice_b = [self._make_voice(210, 1.35, seed=100 + i, sr=sr) for i in range(6)]
+        emb_a = [compute_speaker_embedding(v, sr) for v in voice_a]
+        emb_b = [compute_speaker_embedding(v, sr) for v in voice_b]
+        embeddings = emb_a + emb_b
+
+        labels = cluster_speaker_embeddings(embeddings, expected_speakers=2)
+
+        labels_a = set(labels[:6])
+        labels_b = set(labels[6:])
+        # Each voice must form a single cluster, and the two voices must differ.
+        self.assertEqual(len(labels_a), 1, f"voice A split/mixed: {labels}")
+        self.assertEqual(len(labels_b), 1, f"voice B split/mixed: {labels}")
+        self.assertNotEqual(labels_a, labels_b, f"two voices merged (bug): {labels}")
+
+    def test_expected_speakers_is_a_lower_bound(self):
+        from speaker_features import (
+            compute_speaker_embedding,
+            cluster_speaker_embeddings,
+        )
+
+        sr = 16000
+        # Three clearly different voices.
+        voices = []
+        for idx, (f0, fs) in enumerate([(110, 0.95), (180, 1.2), (260, 1.5)]):
+            voices.extend([self._make_voice(f0, fs, seed=idx * 50 + i, sr=sr) for i in range(4)])
+        embeddings = [compute_speaker_embedding(v, sr) for v in voices]
+
+        labels = cluster_speaker_embeddings(embeddings, expected_speakers=3)
+        # Clustering never collapses below the expected count.
+        self.assertGreaterEqual(len(set(labels)), 3, f"expected >=3 clusters: {labels}")
 
 
 if __name__ == "__main__":

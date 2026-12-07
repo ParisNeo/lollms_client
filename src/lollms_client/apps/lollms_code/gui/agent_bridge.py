@@ -1243,7 +1243,16 @@ def make_gui_python_confirm_handler(event_queue: "queue.Queue[AgentEvent]", pref
     """
     def _handler(*args, **kwargs) -> Tuple[str, str]:
         global _CURRENT_RESP_QUEUE
+        # Full-access autonomy is an explicit operator opt-out of ALL Python
+        # authorization prompts. Honour it here as the authoritative source of
+        # truth: the execute_python module's own ``AUTONOMY_LEVEL`` global can
+        # lag behind a mid-session settings change (it is only refreshed on the
+        # next toolset cache-hit), so relying on it alone left the modal popping
+        # up even though the operator had selected "Full Access". This handler
+        # runs on the GUI main thread with live ``prefs``, so it is always current.
         if getattr(prefs, "auto_approve_python", False):
+            return "allow", ""
+        if str(getattr(prefs, "shell_autonomy_level", "safe")).lower().strip() == "full_access":
             return "allow", ""
 
         source = ""
@@ -1370,8 +1379,22 @@ def run_agent_turn_in_thread(
         if hasattr(client.tools, "set_user_interaction_handler"):
             client.tools.set_user_interaction_handler(gui_user_interaction_handler)
         if hasattr(client.tools, "host_tool_configs") and isinstance(client.tools.host_tool_configs, dict):
-            client.tools.host_tool_configs.setdefault("execute_python", {})["confirm_handler"] = gui_confirm_handler
-            client.tools.host_tool_configs.setdefault("system_shell", {})["confirm_handler"] = gui_confirm_handler
+            # Refresh the confirm handler AND the autonomy level every turn from
+            # the live preferences. The client (and its host_tool_configs) is
+            # built once at workspace load; if the operator flips the autonomy
+            # dropdown afterwards, the frozen config would keep feeding a stale
+            # level into the execute_python/system_shell toolset re-init on the
+            # next cache-hit. Pushing the current value here guarantees the
+            # module's AUTONOMY_LEVEL (and auto_approve flag) match what the
+            # operator sees in Settings, so "Full Access" truly stops prompting.
+            _ep_cfg = client.tools.host_tool_configs.setdefault("execute_python", {})
+            _ep_cfg["confirm_handler"] = gui_confirm_handler
+            _ep_cfg["autonomy_level"] = getattr(prefs, "shell_autonomy_level", "safe")
+            _ep_cfg["auto_approve"] = bool(getattr(prefs, "auto_approve_python", False))
+            _sh_cfg = client.tools.host_tool_configs.setdefault("system_shell", {})
+            _sh_cfg["confirm_handler"] = gui_confirm_handler
+            _sh_cfg["autonomy_level"] = getattr(prefs, "shell_autonomy_level", "safe")
+
 
     try:
         from lollms_client.tools_bindings.lcp.default_tools.execute_python import TOOLS as _ep_mod

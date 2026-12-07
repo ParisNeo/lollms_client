@@ -2310,10 +2310,24 @@ class _AgentStreamState:
         # Scrub any residual raw tool JSON or orphan closing tags
         cleaned = re.sub(r'(?m)^\s*>?(?:```(?:json)?\s*)?\{"name":\s*"tool_\w+.*$', '', cleaned)
         cleaned = re.sub(r'(?s)>?\s*\{"name":\s*"tool_\w+".*?\}\s*(?:</tool>)?', '', cleaned)
+        # Full XML-tag-per-tool blocks: <tool_NAME ...>body</tool_NAME>. Must run
+        # BEFORE the generic <tool> scrub below, because `\b` does not match
+        # between `tool` and `_` (underscore is a word char), so <tool_foo>
+        # would otherwise survive and leak into the rendered message.
+        cleaned = re.sub(r'(?is)<(tool_[a-z0-9_]+)\b[^>]*>.*?</\1\s*>', '', cleaned)
         cleaned = re.sub(r'</?tool\b[^>]*>', '', cleaned, flags=re.IGNORECASE)
+        # Orphan / self-closing <tool_NAME ...> or </tool_NAME> tags left behind
+        # (e.g. malformed or truncated emissions) — strip the bare tags.
+        cleaned = re.sub(r'</?tool_[a-z0-9_]+\b[^>]*/?>', '', cleaned, flags=re.IGNORECASE)
         # Scrub any artifact tags that may have leaked into content
         cleaned = re.sub(r'(?s)<art(?:ifact|efact)\b[^>]*>.*?</art(?:ifact|efact)>?', '', cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r'</?art(?:ifact|efact)\b[^>]*>', '', cleaned, flags=re.IGNORECASE)
+        # Truncated closing artifact tag at END OF STREAM (e.g. `</artifact` with
+        # no closing `>`). The full-block scrub above needs an opening tag (already
+        # stripped by the streaming tracker) and the orphan scrub requires a `>` —
+        # so a dangling `</artifact` fragment survives and leaks into the visible
+        # message. Strip any such fragment that occupies a whole line / stream end.
+        cleaned = re.sub(r'(?im)[ \t]*</?art(?:ifact|efact)\b[^>\n]*$', '', cleaned)
 
         # Remove stray delimiter lines (e.g. `}`, ` `}, `---`, ```, `>, `)
         cleaned = re.sub(r'(?m)^\s*[`>]{1,4}\s*$', '', cleaned)

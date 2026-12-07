@@ -1466,16 +1466,83 @@ def _extract_audio_embedding(audio_segment: np.ndarray, sample_rate: int) -> np.
     return compute_speaker_embedding(audio_segment, sample_rate)
 
 
+# Whisper segments can span many seconds and often contain a full back-and-forth
+# between two speakers. Averaging one embedding over such a block blends both
+# voices into a single "average speaker", which is the dominant cause of the
+# single-speaker output. We therefore split each Whisper segment into short,
+# voicing-aligned windows and cluster those, so speaker changes *inside* a block
+# are recoverable.
+_MIN_WINDOW_S = 1.2      # shortest admissible embedding window
+_MAX_WINDOW_S = 3.0      # longest window before we force a split
+_WINDOW_OVERLAP_S = 0.5  # hop overlap between consecutive windows
+_VOICING_RMS_FLOOR = 1e-3
+
+
+def _split_segment_windows(
+    audio: np.ndarray,
+    sample_rate: int,
+    start_sample: int,
+    end_sample: int,
+) -> List[Tuple[int, int]]:
+    """Splits ``[start_sample, end_sample)`` into short overlapping voicing windows.
+
+    Returns a list of ``(win_start, win_end)`` sample ranges whose length is
+    bounded by ``[_MIN_WINDOW_S, _MAX_WINDOW_S]`` and that only cover voiced
+    (non-silent) regions. A short trailing window is merged into the previous one
+    so we never emit a sub-``_MIN_WINDOW_S`` sliver. When the range is shorter
+    than the minimum it is returned as a single window (the caller still embeds
+    it if it clears the energy check in ``compute_speaker_embedding``).
+    """
+    span = end_sample - start_sample
+    min_len = int(_MIN_WINDOW_S * sample_rate)
+    max_len = int(_MAX_WINDOW_S * sample_rate)
+    hop = max(min_len // 2, int((_MAX_WINDOW_S - _WINDOW_OVERLAP_S) * sample_rate))
+
+    if span <= max_len:
+        return [(start_sample, end_sample)]
+
+    windows: List[Tuple[int, int]] = []
+    pos = start_sample
+    while pos < end_sample:
+        win_end = min(pos + max_len, end_sample)
+        if end_sample - win_end < min_len and windows:
+            # Fold the short tail into the previous window.
+            prev_start, _ = windows[-1]
+            windows[-1] = (prev_start, end_sample)
+            break
+        # Skip windows whose RMS is effectively silence (breaths, gaps).
+        chunk = audio[pos:win_end]
+        rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2))) if chunk.size else 0.0
+        if rms >= _VOICING_RMS_FLOOR and (win_end - pos) >= min_len:
+            windows.append((pos, win_end))
+        pos += hop
+    if not windows:
+        windows.append((start_sample, end_sample))
+    return windows
+
+
 def _cluster_speaker_segments(
     segment_embeddings: List[np.ndarray],
-    threshold: float = 0.72
+    threshold: Optional[float] = None,
+    expected_speakers: Optional[int] = None,
 ) -> List[int]:
     """
     Clusters speaker segment embeddings with order-independent agglomerative
-    (average-linkage) merging. Returns cluster labels [0, 1, 0, 2...] aligned
-    with ``segment_embeddings``.
+    (average-linkage) merging over *centered* cosine similarity.
+
+    A fixed absolute threshold on raw embeddings collapses distinct voices into a
+    single "Speaker 1" cluster (inter-speaker similarity is inflated by the
+    common human-voice component). When ``threshold`` is None an adaptive cut is
+    derived per recording, and ``expected_speakers`` (typically the number of
+    named participants) acts as a hard floor on how far clustering may collapse.
+
+    Returns cluster labels [0, 1, 0, 2...] aligned with ``segment_embeddings``.
     """
-    return cluster_speaker_embeddings(segment_embeddings, threshold=threshold)
+    return cluster_speaker_embeddings(
+        segment_embeddings,
+        threshold=threshold,
+        expected_speakers=expected_speakers,
+    )
 
 
 @router.post("/transcribe_diarize")
@@ -1581,9 +1648,14 @@ async def transcribe_diarize(
                 except Exception as ex:
                     ASCIIColors.warning(f"Failed to process voice sample for '{speaker_name}': {ex}")
 
-        # 4. Extract speaker embeddings for each transcribed segment
-        segment_embeddings = []
-        valid_segments = []
+        # 4. Extract speaker embeddings per SHORT WINDOW.
+        #    Whisper blocks frequently contain more than one voice. Embedding a
+        #    whole block averages them into one "mean speaker", which is why the
+        #    whole transcript collapsed to a single "Speaker 1". We split each
+        #    block into short voicing windows, embed each window, and carry the
+        #    block's text proportionally so each window becomes its own turn.
+        segment_embeddings: List[np.ndarray] = []
+        valid_segments: List[Dict[str, Any]] = []
 
         for seg in raw_segments:
             seg_start_s = float(seg.get("start", 0.0))
@@ -1595,21 +1667,46 @@ async def transcribe_diarize(
             start_sample = int(seg_start_s * sr)
             end_sample = min(len(full_audio), int(seg_end_s * sr))
 
-            # Need at least 0.25 seconds of audio to extract a stable embedding
+            # Need at least 0.25 seconds of audio to extract a stable embedding.
             if end_sample - start_sample < int(0.25 * sr):
-                seg_audio = full_audio[start_sample:min(len(full_audio), start_sample + int(0.5 * sr))]
-            else:
-                seg_audio = full_audio[start_sample:end_sample]
+                start_sample = max(0, start_sample)
+                end_sample = min(len(full_audio), start_sample + int(0.5 * sr))
 
-            if len(seg_audio) == 0:
+            if end_sample - start_sample <= 0:
                 continue
 
-            emb = _extract_audio_embedding(seg_audio, sr)
-            if float(np.linalg.norm(emb)) < 1e-8:
-                # Silence/too-short: skip so it does not pollute clustering.
-                continue
-            segment_embeddings.append(emb)
-            valid_segments.append(seg)
+            windows = _split_segment_windows(full_audio, sr, start_sample, end_sample)
+            # Distribute the block's words across its windows proportionally to
+            # window duration so each window carries the text spoken in it.
+            words = seg_text.split()
+            total_span = max(1, end_sample - start_sample)
+            cum_len = 0
+            assigned_words_upto = 0
+            for w_idx, (w_start, w_end) in enumerate(windows):
+                cum_len += (w_end - w_start)
+                if w_idx == len(windows) - 1:
+                    word_slice = words[assigned_words_upto:]
+                else:
+                    target = int(round(len(words) * cum_len / total_span))
+                    target = min(len(words), max(assigned_words_upto, target))
+                    word_slice = words[assigned_words_upto:target]
+                    assigned_words_upto = target
+                win_text = " ".join(word_slice).strip()
+
+                seg_audio = full_audio[w_start:w_end]
+                if len(seg_audio) == 0:
+                    continue
+
+                emb = _extract_audio_embedding(seg_audio, sr)
+                if float(np.linalg.norm(emb)) < 1e-8:
+                    # Silence/too-short: skip so it does not pollute clustering.
+                    continue
+                segment_embeddings.append(emb)
+                valid_segments.append({
+                    "start": w_start / sr,
+                    "end": w_end / sr,
+                    "text": win_text,
+                })
 
         if not valid_segments:
             text = whisper_result.get("text", "").strip()
@@ -1624,8 +1721,20 @@ async def transcribe_diarize(
                 "text": f"[{speaker}]: {text}" if text else ""
             }
 
-        # 5. Cluster segment embeddings into distinct voices
-        cluster_labels = _cluster_speaker_segments(segment_embeddings, threshold=0.72)
+        # 5. Cluster segment embeddings into distinct voices.
+        #    When named participants are supplied, treat their count as the
+        #    expected speaker count so clustering can never collapse two voices
+        #    into a single "Speaker 1" cluster (the reported single-speaker bug).
+        expected_speakers = None
+        if request.participants:
+            expected_speakers = len([p for p in request.participants if p])
+            if expected_speakers < 1:
+                expected_speakers = None
+        cluster_labels = _cluster_speaker_segments(
+            segment_embeddings,
+            threshold=None,
+            expected_speakers=expected_speakers,
+        )
 
         # 6. Map clusters to names: enrolment voice samples (argmax + confidence
         #    floor, no duplicate names), then participants in chronological
