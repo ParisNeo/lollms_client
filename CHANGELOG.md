@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-07 23:48]
+
+- chore: bump version to 1.22.23
+
 ## [2026-12-07 23:47]
 
 - feat: enhance STT speaker diarization and agent state management

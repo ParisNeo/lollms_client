@@ -113,7 +113,7 @@ def __dir__():
     return sorted(list(globals().keys()) + list(_WORKFLOW_EXPORTS))
 
 
-__version__ = "1.22.22"
+__version__ = "1.22.23"
 
 __all__ = [
     "LollmsClient",
