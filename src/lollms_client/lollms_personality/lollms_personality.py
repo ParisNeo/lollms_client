@@ -9363,6 +9363,90 @@ JSON:"""
                 tool_context=tool_context,
             )
 
+    def _client_supports_vision(self) -> bool:
+        """True when the active LLM binding can actually consume image blocks.
+
+        Mirrors the detection used by `inject_tool_images_for_vlm` so user-pasted
+        images and tool-produced images agree on whether the model can see.
+        """
+        client = self.lollms_client
+        if not client:
+            return False
+        try:
+            if hasattr(client, "llm") and hasattr(client.llm, "supports_vision"):
+                return bool(client.llm.supports_vision)
+            if hasattr(client, "supports_vision"):
+                return bool(client.supports_vision)
+            if hasattr(client, "has_vision_capability"):
+                return bool(client.has_vision_capability())
+        except Exception:
+            return False
+        return False
+
+    def _build_user_image_blocks(
+        self, images: List[Union[str, Path]]
+    ) -> List[Dict[str, Any]]:
+        """Converts user-supplied image references into `image_url` blocks.
+
+        Accepts, per entry: an existing image file path, a `data:` URI, or bare
+        base64. Returns [] when the model cannot consume images — the caller
+        uses that to warn the user instead of silently dropping their picture.
+        """
+        if not self._client_supports_vision():
+            return []
+
+        image_exts = {
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+        }
+        mime_by_ext = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".bmp": "image/bmp",
+            ".tif": "image/tiff",
+            ".tiff": "image/tiff",
+        }
+        max_bytes = 12 * 1024 * 1024
+        blocks: List[Dict[str, Any]] = []
+        seen: set = set()
+
+        for entry in images or []:
+            if isinstance(entry, Path):
+                entry = str(entry)
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            entry = entry.strip()
+
+            url = ""
+            if entry.startswith("data:"):
+                url = entry
+            else:
+                candidate = Path(entry)
+                try:
+                    is_file = candidate.is_file()
+                except OSError:
+                    is_file = False
+                if is_file and candidate.suffix.lower() in image_exts:
+                    try:
+                        if candidate.stat().st_size > max_bytes:
+                            continue
+                        raw = candidate.read_bytes()
+                    except OSError:
+                        continue
+                    mime = mime_by_ext.get(candidate.suffix.lower(), "image/png")
+                    url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+                elif not is_file and len(entry) > 64 and " " not in entry:
+                    # Bare base64 payload pasted directly.
+                    url = f"data:image/png;base64,{entry}"
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            blocks.append({"type": "image_url", "image_url": {"url": url}})
+
+        return blocks
+
     def chat(
         self,
         prompt: str,
@@ -9370,6 +9454,7 @@ JSON:"""
         streaming_callback: Optional[Callable] = None,
         tools: Optional[Dict[str, Any]] = None,
         tool_files: Optional[List[Union[str, Path]]] = None,
+        images: Optional[List[Union[str, Path]]] = None,
         max_nb_rounds: Optional[int] = None,
         max_reasoning_steps: Optional[int] = None,
         temperature: float = 0.7,
@@ -9524,6 +9609,19 @@ JSON:"""
                 self._failure_memory.failures = []
 
         object.__setattr__(self, '_pending_vlm_images', [])
+
+        # User-supplied images (e.g. a screenshot pasted into the CLI). This
+        # runs AFTER the turn-level reset above, so they survive into round 1
+        # where the chat loop attaches them to the user message. Passing them
+        # any earlier would be wiped by that reset.
+        _user_images_supplied = bool(images)
+        self._vision_supported = True
+        if images:
+            _img_blocks = self._build_user_image_blocks(images)
+            if _img_blocks:
+                object.__setattr__(self, '_pending_vlm_images', _img_blocks)
+            else:
+                self._vision_supported = False
 
         kwargs["auto_load_document_editor"] = auto_load_document_editor
         if enable_artefacts:
@@ -12684,6 +12782,7 @@ JSON:"""
            "workspace_changes": workspace_changes,
            "artefacts": all_personality_artefacts,
            "was_cancelled": was_cancelled,
+           "images_dropped": bool(_user_images_supplied and not self._vision_supported),
            "context_health": context_health,
            "tti_available": _has_tti
        }

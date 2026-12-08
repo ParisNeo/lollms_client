@@ -240,6 +240,160 @@ def _encode_image(image_path_or_url: str) -> Optional[str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Release asset selection
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Backend ranking per platform. Lower score = more preferred.
+# llama.cpp publishes builds under names such as:
+#   llama-b1234-bin-win-cpu-x64.zip
+#   llama-b1234-bin-win-cuda-cu12.4-x64.zip
+#   llama-b1234-bin-win-vulkan-x64.zip
+#   llama-b1234-bin-ubuntu-x64.zip
+#   llama-b1234-bin-macos-arm64.zip
+# Older releases used ``avx2`` in Windows CPU names; modern ones use ``cpu``.
+_WINDOWS_BACKEND_PRIORITY = (
+    ("cuda", 0),
+    ("vulkan", 1),
+    ("hip", 2),
+    ("sycl", 3),
+    ("cpu", 4),
+)
+
+
+def _is_launcher_archive(name: str) -> bool:
+    """True for auxiliary archives that are NOT the main server bundle.
+
+    ``cudart-*`` archives ship only the CUDA runtime DLLs and never contain
+    ``llama-server``; they must never be selected as the primary asset.
+    """
+    lower = name.lower()
+    return "cudart" in lower or "cudart-" in lower
+
+
+def _select_llama_asset(
+    assets: List[Dict[str, Any]],
+    system: str,
+    machine: str,
+    hardware: str,
+) -> Optional[Dict[str, Any]]:
+    """Picks the best ``llama-server`` release archive for this machine.
+
+    Selection is token-based and tolerant of llama.cpp's evolving asset
+    naming (``avx2`` → ``cpu``, ``cu11``/``cu12`` CUDA tags, new Vulkan/ROCm
+    bundles). Auxiliary ``cudart`` packs are excluded from the primary pick.
+
+    Args:
+        assets: The ``assets`` list from a GitHub release payload.
+        system: Result of ``platform.system()`` (``Windows``/``Linux``/``Darwin``).
+        machine: Result of ``platform.machine()`` (e.g. ``AMD64``, ``arm64``).
+        hardware: One of ``cuda`` / ``cpu`` / ``macos`` from ``detect_hardware``.
+
+    Returns:
+        The best-matching asset dict, or None when nothing fits.
+    """
+    system_lower = system.lower()
+    machine_lower = (machine or "").lower()
+    is_arm64 = machine_lower in ("arm64", "aarch64")
+    is_x64 = ("x64" in machine_lower) or ("amd64" in machine_lower) or (machine_lower == "")
+
+    best: Optional[Dict[str, Any]] = None
+    best_score: Optional[int] = None
+
+    for asset in assets:
+        name = asset.get("name", "")
+        lower = name.lower()
+        if _is_launcher_archive(name):
+            continue
+        # Only runtime bundles ship the server binary.
+        if "bin-" not in lower or not lower.endswith((".zip", ".tar.gz")):
+            continue
+
+        # ── Platform gate ──────────────────────────────────────────────────
+        if system_lower == "windows":
+            if "win" not in lower:
+                continue
+        elif system_lower == "linux":
+            if "ubuntu" not in lower and "linux" not in lower:
+                continue
+        elif system_lower == "darwin":
+            if "macos" not in lower:
+                continue
+        else:
+            continue
+
+        # ── Architecture gate ──────────────────────────────────────────────
+        if system_lower == "darwin":
+            if is_arm64 and "arm64" not in lower:
+                continue
+            if not is_arm64 and "x64" not in lower:
+                continue
+        elif is_arm64:
+            if "arm64" not in lower and "aarch64" not in lower:
+                continue
+        elif "x64" not in lower:
+            continue
+
+        # ── Backend scoring ────────────────────────────────────────────────
+        if system_lower == "windows":
+            backend_score = len(_WINDOWS_BACKEND_PRIORITY) + 1
+            for token, rank in _WINDOWS_BACKEND_PRIORITY:
+                if token in lower:
+                    backend_score = rank
+                    break
+            if hardware == "cuda":
+                # A CUDA-capable machine must not silently fall back to a
+                # non-CUDA bundle unless nothing else exists.
+                if "cuda" not in lower:
+                    backend_score += len(_WINDOWS_BACKEND_PRIORITY)
+                elif "cu11" in lower:
+                    backend_score += 1  # prefer cu12+ over legacy cu11
+            elif hardware == "cpu":
+                # Without a detected CUDA runtime, prefer the plain CPU build
+                # (most portable). Vulkan stays as a fallback for machines that
+                # have a GPU but no CUDA; CUDA/HIP builds need missing runtimes.
+                if "cuda" in lower or "hip" in lower:
+                    continue
+                if "cpu" in lower:
+                    backend_score = 0
+                elif "vulkan" in lower:
+                    backend_score = 1
+        elif system_lower == "linux" and hardware == "cuda":
+            # Prefer the plain/CPU ubuntu bundle for CPU inference, but if a
+            # CUDA bundle exists it is usually named with 'cuda'/'rocm'.
+            if "cuda" in lower:
+                backend_score = 0
+            else:
+                backend_score = 4
+        else:
+            backend_score = 0
+
+        # Prefer compressed tar.gz marginally over zip on Linux? Not important.
+        score = backend_score
+        if best_score is None or score < best_score:
+            best_score = score
+            best = asset
+
+    return best
+
+
+def _collect_runtime_pack_urls(assets: List[Dict[str, Any]], system: str) -> List[str]:
+    """Returns download URLs for auxiliary runtime packs (e.g. CUDA cudart DLLs).
+
+    Only Windows CUDA builds depend on a separate ``cudart`` archive for their
+    runtime DLLs; we fetch it in addition to the main bundle so the server can
+    actually start.
+    """
+    if system.lower() != "windows":
+        return []
+    urls: List[str] = []
+    for asset in assets:
+        name = asset.get("name", "")
+        if _is_launcher_archive(name):
+            urls.append(asset.get("browser_download_url", ""))
+    return [u for u in urls if u]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main Binding
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -260,6 +414,15 @@ class LlamaCppServerBinding(LollmsLLMBinding):
       • Atomic, crash-safe registry writes.
       • Comprehensive docstrings throughout.
     """
+
+    # Command name → method mapping so dispatchers that introspect the class
+    # (rather than only description.yaml) still resolve every declared command.
+    available_commands: Dict[str, str] = {
+        "update": "update",
+        "pull_model": "pull_model",
+        "bind_multimodal_model": "bind_multimodal_model",
+        "unload_model": "unload_model",
+    }
 
     # ──────────────────────────────────────────────────────────────────────────
     # Construction
@@ -413,199 +576,189 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             pass
         return "cpu"
 
+    @staticmethod
+    def _locate_server_binary(root: Path) -> Optional[Path]:
+        """Finds the ``llama-server`` executable beneath *root* (recursive)."""
+        target_names = {"llama-server", "llama-server.exe", "server", "server.exe"}
+        # Exact-name match wins over fuzzy matches.
+        exact: Optional[Path] = None
+        fuzzy: Optional[Path] = None
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            name_lower = path.name.lower()
+            if name_lower in target_names:
+                # Prefer the canonical llama-server name.
+                if name_lower.startswith("llama-server") and exact is None:
+                    exact = path
+                elif exact is None:
+                    exact = path
+            elif fuzzy is None and "llama" in name_lower and "server" in name_lower:
+                fuzzy = path
+        return exact or fuzzy
+
+    def _download_to(self, url: str, dest_file: Path) -> None:
+        """Streams *url* to *dest_file* with a progress bar and size validation."""
+        ASCIIColors.info(f"Downloading {dest_file.name} …")
+        with requests.get(url, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("content-length", 0))
+            with open(dest_file, "wb") as f, tqdm(
+                total=total, unit="B", unit_scale=True, desc=dest_file.name
+            ) as bar:
+                for chunk in r.iter_content(chunk_size=65536):
+                    f.write(chunk)
+                    bar.update(len(chunk))
+        written = dest_file.stat().st_size
+        if written == 0:
+            raise RuntimeError(f"Downloaded archive is empty: {dest_file.name}")
+        if total and written != total:
+            raise RuntimeError(
+                f"Incomplete download for {dest_file.name} "
+                f"({written}/{total} bytes)."
+            )
+
+    @staticmethod
+    def _extract_archive(archive: Path, target_dir: Path) -> List[str]:
+        """Extracts a ``.zip`` / ``.tar.gz`` archive into *target_dir*."""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if archive.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(archive, "r") as z:
+                z.extractall(target_dir)
+                return z.namelist()
+        if archive.name.lower().endswith((".tar.gz", ".tgz")):
+            with tarfile.open(archive, "r:gz") as t:
+                t.extractall(target_dir)
+                return t.getnames()
+        raise RuntimeError(f"Unsupported archive format: {archive.name}")
+
+    def _install_into(self, staging_dir: Path, assets: List[Dict[str, Any]]) -> None:
+        """Downloads, extracts and validates the release into *staging_dir*.
+
+        Raises on any failure so the caller can keep the existing installation.
+        """
+        asset = _select_llama_asset(
+            assets,
+            system=platform.system(),
+            machine=platform.machine(),
+            hardware=self.detect_hardware(),
+        )
+        if asset is None:
+            available = [a.get("name", "") for a in assets][:15]
+            raise RuntimeError(
+                f"No suitable llama.cpp binary found for "
+                f"{platform.system()}/{platform.machine()} "
+                f"(hardware={self.detect_hardware()}). "
+                f"Available assets: {available}"
+            )
+
+        filename = asset["name"]
+        archive_path = staging_dir / filename
+        try:
+            self._download_to(asset["browser_download_url"], archive_path)
+            self._extract_archive(archive_path, staging_dir)
+        finally:
+            archive_path.unlink(missing_ok=True)
+
+        # Fetch auxiliary runtime packs (CUDA DLLs on Windows) for the server to start.
+        for pack_url in _collect_runtime_pack_urls(assets, platform.system()):
+            pack_name = pack_url.rsplit("/", 1)[-1] or "runtime-pack.zip"
+            pack_path = staging_dir / pack_name
+            try:
+                self._download_to(pack_url, pack_path)
+                self._extract_archive(pack_path, staging_dir)
+            except Exception as exc:
+                ASCIIColors.warning(f"Optional runtime pack '{pack_name}' skipped: {exc}")
+            finally:
+                pack_path.unlink(missing_ok=True)
+
+        binary = self._locate_server_binary(staging_dir)
+        if binary is None:
+            raise RuntimeError(
+                f"Could not locate the llama-server binary inside the extracted "
+                f"'{filename}' bundle."
+            )
+
+        # Flatten the binary's own directory into the staging root so runtime
+        # libraries (ggml.dll, ggml-cuda.dll, libggml.so, …) sit next to the
+        # executable. Without this the server cannot resolve its dependencies.
+        binary_dir = binary.parent
+        for sibling in binary_dir.iterdir():
+            if sibling == binary:
+                continue
+            destination = staging_dir / sibling.name
+            if sibling.is_dir():
+                if not destination.exists():
+                    shutil.copytree(sibling, destination)
+            elif not destination.exists():
+                shutil.copy2(sibling, destination)
+
+        # Normalise the canonical executable name inside staging.
+        canonical = self._get_server_executable().name
+        normalised = staging_dir / canonical
+        if binary != normalised:
+            shutil.move(str(binary), str(normalised))
+
     def install_llama_cpp(self, force: bool = False) -> dict:
-        """Downloads and extracts the latest llama.cpp release binary.
+        """Downloads and installs the latest llama.cpp server binaries.
+
+        The install is atomic: the release is downloaded and extracted into a
+        temporary staging directory and only promoted into ``bin_dir`` once a
+        valid ``llama-server`` executable is confirmed. A failed download or an
+        unmatched release therefore never destroys an existing working binary.
 
         Args:
-            force: If True, forces re-download even if binary exists.
+            force: If True, re-downloads even when a binary is already present.
 
         Returns:
             dict: {"status": bool, "message": str}
         """
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        exe = self._get_server_executable()
+        if not force and exe.exists():
+            ASCIIColors.info(f"Binary already exists at {exe}. Use force=True to update.")
+            return {
+                "status": True,
+                "message": "llama.cpp already installed. Use force=True to update.",
+            }
+
+        staging_dir = self.bin_dir / f".staging_{int(time.time() * 1000)}"
         try:
-            # Ensure the target binary directory exists
-            self.bin_dir.mkdir(parents=True, exist_ok=True)
-            ASCIIColors.info(f"llama.cpp binary directory set to: {self.bin_dir}")
-
-            # Check if binary exists and force is False
-            exe = self._get_server_executable()
-            if not force and exe.exists():
-                ASCIIColors.info(f"Binary already exists at {exe}. Use force=True to update.")
-                # For update command, we should still proceed
-                if not force:
-                    return {"status": True, "message": "llama.cpp already installed. Use force=True to update."}
-
             ASCIIColors.info("Fetching latest llama.cpp release …")
             resp = requests.get(
                 "https://api.github.com/repos/ggerganov/llama.cpp/releases/latest",
+                headers={"Accept": "application/vnd.github+json"},
                 timeout=30,
             )
             resp.raise_for_status()
-            releases_data = resp.json()
-            assets = releases_data.get("assets", [])
-
+            assets = resp.json().get("assets", [])
             if not assets:
-                raise RuntimeError("No assets found in the latest release")
+                # Newer llama.cpp tags can be source-only; fall back to the
+                # latest release that actually ships runtime bundles.
+                assets = self._fetch_latest_build_assets()
 
-            hardware = self.detect_hardware()
-            sys_plat = platform.system()
-            ASCIIColors.info(f"Detected platform: {sys_plat} / {hardware}")
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            self._install_into(staging_dir, assets)
 
-            target_asset = None
-            search_terms: List[str] = []
-
-            if sys_plat == "Windows":
-                search_terms = ["win", "cuda" if hardware == "cuda" else "avx2", "x64"]
-            elif sys_plat == "Linux":
-                search_terms = ["ubuntu", "x64"]
-            elif sys_plat == "Darwin":
-                search_terms = [
-                    "macos",
-                    "arm64" if platform.machine() == "arm64" else "x64",
-                ]
-
-            ASCIIColors.info(f"Searching for assets matching: {search_terms}")
-
-            for asset in assets:
-                name = asset["name"].lower()
-                if "cudart" in name:
-                    continue
-                if all(t in name for t in search_terms):
-                    if "cuda" in name and "cu11" in name and hardware == "cuda":
-                        continue
-                    target_asset = asset
-                    ASCIIColors.info(f"Found matching asset: {asset['name']}")
-                    break
-
-            # Windows CPU fallback
-            if not target_asset and sys_plat == "Windows" and hardware == "cpu":
-                for asset in assets:
-                    if "cudart" in asset["name"].lower():
-                        continue
-                    n = asset["name"].lower()
-                    if "win" in n and "x64" in n and "cuda" not in n:
-                        target_asset = asset
-                        ASCIIColors.info(f"Found fallback asset: {asset['name']}")
-                        break
-
-            if not target_asset:
-                ASCIIColors.error(f"Available assets: {[a['name'] for a in assets[:10]]}")
-                raise RuntimeError(
-                    f"No suitable llama.cpp binary found for {sys_plat} / {hardware}. "
-                    f"Search terms: {search_terms}"
-                )
-
-            filename = target_asset["name"]
-            dest_file = self.bin_dir / filename
-            ASCIIColors.info(f"Downloading {filename} …")
-            with requests.get(
-                target_asset["browser_download_url"], stream=True, timeout=120
-            ) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("content-length", 0))
-                with open(dest_file, "wb") as f, tqdm(
-                    total=total, unit="B", unit_scale=True, desc=filename
-                ) as bar:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        f.write(chunk)
-                        bar.update(len(chunk))
-
-            ASCIIColors.info("Extracting …")
-            extracted_files = []
-            if filename.endswith(".zip"):
-                with zipfile.ZipFile(dest_file, "r") as z:
-                    z.extractall(self.bin_dir)
-                    extracted_files = z.namelist()
-            elif filename.endswith(".tar.gz"):
-                with tarfile.open(dest_file, "r:gz") as t:
-                    t.extractall(self.bin_dir)
-                    # Get list of extracted files
-                    extracted_files = t.getnames()
-
-            dest_file.unlink(missing_ok=True)
-
-            # Normalize executable name
-            exe = self._get_server_executable()
-            legacy = self.bin_dir / (
-                "server.exe" if platform.system() == "Windows" else "server"
-            )
-
-            found_binary = None
-
-            # Strategy 1: Check for standard names first (exact match)
-            if exe.exists():
-                found_binary = exe
-                ASCIIColors.success(f"Found binary at: {exe}")
-            elif legacy.exists():
-                found_binary = legacy
-                if not exe.exists():
-                    shutil.move(str(legacy), str(exe))
-                    found_binary = exe
-                    ASCIIColors.success(f"Moved legacy binary to: {exe}")
-
-            # Strategy 2: If still not found, scan for any executable starting with 'llama' and containing 'server'
-            if not found_binary or not exe.exists():
-                candidates = []
-                for f in self.bin_dir.iterdir():
-                    if f.is_file():
-                        name_lower = f.name.lower()
-                        # Common patterns: llama-server, llama-cli, server, server.exe, llama-xxx-server
-                        if "llama" in name_lower and "server" in name_lower:
-                            candidates.append(f)
-                        # Also check for server.exe or server on Windows/non-Windows
-                        elif name_lower == "server.exe" or name_lower == "server":
-                            candidates.append(f)
-
-                if candidates:
-                    # Prefer exact 'llama-server' match, otherwise take the first candidate
-                    preferred = next((c for c in candidates if c.name.lower() == "llama-server" or c.name.lower() == "llama-server.exe"), None)
-                    if preferred is None:
-                        preferred = next((c for c in candidates if "llama-server" in c.name.lower()), candidates[0])
-
-                    if preferred.exists() and preferred != exe:
-                        shutil.move(str(preferred), str(exe))
-                        found_binary = exe
-                        ASCIIColors.success(f"Moved candidate binary to: {exe}")
-                    elif preferred.exists():
-                        found_binary = preferred
+            # Promote the validated staging tree into bin_dir.
+            for item in staging_dir.iterdir():
+                destination = self.bin_dir / item.name
+                if item.is_dir():
+                    if destination.exists():
+                        shutil.rmtree(destination, ignore_errors=True)
+                    shutil.copytree(item, destination)
                 else:
-                    # Last ditch: look in subdirectories if extraction created folders
-                    ASCIIColors.info("Scanning subdirectories for binaries...")
-                    for subdir in self.bin_dir.iterdir():
-                        if subdir.is_dir():
-                            for f in subdir.iterdir():
-                                if f.is_file():
-                                    name_lower = f.name.lower()
-                                    if (name_lower == "llama-server" or name_lower == "llama-server.exe" or 
-                                        (name_lower == "server" and platform.system() != "Windows") or
-                                        (name_lower == "server.exe" and platform.system() == "Windows")):
-                                        shutil.move(str(f), str(exe))
-                                        found_binary = exe
-                                        ASCIIColors.success(f"Found binary in subdirectory: {subdir.name}")
-                                        break
-                        if found_binary: 
-                            break
+                    if destination.exists():
+                        destination.unlink()
+                    shutil.copy2(item, destination)
 
-            if not exe.exists():
-                # Provide more detailed error information
-                ASCIIColors.error(f"Extraction completed but 'llama-server' binary not found in {self.bin_dir}")
-                ASCIIColors.error(f"Extracted files: {extracted_files[:10] if extracted_files else 'None'}")
-                ASCIIColors.error(f"Contents of bin_dir: {[f.name for f in self.bin_dir.iterdir()]}")
+            installed = self._get_server_executable()
+            if not installed.exists():
                 raise RuntimeError(
-                    f"Could not locate 'llama-server' binary after extraction in {self.bin_dir}. "
-                    f"Please check the extraction logs above."
+                    f"'llama-server' missing from {self.bin_dir} after promotion."
                 )
-
-            # Verify the binary is executable
-            if platform.system() != "Windows" and exe.exists():
-                import stat
-                exe_stat = exe.stat()
-                if not (exe_stat.st_mode & stat.S_IEXEC):
-                    ASCIIColors.info(f"Setting executable permission on {exe}")
-                    os.chmod(exe, exe_stat.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-
-            if platform.system() != "Windows" and exe.exists():
-                os.chmod(exe, 0o755)
+            if platform.system() != "Windows":
+                os.chmod(installed, 0o755)
 
             ASCIIColors.success("llama.cpp installed successfully.")
             return {"status": True, "message": "llama.cpp updated successfully."}
@@ -614,15 +767,43 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             error_msg = f"Failed to install llama.cpp: {e}"
             ASCIIColors.error(error_msg)
             return {"status": False, "message": error_msg}
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    @staticmethod
+    def _fetch_latest_build_assets() -> List[Dict[str, Any]]:
+        """Returns the newest release assets that contain runtime bundles.
+
+        Some llama.cpp tags are source-only (only ``nightly-tag.txt``). This
+        scans recent releases and returns the first set that includes at least
+        one ``bin-*`` runtime archive.
+        """
+        try:
+            resp = requests.get(
+                "https://api.github.com/repos/ggerganov/llama.cpp/releases",
+                params={"per_page": 30},
+                headers={"Accept": "application/vnd.github+json"},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            for release in resp.json():
+                assets = release.get("assets", [])
+                if any("bin-" in a.get("name", "").lower() for a in assets):
+                    ASCIIColors.info(
+                        f"Using build release '{release.get('tag_name')}'."
+                    )
+                    return assets
+        except Exception as exc:
+            ASCIIColors.warning(f"Could not enumerate llama.cpp builds: {exc}")
+        return []
 
     def update(self) -> dict:
-        """Updates or reinstalls the llama.cpp binaries.
+        """Downloads and reinstalls the latest llama.cpp server binaries.
 
-        This is the command entry point for the 'update' command.
-        It performs a complete update by:
-        1. Closing any running server
-        2. Deleting existing installation
-        3. Installing the latest llama.cpp server binaries
+        Command entry point for the ``update`` command declared in
+        ``description.yaml``. Running servers are stopped first, then the new
+        release is installed atomically via :meth:`install_llama_cpp`. If the
+        install fails, the previously installed binaries remain untouched.
 
         Returns:
             dict: {"status": bool, "message": str}
@@ -630,57 +811,41 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         try:
             ASCIIColors.info("Starting llama.cpp update procedure...")
 
-            # Step 1: Close any running server
-            if self.model_name:
-                ASCIIColors.info(f"Stopping current server for model: {self.model_name}")
-                self.unload_model(self.model_name)
-
-            # Also check for any other running servers and stop them
+            # Stop every server managed by this binding so files are not locked.
             for rf in list(self.servers_dir.glob("*.json")):
                 try:
                     with open(rf, "r") as f:
-                        data = json.load(f)
-                    model_name = data.get("model_name", "unknown")
-                    if model_name != self.model_name:
-                        ASCIIColors.info(f"Stopping additional server: {model_name}")
-                        self.unload_model(model_name)
+                        info = json.load(f)
+                    self._kill_server(info.get("model_name", rf.stem), info)
                 except Exception as e:
-                    ASCIIColors.warning(f"Could not stop server from registry {rf.name}: {e}")
+                    ASCIIColors.warning(f"Could not stop server from {rf.name}: {e}")
+            self.model_name = None
+            time.sleep(1)
 
-            # Small delay to ensure processes are fully terminated
-            time.sleep(2)
-
-            # Step 2: Delete existing installation
-            exe = self._get_server_executable()
-            if exe.exists():
-                ASCIIColors.info(f"Removing existing binary: {exe}")
-                exe.unlink()
-
-            # Also remove any other llama-server binaries in the bin directory
-            for f in self.bin_dir.iterdir():
-                if f.is_file():
-                    name_lower = f.name.lower()
-                    if "llama" in name_lower and "server" in name_lower:
-                        ASCIIColors.info(f"Removing additional binary: {f.name}")
-                        f.unlink()
-
-            # Step 3: Install latest binaries (force re-download)
             ASCIIColors.info("Downloading and installing latest llama.cpp binaries...")
             result = self.install_llama_cpp(force=True)
 
             if result.get("status", False):
                 ASCIIColors.success("llama.cpp update completed successfully.")
-                return {"status": True, "message": "llama.cpp binaries have been successfully updated."}
-            else:
-                error_msg = result.get("message", "Unknown error during update")
-                ASCIIColors.error(f"Update failed: {error_msg}")
-                return {"status": False, "message": f"Update failed: {error_msg}"}
+                return {
+                    "status": True,
+                    "message": "llama.cpp binaries have been successfully updated.",
+                }
 
+            error_msg = result.get("message", "Unknown error during update")
+            ASCIIColors.error(f"Update failed: {error_msg}")
+            return {"status": False, "message": f"Update failed: {error_msg}"}
         except Exception as e:
-            error_msg = f"Update procedure failed: {str(e)}"
+            error_msg = f"Update procedure failed: {e}"
             ASCIIColors.error(error_msg)
             trace_exception(e)
             return {"status": False, "message": error_msg}
+
+    # Alias so command dispatchers that map the command name to a
+    # ``<name>_binaries`` / verb-suffixed attribute still resolve it.
+    def update_binaries(self) -> dict:
+        """Alias of :meth:`update` for command dispatchers."""
+        return self.update()
 
     # ──────────────────────────────────────────────────────────────────────────
     # Registry helpers

@@ -3695,6 +3695,147 @@ When building the context for the *next* turn, the sanitized UI content is disca
 
 ---
 
+## 🐚 lollms-shell — Talk to Your Computer. It Actually Does the Work.
+
+**Your PC has an expert operator now.** `lollms-shell` is a self-contained, autonomous shell agent that
+turns plain English into real, verified work on your machine — no command syntax to memorize, no
+Stack Overflow archaeology, no risk of fat-fingering `rm -rf`.
+
+```bash
+pip install lollms_client
+lollms-shell
+```
+
+```
+🤖 PS C:\Users\you> scan my memory for anything suspicious and tell me if I'm infected
+```
+
+It figures out the right commands for **your** shell, checks that the tools exist, previews the risk,
+runs them in a *persistent* session, and explains the result in plain language.
+
+> ### 🛡️ Why a novice can actually trust it with a real machine
+> Every command is classified into one of **four risk tiers** — `read` / `write` / `destructive` /
+> `catastrophic` — by a dependency-free analyser that splits compound commands (`a && b`) and peels
+> interpreter escapes (`bash -c '…'`, `cmd /c …`) so nothing hides behind a wrapper. Anything above
+> `read` asks first. `rm -rf /` is refused outright. Failures are translated into a cause and a next step
+> instead of a wall of stderr.
+
+### What people are actually doing with it
+
+| Task | What you type | What happens |
+| :--- | :--- | :--- |
+| 🔍 **Memory forensics** | *"scan my memory for malware"* | Enumerates processes, inspects loaded modules and network connections, flags anomalies, writes a report |
+| 🧹 **PC cleanup** | *"clean up my disk, I'm out of space"* | Finds large files, caches and temp dirs, shows what it will delete, then reclaims the space |
+| 📦 **Software install** | *"install ffmpeg and make sure it works"* | Detects the available package manager, installs, verifies the binary, reports the version |
+| 🌐 **Web research** | *"find the current stable Node LTS and upgrade me to it"* | Searches the web, cross-checks the version, plans the upgrade |
+| 🧾 **System audit** | *"is anything listening on a port it shouldn't be?"* | Maps listening sockets to owning processes and judges exposure |
+| 🛠️ **Dev setup** | *"set up a Python venv and install requirements"* | Creates the env, activates it, installs, verifies — and the `(venv)` shows in your prompt |
+
+### The four tools behind every task
+
+The agent is deliberately constrained to a small, auditable set — it cannot invent capabilities you
+didn't ship:
+
+| Tool | Purpose |
+| :--- | :--- |
+| `tool_shell_session_execute` | Runs a command in the **persistent** session. Returns `diagnosis` + `next_steps` on failure. |
+| `tool_shell_safety_check` | Dry risk preview — classifies a command **without executing it**. |
+| `tool_shell_which` | Verifies a binary exists on the worker's own `PATH` before trusting it. |
+| `tool_shell_common_tasks` | Curated intent → native-command recipes, filtered to your shell family. |
+
+### A real terminal, not a simulation
+
+State persists across turns exactly like your shell does:
+
+```
+🤖 (myproject-env) PS C:\Users\you\projects> cd ..     ← worker cwd really changes
+🤖 (myproject-env) PS C:\Users\you>            export MY_KEY=abc
+🤖 (myproject-env) PS C:\Users\you>            echo $env:MY_KEY
+abc
+```
+
+`cd`, `export`/`set`, and `activate`/`deactivate` all survive between turns, and the prompt reflects
+the worker's **live** CWD and virtualenv — because the worker reports them in-band on every command
+rather than guessing from prompt text. The `🤖` marker means you always know you're talking to the
+agent and not to raw `cmd` or `bash`.
+
+Works across **cmd, PowerShell, bash, zsh, fish, and WSL** — command recipes, quoting, env-var syntax
+and prompt format are all resolved per shell family.
+
+### Self-diagnosing by design
+
+```
+🤖 PS C:\Users\you> /doctor
+```
+Verifies worker liveness, real CWD, tool→session wiring, risk-classifier correctness and tool
+registration. When something is broken you get told *what*, not just an exception.
+
+### Quiet by default, verbose when you want it
+
+Library chatter (`[Handbag]`, `[LCP Mount]`, tool-binding notices) is silenced. Set
+`LOLLMS_VERBOSE=1` to get the full internal picture back. Tool output is shown in full up to
+`--max-output-lines` (default 200, `0` = never truncate) so a long `dir` or `git log` is never
+mangled.
+
+---
+
+## 🛡️ Defending Yourself in the Age of AI-Assisted Attacks
+
+AI has collapsed the cost of finding and exploiting weaknesses. Attacker tooling that once required
+a specialist — reconnaissance, payload crafting, scanning, social-engineering copy — is now
+generated in seconds. **The same leverage is available to defenders, and it should be.** A machine
+you understand and can audit is a machine you can harden; `lollms-shell` exists to make that
+defensive loop something a normal person can run on their own hardware.
+
+### The asymmetry, stated plainly
+
+| Attacker advantage | The defender's answer |
+| :--- | :--- |
+| Automated scanning of thousands of hosts | Run the same scan against **your own** machine, on demand, and see what the internet sees |
+| Fast exploitation of known CVEs | Inventory exposed services and versions *before* someone else does |
+| Cheap, convincing phishing | Audit your own exposure and permissions to understand real blast radius |
+| Malware that hides in memory | Inspect live processes, modules and connections on your own box |
+| Misconfiguration at scale | Continuously check your own configuration instead of trusting a one-time audit |
+
+### Turning the tool on yourself
+
+Because every action is risk-classified and reversible-by-policy, you can safely ask it to attack
+*your own* posture:
+
+```bash
+🤖 > what is exposed on this machine that shouldn't be?
+🤖 > list every process making an outbound connection and explain anything unfamiliar
+🤖 > which services start automatically, and do I need all of them?
+🤖 > check whether my firewall is actually blocking inbound traffic
+🤖 > find files with world-readable permissions that contain the word "password"
+🤖 > is anything running as admin that doesn't need to be?
+```
+
+Each of these is a `read`-tier investigation — nothing is modified without your explicit approval —
+and the report is written in language you can act on.
+
+### Closing a loophole is a four-step habit
+
+1. **Discover** — `tool_shell_common_tasks` gives the correct native audit command for your OS
+   instead of a copied incantation that half-works.
+2. **Verify the tool is real** — `tool_shell_which` confirms the binary exists before anything runs.
+3. **Preview before you act** — `tool_shell_safety_check` states the risk tier for a remediation
+   command *without executing it*. You decide.
+4. **Fix, then prove the fix** — the agent runs the change, then the verification, and reports the
+   observed result rather than an optimistic assumption.
+
+### Honest limits
+
+`lollms-shell` is a **local operator, not a security product**. It reasons about what it observes and
+can be wrong. It is not a substitute for patch management, endpoint protection, backups, or a
+professional incident-response engagement. What it *does* give you is the same fast, concrete,
+machine-level feedback loop attackers use — applied defensively, on your own terms, with every
+destructive step gated behind a confirmation you control.
+
+The safest machine is one whose owner can see what is happening on it. That is the whole point.
+
+---
+
 ## 🏗️ Agent Application Build Guide
 
 To build a robust autonomous application using `lollms_client`, follow this architectural pattern:

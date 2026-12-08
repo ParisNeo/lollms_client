@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -53,6 +54,7 @@ from lollms_client.lollms_types import EventMode, MSG_TYPE
 from lollms_client.apps.lollms_shell.persistent_shell import (
     PersistentShellSession,
 )
+from lollms_client.apps.lollms_shell.clipboard_image import grab_clipboard_image
 
 APP_NAME = "lollms_shell"
 APP_VERSION = "1.0.0"
@@ -865,19 +867,48 @@ def _build_shell_prompt(session: Optional["PersistentShellSession"] = None) -> s
 
     return f"🤖 {prefix}{body}"
 
+def _print_panel(
+    content: str,
+    title: Optional[str] = None,
+    border_style: str = "",
+) -> None:
+    """Prints a framed block, degrading to plain text instead of staying silent.
+
+    ``ASCIIColors.panel()`` RETURNS the framed block as a string -- it does not
+    print it. Calling it without printing the result silently swallowed the
+    startup banner, the destructive-command authorization prompt, and the
+    doctor/memory reports. This helper is the single emit point so an upstream
+    API change can only degrade to plain text, never to silence.
+    """
+    rendered = ""
+    try:
+        rendered = ASCIIColors.panel(
+            content, title=title, border_style=border_style
+        ) or ""
+    except Exception:
+        rendered = ""
+    try:
+        if rendered:
+            sys.stdout.write(rendered + "\n")
+        else:
+            if title:
+                sys.stdout.write(title + "\n")
+            sys.stdout.write(content + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
 
 def _render_startup_banner(
     config: "ShellAgentConfig",
     personality: LollmsPersonality,
     session: Optional["PersistentShellSession"] = None,
 ):
-    """One-shot startup panel (line stays; not re-rendered per turn)."""
+    """One-shot startup block: identifies shell, env, model, disk, cwd, mode."""
     venv = _active_venv(session)
     shell = _active_shell()
 
-    lines = [
-        f"[cyan]Shell:[/cyan]  {shell}",
-    ]
+    lines = [f"[cyan]Shell:[/cyan]  {shell}"]
     if venv:
         try:
             venv_display = Path(venv).relative_to(Path.home())
@@ -886,8 +917,11 @@ def _render_startup_banner(
             venv_display = venv
         lines.append(f"[cyan]Env:[/cyan]    [green]{venv_display}[/green]")
     else:
-        lines.append(f"[cyan]Env:[/cyan]    [dim](no virtualenv active)[/dim]")
-    lines.append(f"[cyan]Model:[/cyan]  {config.active_model_name} [dim]({config.active_binding_name})[/dim]")
+        lines.append("[cyan]Env:[/cyan]    [dim](no virtualenv active)[/dim]")
+    lines.append(
+        f"[cyan]Model:[/cyan]  {config.active_model_name} "
+        f"[dim]({config.active_binding_name})[/dim]"
+    )
 
     free_b, total_b = _disk_free_for(Path.cwd())
     if free_b is not None and total_b:
@@ -898,10 +932,12 @@ def _render_startup_banner(
             f"({pct:.0f}%)"
         )
     lines.append(f"[cyan]CWD:[/cyan]    {_cwd_for_prompt()}")
-    lines.append(f"[cyan]Mode:[/cyan]   shell={config.shell_autonomy_level.upper()} "
-                 f"(doctrinal confirmation on destructive commands)")
+    lines.append(
+        f"[cyan]Mode:[/cyan]   shell={config.shell_autonomy_level.upper()} "
+        f"(doctrinal confirmation on destructive commands)"
+    )
 
-    ASCIIColors.panel(
+    _print_panel(
         "\n".join(lines),
         title=f"[bold green]🐚 lollms_shell v{APP_VERSION}[/bold green]",
         border_style="green",
@@ -1162,7 +1198,7 @@ def _make_confirm_handler(config: ShellAgentConfig):
             if _looks_destructive(command)
             else "[bold yellow]🛡️ Execution Authorization[/bold yellow]"
         )
-        ASCIIColors.panel(
+        _print_panel(
             f"[bold cyan]Command:[/bold cyan] [yellow]{command or '(see request)'}[/yellow]\n"
             f"[dim]The agent wants to run this in your shell.[/dim]",
             title=title,
@@ -1295,7 +1331,7 @@ def _verify_tool_wiring(expected_session: "PersistentShellSession") -> None:
         return
 
     # ── LOUD FAILURE ──
-    ASCIIColors.panel(
+    _print_panel(
         "[bold red]The persistent shell tool cannot see the session.[/bold red]\n\n"
         f"sys._lollms_shell_active_session present : {sys_attr_present}\n"
         f"persistent_shell.get_active_session() ok : {registry_present}\n"
@@ -1812,12 +1848,275 @@ def create_shell_personality(
 
 
 # ── RENDERING ──────────────────────────────────────────────────────────────
+#
+# The console renderer is deliberately MINIMAL and PLAIN-TEXT.
+#
+# History: this module used `ASCIIColors.panel()` / `.rule()` / `.rich_print()`
+# for every tool event. In the installed `ascii_colors` release those helpers
+# wrap a *vendored* mini-Rich whose panel captures its output into a STRING
+# (never printed — so panels silently vanished) while `rule()` printed directly
+# through a second Console. Two independent writers plus a spinner writing raw
+# `\r` to `sys.stdout` produced exactly the reported symptoms: CSS-ish style
+# fragments leaking into the terminal, a bloated wall of boxes, and a
+# "working…" status line that could never erase itself and stuck forever.
+#
+# The renderer below owns exactly ONE output channel (`sys.stdout`) and prints
+# one compact line per event, so nothing can interleave, leak, or stick.
+
+#: ASCII fallbacks for the glyphs this module prints. A Windows console running
+#: a legacy code page (cp1252) raises UnicodeEncodeError on `→`/`✔`/`⠋`; the
+#: renderer must degrade to plain ASCII instead of crashing mid-conversation.
+_ASCII_FALLBACKS = {
+    "⠋": "|", "⠙": "/", "⠹": "-", "⠸": "\\", "⠼": "|", "⠴": "/",
+    "⠦": "-", "⠧": "\\", "⠇": "|", "⠏": "/",
+    "→": ">", "✔": "OK", "✘": "X", "✅": "*", "🛠️": "",
+    "⏱️": "", "🤖": "", "🐚": "", "🧠": "", "│": "|", "…": "...",
+}
+
+
+def _write_stdout(text: str) -> bool:
+    """Writes `text` to stdout, falling back to ASCII when the codec refuses.
+
+    Returns True when something was written. Never raises: the renderer is a
+    best-effort UI layer and must not be able to abort a conversation.
+    """
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return True
+    except UnicodeEncodeError:
+        pass
+    except Exception:
+        return False
+    try:
+        sys.stdout.write(text.encode("ascii", "replace").decode("ascii"))
+        sys.stdout.flush()
+        return True
+    except Exception:
+        return False
+
+
+#: XML envelopes the model emits around tool calls. Everything inside them is
+#: machine syntax (tool name, `<command>`, `<explanation>`, JSON parameters) and
+#: must never reach the user's screen. The upstream chat loop scrubs these, but
+#: only when a whole block arrives inside one buffer — a streamed call splits
+#: across dozens of chunks and leaks its body. The renderer therefore keeps its
+#: own latch: it opens on any of these prefixes and closes on the matching end.
+_TOOL_ENVELOPE_OPEN = re.compile(
+    r"<\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation)\b[^>]*>",
+    re.IGNORECASE,
+)
+_TOOL_ENVELOPE_CLOSE = re.compile(
+    r"</\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation)\s*>",
+    re.IGNORECASE,
+)
+_TOOL_ENVELOPE_SELF_CLOSING = re.compile(
+    r"<\s*(?:done|tool_[a-z0-9_]+)\b[^>]*/\s*>",
+    re.IGNORECASE,
+)
+
+
+class _ToolCallScrubber:
+    """Removes streamed tool-call XML from the user-visible chunk stream.
+
+    Works incrementally and statelessly-per-chunk: it holds a latch while inside
+    an envelope, so a call split across many chunks is still swallowed whole.
+    A trailing partial tag (`...<comm`) is buffered until the next chunk can
+    complete it, so no fragment is ever displayed.
+    """
+
+    #: A chunk ending in a tag fragment is held until the next chunk completes it.
+    _PARTIAL_TAIL = re.compile(r"<[^<>]{0,64}$")
+
+    def __init__(self) -> None:
+        self._depth = 0
+        self._held = ""
+
+    def feed(self, chunk: str) -> str:
+        """Returns the displayable remainder of `chunk` (possibly empty)."""
+        if not chunk:
+            return ""
+
+        text = self._held + chunk
+        self._held = ""
+
+        # Hold back a dangling partial tag so it can be matched next round.
+        tail = ""
+        partial = self._PARTIAL_TAIL.search(text)
+        if partial and ">" not in partial.group(0):
+            tail = partial.group(0)
+            text = text[: partial.start()]
+
+        out: list[str] = []
+        cursor = 0
+        while cursor < len(text):
+            if self._depth > 0:
+                close = _TOOL_ENVELOPE_CLOSE.search(text, cursor)
+                if close is None:
+                    # Still inside the envelope: swallow the rest.
+                    cursor = len(text)
+                    break
+                self._depth = max(0, self._depth - 1)
+                cursor = close.end()
+                continue
+
+            opener = _TOOL_ENVELOPE_OPEN.search(text, cursor)
+            closer = _TOOL_ENVELOPE_CLOSE.search(text, cursor)
+            self_closing = _TOOL_ENVELOPE_SELF_CLOSING.search(text, cursor)
+
+            # Whichever comes first wins. A self-closing tag never opens a
+            # latch, and a stray closing tag (no matching opener) is dropped:
+            # emitting it would leak machine syntax whenever the caller's
+            # chunk boundaries split the opening tag away from its body.
+            candidates = [m for m in (opener, closer, self_closing) if m is not None]
+            if not candidates:
+                out.append(text[cursor:])
+                cursor = len(text)
+                break
+            nxt = min(candidates, key=lambda m: m.start())
+            out.append(text[cursor : nxt.start()])
+            if nxt is opener:
+                self._depth += 1
+            cursor = nxt.end()
+
+        self._held = tail
+        return "".join(out)
+
+    def flush(self) -> str:
+        """Releases any held partial fragment (end of a response)."""
+        held, self._held = self._held, ""
+        self._depth = 0
+        return held
+
+
+class _StatusLine:
+    """A single-line, self-erasing status indicator (thread-safe, tty-only).
+
+    All writes go through `_write_stdout` (ASCII-safe) prefixed with `\\r` and
+    padded to a tracked width, so a shorter frame can never leave residue and
+    the line is fully erased on `stop()`. When stdout is not a terminal nothing
+    is drawn at all — no control characters ever reach pipes or log files.
+    """
+
+    _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    _INTERVAL = 0.1
+
+    def __init__(self, label: str):
+        self._label = label
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._active = False
+        self._width = 0
+        self._drawn = False
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _ascii_safe(text: str) -> str:
+        """Degrades spinner glyphs for code pages that cannot encode them."""
+        if text.isascii():
+            return text
+        return "".join(_ASCII_FALLBACKS.get(ch, "?") for ch in text)
+
+    def start(self) -> None:
+        if self._active:
+            return
+        try:
+            if not sys.stdout.isatty():
+                return
+        except Exception:
+            return
+        self._active = True
+        self._drawn = False
+        try:
+            self._thread = threading.Thread(
+                target=self._spin, name="lollms-status-line", daemon=True
+            )
+            self._thread.start()
+        except Exception:
+            self._active = False
+
+    def _spin(self) -> None:
+        i = 0
+        try:
+            while not self._stop.is_set():
+                frame = self._FRAMES[i % len(self._FRAMES)]
+                line = f"  {frame} {self._label}"
+                pad = " " * max(0, self._width - len(line))
+                if not _write_stdout("\r" + self._ascii_safe(line) + pad):
+                    break
+                self._width = len(line)
+                self._drawn = True
+                i += 1
+                self._stop.wait(self._INTERVAL)
+        except Exception:
+            pass
+        finally:
+            self._active = False
+
+    def stop(self) -> None:
+        """Stops the animation and erases its line. Idempotent & thread-safe."""
+        with self._lock:
+            was_active, self._active = self._active, False
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=0.5)
+            except Exception:
+                pass
+        self._thread = None
+        if not self._drawn and not was_active:
+            return
+        if self._drawn:
+            _write_stdout("\r" + " " * max(self._width, 1) + "\r")
+        self._drawn = False
+        self._width = 0
+
 
 class ShellStreamRenderer:
-    """Streaming renderer for the shell agent — clean panels, no markdown fences."""
+    """Streaming renderer for the shell agent: prose only, compact status.
+
+    Contract:
+      * **Prose is rendered; machine syntax is not.** Model text reaches the
+        screen verbatim, minus tool-call XML (swallowed by `_ToolCallScrubber`).
+      * **A tool call is one line.** Start prints `→ verb <hint>`, the result
+        prints `✔ <first line> (+N lines)`; the full output stays with the
+        agent, never on screen. Previous versions printed every output line with
+        a `✔` prefix, which buried the answer in noise.
+      * **The status line always dies.** `__call__` stops it for every event and
+        `run_interactive` stops it in a `finally`.
+    """
+
+    #: Verb chosen for each known tool intent; unknown intents fall back to a
+    #: neutral verb so internal placeholders ("pending") never leak.
+    _TOOL_VERBS = {
+        "write_file": "writing",
+        "create_file": "creating",
+        "edit_file": "editing",
+        "patch_file": "patching",
+        "read_file": "reading",
+        "list_files": "listing files in",
+        "shell_session_execute": "running",
+        "execute_shell_command": "running",
+        "shell_which": "locating",
+        "which": "locating",
+        "shell_safety_check": "checking",
+        "safety_check": "checking",
+        "shell_common_tasks": "looking up",
+        "common_tasks": "looking up",
+    }
 
     def __init__(self, config: ShellAgentConfig):
         self.config = config
+        self._status: Optional[_StatusLine] = None
+        self._scrubber = _ToolCallScrubber()
+        # The label of the tool call currently in flight, held back so a second
+        # TOOL_START for the SAME call (the upstream emits a bare one, then a
+        # richer one carrying the command) replaces it instead of stacking a
+        # phantom "→ working" line above the real one.
+        self._pending_start = ""
+
+    # ── output primitives ────────────────────────────────────────────────
 
     def _max_output_lines(self) -> int:
         """Resolves the display cap, tolerating old configs/bad values."""
@@ -1827,98 +2126,291 @@ class ShellStreamRenderer:
         except (TypeError, ValueError):
             return 200
 
-    def _render_event(self, msg_type: Any, meta: dict | None):
+    def _stop_status(self) -> None:
+        """Stops any live status line; safe to call repeatedly."""
+        status, self._status = self._status, None
+        if status is not None:
+            try:
+                status.stop()
+            except Exception:
+                pass
+
+    def _write(self, text: str, end: str = "\n") -> None:
+        """The single write path: clears the status line, then prints."""
+        self._stop_status()
+        _write_stdout(text + end)
+
+    def _flush_start(self) -> None:
+        """Prints the deferred tool-call line, once, then clears it.
+
+        The upstream announces a tool call twice in a row (a bare event, then
+        one carrying the real command) with no TOOL_END in between. Holding the
+        label back means the richer announcement overwrites the poorer one, so
+        exactly one `→ running ...` line is drawn per call instead of a phantom
+        `→ working` stacked above the real one.
+        """
+        label, self._pending_start = self._pending_start, ""
+        if not label:
+            return
+        self._write(f"  → {label}")
+        if self.config.show_tool_calls:
+            self._status = _StatusLine(label)
+            self._status.start()
+
+    # ── labels ──────────────────────────────────────────────────────────
+
+    def _activity_label(self, tool_name: str, params: Any, title: str = "") -> str:
+        """Short, plain-language description of the running tool call.
+
+        `title` is a fallback for the upstream `<processing type="tool">`
+        event, which reports a human title ("Tool Execution: tool_x") but no
+        `tool_name`. Without this fallback that event renders as a bare
+        "working" line immediately before the real, named one — a phantom
+        duplicate for every single tool call.
+        """
+        raw = (tool_name or "").strip()
+        if not raw and title:
+            raw = re.sub(r"^tool execution:\s*", "", title.strip(), flags=re.IGNORECASE)
+        if raw.startswith("tool_"):
+            raw = raw[5:]
+        key = raw.lower().replace(" ", "_")
+
+        path = None
+        if isinstance(params, dict):
+            path = (
+                params.get("path")
+                or params.get("file_path")
+                or params.get("filename")
+                or params.get("target_file")
+            )
+            if not path:
+                command = params.get("command")
+                if isinstance(command, str) and command.strip():
+                    snippet = " ".join(command.split())
+                    return f"running {snippet[:56]}"
+
+        verb = self._TOOL_VERBS.get(key)
+        if verb and path:
+            return f"{verb} {path}"
+        if verb:
+            return verb
+        if path:
+            return f"working on {path}"
+        return "working"
+
+    def _result_summary(self, success: bool, output: str, error: str) -> str:
+        """One-line digest of a tool result; the body stays with the agent.
+
+        Line count is reported so the user knows how much was produced without
+        the terminal being flooded with it.
+        """
+        raw = output if success else (error or output or "(no output)")
+        lines = [ln.strip() for ln in str(raw).splitlines() if ln.strip()]
+        total = len(lines)
+        if total == 0:
+            return "✔ done" if success else "✘ failed (no detail)"
+
+        first = " ".join(lines[0].split())
+        if len(first) > 76:
+            first = first[:73] + "..."
+
+        if not success:
+            return f"✘ {first}"
+        cap = self._max_output_lines()
+        if cap > 0 and total > cap:
+            return f"✔ {first}  (+{total} lines, output clipped)"
+        if total == 1:
+            return f"✔ {first}"
+        return f"✔ {first}  (+{total - 1} more line{'s' if total > 2 else ''})"
+
+    # ── events ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _is(msg_type: Any, event: Any) -> bool:
+        if msg_type == event:
+            return True
+        if hasattr(msg_type, "value") and hasattr(event, "value"):
+            return msg_type.value == event.value
+        return False
+
+    def _render_event(self, msg_type: Any, meta: dict | None) -> None:
         if not meta:
             return
 
-        def _is(evt):
-            if msg_type == evt:
-                return True
-            if hasattr(msg_type, "value") and hasattr(evt, "value"):
-                return msg_type.value == evt.value
-            return False
+        if self._is(msg_type, MSG_TYPE.MSG_TYPE_TOOL_START):
+            label = self._activity_label(
+                meta.get("tool_name") or "",
+                meta.get("parameters", {}) or {},
+                title=meta.get("title") or "",
+            )
+            # Deferred: hold the label instead of printing it. The upstream
+            # announces a call twice (a bare event, then one carrying the real
+            # command) with no TOOL_END between them; printing eagerly stacked
+            # a phantom "→ working" line above every real "→ running ...".
+            # Only the richest announcement survives — see `_flush_start`.
+            if label != "working" or not self._pending_start:
+                self._pending_start = label
+            return
 
-        try:
-            if _is(MSG_TYPE.MSG_TYPE_TOOL_START):
-                tool_name = meta.get("tool_name", "tool")
-                params = meta.get("parameters", {}) or {}
-                command = params.get("command") if isinstance(params, dict) else None
-                body = f"[bold cyan]$ {command}[/bold cyan]" if command else "[dim]Preparing...[/dim]"
-                ASCIIColors.panel(
-                    body,
-                    title=f"[bold blue]🛠️ {tool_name}[/bold blue]",
-                    border_style="blue",
+        elif self._is(msg_type, MSG_TYPE.MSG_TYPE_TOOL_END):
+            self._flush_start()
+            self._write(
+                "  "
+                + self._result_summary(
+                    bool(meta.get("success", False)),
+                    meta.get("output", "") or "",
+                    meta.get("error") or "",
                 )
-                sys.stdout.flush()
+            )
 
-            elif _is(MSG_TYPE.MSG_TYPE_TOOL_END):
-                tool_name = meta.get("tool_name", "tool")
-                success = meta.get("success", False)
-                output = meta.get("output", "") or ""
-                error = meta.get("error") or ""
-                log = str(output if success else (error or output or "(no output)")).splitlines()
-                total_lines = len(log)
-                max_lines = self._max_output_lines()
-                # 0 (or negative) means "never truncate" — the user explicitly
-                # opted out of clipping.
-                if max_lines > 0 and total_lines > max_lines:
-                    # Spend at least half the budget on the head: a listing's
-                    # beginning is far more informative than its tail.
-                    head = max(max_lines // 2, max_lines - 20)
-                    tail = max(max_lines - head, 0)
-                    hidden = total_lines - head - tail
-                    marker = (
-                        f"... [{hidden} line(s) hidden from display — "
-                        f"the agent received all {total_lines}; "
-                        f"raise `max_output_lines` or ask me to show more] ..."
-                    )
-                    log = log[:head] + [marker] + (log[-tail:] if tail else [])
-                color = "green" if success else "red"
-                ASCIIColors.panel(
-                    "\n".join(log) if log else "(no output)",
-                    title=f"[bold {color}]{'✅' if success else '❌'} {tool_name}[/bold {color}]",
-                    border_style=color,
-                )
-                sys.stdout.flush()
-
-            elif _is(MSG_TYPE.MSG_TYPE_INFO):
-                if meta.get("done_intercepted"):
-                    print()
-                    ASCIIColors.rule("[bold green]✅ Done[/bold green]")
-                    sys.stdout.flush()
-                    return
-
-        except Exception as e:
-            if self.config.debug:
-                ASCIIColors.warning(f"[Renderer] {e}")
+        elif self._is(msg_type, MSG_TYPE.MSG_TYPE_INFO):
+            if meta.get("done_intercepted"):
+                self._write("  ✅ Done")
 
     def __call__(self, chunk: str, msg_type: Any = None, meta: dict | None = None) -> bool:
         if msg_type is None:
             msg_type = MSG_TYPE.MSG_TYPE_CHUNK
 
-        if msg_type in (
-            MSG_TYPE.MSG_TYPE_TOOL_START,
-            MSG_TYPE.MSG_TYPE_TOOL_END,
-            MSG_TYPE.MSG_TYPE_INFO,
-        ):
-            self._render_event(msg_type, meta)
-            return True
-
-        if msg_type == MSG_TYPE.MSG_TYPE_CHUNK:
-            if meta and meta.get("tool_progress"):
-                ASCIIColors.rich_print(f"  [dim]│ {chunk}[/dim]")
-                sys.stdout.flush()
+        try:
+            if msg_type != MSG_TYPE.MSG_TYPE_CHUNK:
+                # Any non-chunk event hands the terminal back: the status line
+                # must be gone before the event's own output is printed.
+                self._stop_status()
+                self._render_event(msg_type, meta)
                 return True
+
+            self._stop_status()
             if meta and (meta.get("was_processed") or meta.get("live_tool_chunk")):
                 return True
-            if ("<done" in chunk and "/>" in chunk):
+            if not chunk:
                 return True
-            ASCIIColors.rich_print(chunk, end="")
-            sys.stdout.flush()
+
+            visible = self._scrubber.feed(chunk)
+            if visible:
+                _write_stdout(visible)
+        except Exception as exc:
+            self._stop_status()
+            if self.config.debug:
+                ASCIIColors.warning(f"[Renderer] {exc}")
         return True
 
 
 # ── MAIN LOOP ──────────────────────────────────────────────────────────────
+
+# ── ATTACHED IMAGES (clipboard / file) ─────────────────────────────────────
+
+class _AttachedImages:
+    """Images staged for the NEXT prompt only.
+
+    Deliberately single-shot: after a turn is sent the list is cleared, so a
+    screenshot pasted for one question is never silently re-sent with every
+    later question (which would burn vision tokens and confuse the model).
+    """
+
+    def __init__(self) -> None:
+        self._paths: list[Path] = []
+
+    def __bool__(self) -> bool:
+        return bool(self._paths)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def paths(self) -> list[Path]:
+        return list(self._paths)
+
+    def add(self, path: Path) -> bool:
+        """Stages `path`; returns False when it is already staged."""
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in self._paths:
+            return False
+        self._paths.append(resolved)
+        return True
+
+    def clear(self) -> None:
+        self._paths.clear()
+
+    def describe(self) -> str:
+        """Short badge shown in the prompt, e.g. `[1 image] `."""
+        if not self._paths:
+            return ""
+        noun = "image" if len(self._paths) == 1 else "images"
+        return f"[{len(self._paths)} {noun}] "
+
+
+def _stage_clipboard_image(attached: _AttachedImages) -> bool:
+    """Grabs the clipboard image and stages it. Prints the outcome."""
+    result = grab_clipboard_image()
+    if result:
+        added = attached.add(result.image_path)
+        name = result.image_path.name
+        size_note = ""
+        try:
+            size_note = f" ({_human_bytes(result.image_path.stat().st_size)})"
+        except OSError:
+            pass
+        if added:
+            ASCIIColors.green(
+                f"  ✓ {result.source} attached: {name}{size_note} "
+                f"— it will be sent with your next message ({len(attached)} staged)."
+            )
+        else:
+            ASCIIColors.info(f"  • {name} is already staged.")
+        return True
+    if result.is_empty:
+        ASCIIColors.yellow(
+            "  • The clipboard holds no image.\n"
+            "    Take a screenshot first:  Win+Shift+S  (Snipping Tool) or  PrtScn,\n"
+            "    or copy an image file in Explorer, then run /paste again."
+        )
+        return False
+    ASCIIColors.red(f"  ✗ Could not read the clipboard: {result.error}")
+    return False
+
+
+def _stage_image_file(attached: _AttachedImages, raw_path: str) -> bool:
+    """Stages an explicit image file path."""
+    candidate = Path(raw_path).expanduser()
+    try:
+        if not candidate.is_file():
+            ASCIIColors.red(f"  ✗ No such file: {candidate}")
+            return False
+    except OSError as exc:
+        ASCIIColors.red(f"  ✗ Cannot access {candidate}: {exc}")
+        return False
+    suffix = candidate.suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}:
+        ASCIIColors.red(
+            f"  ✗ '{suffix or candidate.name}' is not a supported image "
+            f"(png, jpg, jpeg, webp, gif, bmp, tif)."
+        )
+        return False
+    if attached.add(candidate):
+        ASCIIColors.green(
+            f"  ✓ Attached {candidate.name} "
+            f"— it will be sent with your next message ({len(attached)} staged)."
+        )
+    else:
+        ASCIIColors.info(f"  • {candidate.name} is already staged.")
+    return True
+
+
+def _model_supports_vision(client: LollmsClient) -> bool:
+    """Best-effort probe: can the active binding consume image blocks?"""
+    try:
+        if hasattr(client, "llm") and hasattr(client.llm, "supports_vision"):
+            return bool(client.llm.supports_vision)
+        if hasattr(client, "supports_vision"):
+            return bool(client.supports_vision)
+        if hasattr(client, "has_vision_capability"):
+            return bool(client.has_vision_capability())
+    except Exception:
+        return False
+    return False
+
 
 def run_interactive(
     personality: LollmsPersonality,
@@ -1936,6 +2428,7 @@ def run_interactive(
 
     renderer = ShellStreamRenderer(config)
     confirm_handler = _make_confirm_handler(config)
+    attached = _AttachedImages()
 
     while True:
         # Refresh CWD / env awareness before each user turn so a `cd` the agent
@@ -1946,7 +2439,9 @@ def run_interactive(
         # Live shell-style prompt: reflects the WORKER's current directory
         # (and active venv) on every turn, just like the user's own terminal.
         try:
-            user_input = input("\n" + _build_shell_prompt(session)).strip()
+            user_input = input(
+                "\n" + attached.describe() + _build_shell_prompt(session)
+            ).strip()
         except (EOFError, KeyboardInterrupt):
             ASCIIColors.cyan("\n👋 Goodbye!")
             return 0
@@ -1978,18 +2473,32 @@ def run_interactive(
             except Exception as e:
                 ASCIIColors.red(f"  ✗ Reset failed: {e}")
             continue
+        if user_input.lower() in ("/paste", "/paste-image"):
+            _stage_clipboard_image(attached)
+            continue
+        if user_input.lower().startswith("/paste "):
+            _stage_image_file(attached, user_input[len("/paste "):].strip())
+            continue
+        if user_input.lower() in ("/paste-clear", "/unpaste"):
+            if attached:
+                count = len(attached)
+                attached.clear()
+                ASCIIColors.info(f"  ✓ Cleared {count} staged image(s).")
+            else:
+                ASCIIColors.info("  • No images staged.")
+            continue
         if user_input.lower() in ("/help", "help", "?"):
             _show_help()
             continue
 
-        ASCIIColors.rule("[bold green]🤖 Shell Agent[/bold green]")
-        ASCIIColors.rich_print("")
+        sys.stdout.write("\n🤖 Shell Agent\n")
 
         try:
             result = personality.chat(
                 prompt=user_input,
                 lollms_client=client,
                 streaming_callback=renderer,
+                images=attached.paths() or None,
                 max_reasoning_steps=config.max_reasoning_steps,
                 temperature=config.temperature,
                 n_predict=config.max_tokens_per_turn,
@@ -2012,15 +2521,32 @@ def run_interactive(
         except KeyboardInterrupt:
             if hasattr(client, "cancel"):
                 client.cancel()
+            renderer._stop_status()
             ASCIIColors.yellow("\n\n⚠️  Cancelled.")
             continue
         except (RuntimeError, ValueError, OSError, ConnectionError) as e:
+            renderer._stop_status()
             if config.debug:
                 trace_exception(e)
             ASCIIColors.red(f"\n💥 Error: {e}")
             continue
+        finally:
+            # A tool that crashed without emitting TOOL_END must never leave the
+            # status line spinning forever — this is the hard guarantee.
+            renderer._stop_status()
+            # Images are single-shot: they were attached to THIS turn's prompt
+            # and must not silently ride along on every later one.
+            had_images = bool(attached)
+            attached.clear()
 
-        print()
+        if had_images and result.get("images_dropped"):
+            ASCIIColors.yellow(
+                "  ⚠️  Your image was NOT sent: the active model reports no vision "
+                "capability.\n"
+                "     Switch to a vision model (llava, qwen-vl, gpt-4o, …) to use "
+                "screenshots."
+            )
+
         elapsed = result.get("rounds", 0)
         ASCIIColors.rich_print(
             f"[dim]⏱️  {elapsed} round(s) | tools: {len(result.get('tool_calls', []))}[/dim]"
@@ -2133,7 +2659,7 @@ def _show_doctor(
         f"Model: {getattr(personality, 'name', '?')}[/dim]"
     )
 
-    ASCIIColors.panel(
+    _print_panel(
         "\n".join(checks),
         title="[bold cyan]lollms-shell doctor[/bold cyan]",
         border_style="cyan",
@@ -2146,7 +2672,7 @@ def _show_memory(personality: LollmsPersonality) -> None:
             ASCIIColors.yellow("  Memory is disabled or not initialized.")
             return
         zone = personality.memory_manager.build_working_zone() or "(empty)"
-        ASCIIColors.panel(zone, title="[bold cyan]🧠 Shell Memory[/bold cyan]", border_style="cyan")
+        _print_panel(zone, title="[bold cyan]🧠 Shell Memory[/bold cyan]", border_style="cyan")
     except Exception as e:
         ASCIIColors.warning(f"  Could not read memory: {e}")
 
@@ -2155,6 +2681,9 @@ def _show_help() -> None:
     ASCIIColors.rich_print(
         "[bold]Commands:[/bold]\n"
         "  [cyan]exit[/cyan] / [cyan]quit[/cyan]  — leave lollms_shell\n"
+        "  [cyan]/paste[/cyan]            — attach the image currently on the clipboard\n"
+        "  [cyan]/paste <path>[/cyan]     — attach an image file\n"
+        "  [cyan]/paste-clear[/cyan]      — drop all staged images\n"
         "  [cyan]/cwd[/cyan] / [cyan]pwd[/cyan]  — print current directory (and venv if any)\n"
         "  [cyan]/memory[/cyan]           — show what I remember about this machine\n"
         "  [cyan]/doctor[/cyan]           — run a self-check (is everything wired correctly?)\n"
@@ -2217,8 +2746,29 @@ Examples:
     parser.add_argument("--config-path", type=str, default=None, dest="config_path",
                         help="Path to a specific configuration file (.env, .json or .yaml).")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
+    parser.add_argument(
+        "--max-output-lines",
+        dest="max_output_lines",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Maximum lines of a tool's output shown before collapsing to "
+            "head+tail. Use 0 to never truncate. Default: 200."
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"lollms_shell v{APP_VERSION}")
     return parser
+
+
+def _apply_cli_output_cap(config: "ShellAgentConfig", args: argparse.Namespace) -> None:
+    """CLI --max-output-lines beats the config file, which beats the default."""
+    cap = getattr(args, "max_output_lines", None)
+    if cap is not None:
+        try:
+            config.max_output_lines = int(cap)
+        except (TypeError, ValueError):
+            pass
 
 
 def main() -> int:
@@ -2243,6 +2793,7 @@ def main() -> int:
     _silence_empty_rag_warning()
 
     config = ShellAgentConfig.load(args)
+    _apply_cli_output_cap(config, args)
 
     # First-time setup gate — reuse the shared simple wizard.
     env_map: dict[str, str] = {}
@@ -2266,6 +2817,7 @@ def main() -> int:
             run_wizard_and_save(cli_env_path=args.config_path)
             configured_ok = True
         config = ShellAgentConfig.load(args)
+        _apply_cli_output_cap(config, args)
         # Same abort contract as lollms-code: never proceed to create_client()
         # on an unconfigured LLM — the user gets a clear retry instruction
         # instead of a downstream binding error.
