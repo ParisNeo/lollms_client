@@ -294,6 +294,26 @@ commands:
         parameters:
           repo_id: bartowski/deepseek-ai_DeepSeek-V3-0324-GGUF
           filename: DeepSeek-V3-0324-Q4_K_M.gguf
+      # ──────────────────────────────────────────────────────────────────────
+      # Unsloth-style repos publish each quantisation in its OWN subfolder and
+      # ship the vision projector (mmproj) at the repo root. Pass the subfolder
+      # + first shard as `filename`; split shards are fetched automatically and
+      # everything is flattened into the models directory on download.
+      # ──────────────────────────────────────────────────────────────────────
+      - name: Qwen4 35B A3B (Unsloth UD-Q8_K_XL, split + vision)
+        description: Unsloth dynamic Q8 quant in a subfolder, split into 2 shards, with a BF16 vision projector at repo root.
+        size: "62.3 GB (UD-Q8_K_XL, 2 shards)"
+        parameters:
+          repo_id: unsloth/Qwen4-35B-A3B-GGUF
+          filename: UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+          mmproj_filename: mmproj-BF16.gguf
+      - name: Qwen4 35B A3B (Unsloth UD-Q4_K_M, split + vision)
+        description: Unsloth dynamic Q4_K_M quant in a subfolder with a BF16 vision projector.
+        size: "~ Q4_K_M (subfolder, split)"
+        parameters:
+          repo_id: unsloth/Qwen4-35B-A3B-GGUF
+          filename: UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+          mmproj_filename: mmproj-BF16.gguf
 
   - name: bind_multimodal_model
     title: Bind Vision Projector

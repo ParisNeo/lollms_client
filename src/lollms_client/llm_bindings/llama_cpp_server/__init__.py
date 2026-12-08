@@ -2153,7 +2153,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             return projectors
 
         candidates = set()
-        for f in self.models_dir.glob("*"):
+        for f in self.models_dir.rglob("*"):
             if not f.is_file():
                 continue
             name_lower = f.name.lower()
@@ -2189,28 +2189,35 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             except Exception:
                 pass
 
-        for f in sorted(self.models_dir.glob("*.gguf")):
+        # Recurse into subfolders: many HF GGUF repos publish each quantisation
+        # in its own subfolder (e.g. ``UD-Q8_K_XL/model-00001-of-00002.gguf``).
+        for f in sorted(self.models_dir.rglob("*.gguf")):
             if "mmproj" in f.name.lower():
                 continue
-            # Skip split-GGUF parts that are not the first shard
+            # Split-GGUF parts are keyed by their relative path so shards living
+            # in different folders stay distinct; skip non-first shards.
+            rel_name = f.relative_to(self.models_dir).as_posix()
             if re.search(r"-\d{5}-of-\d{5}\.gguf$", f.name):
                 if "00001-of-" not in f.name:
                     continue
 
             entry: Dict[str, Any] = {
-                "model_name": f.name,
+                "model_name": rel_name,
                 "owned_by": "local",
                 "created": time.ctime(f.stat().st_ctime),
                 "size": f.stat().st_size,
-                "running": f.name in running,
+                "running": rel_name in running or f.name in running,
             }
-            if f.name in running:
-                entry["server_port"] = running[f.name].get("port")
-                entry["server_pid"] = running[f.name].get("pid")
+            running_key = rel_name if rel_name in running else (f.name if f.name in running else None)
+            if running_key is not None:
+                entry["server_port"] = running[running_key].get("port")
+                entry["server_pid"] = running[running_key].get("pid")
 
             # Multimodal?
             mm_reg = self._load_mm_registry()
-            if f.name in mm_reg:
+            if rel_name in mm_reg:
+                entry["mmproj"] = mm_reg[rel_name]
+            elif f.name in mm_reg:
                 entry["mmproj"] = mm_reg[f.name]
             elif self._find_mmproj(f) is not None:
                 entry["mmproj"] = self._find_mmproj(f).name  # type: ignore
@@ -2382,6 +2389,45 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             progress_callback=progress_callback,
         )
 
+    def _flatten_into_models_dir(self, downloaded: Path) -> Path:
+        """Move a downloaded file to ``models_dir`` root and return its new path.
+
+        Hugging Face ``hf_hub_download`` mirrors the repo's folder layout, so a
+        file requested as ``sub/dir/model.gguf`` lands under
+        ``models_dir/sub/dir/model.gguf``. llama.cpp servers, the mm-proj
+        registry and ``list_models`` all key on the BASENAME, so we flatten
+        downloads to a single, predictable location. If the file is already at
+        the root (or the move is impossible) the original path is returned.
+        """
+        src = Path(downloaded)
+        if not src.exists():
+            return src
+        if src.parent == self.models_dir:
+            return src
+        dest = self.models_dir / src.name
+        try:
+            if dest.exists():
+                # Already flattened by a previous run (resume) — reuse it.
+                try:
+                    src.unlink()
+                except Exception:
+                    pass
+                return dest
+            import shutil
+            shutil.move(str(src), str(dest))
+            # Best-effort cleanup of now-empty intermediate directories.
+            parent = src.parent
+            while parent != self.models_dir and parent.is_dir():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+            return dest
+        except Exception as e:
+            ASCIIColors.warning(f"Could not flatten '{src}' to models root: {e}")
+            return src
+
     def pull_model(
         self,
         repo_id: str,
@@ -2419,21 +2465,24 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     local_dir_use_symlinks=False,
                     resume_download=True,
                 )
-                downloaded_paths.append(Path(p))
+                downloaded_paths.append(self._flatten_into_models_dir(Path(p)))
                 ASCIIColors.success(f"Downloaded '{part}'.")
 
             if mmproj_filename:
                 proj_repo = mmproj_repo_id or repo_id
                 ASCIIColors.info(f"Downloading mmproj '{mmproj_filename}' …")
-                hf_hub_download(
+                proj_path = hf_hub_download(
                     repo_id=proj_repo,
                     filename=mmproj_filename,
                     local_dir=self.models_dir,
                     local_dir_use_symlinks=False,
                     resume_download=True,
                 )
+                proj_path = self._flatten_into_models_dir(Path(proj_path))
                 ASCIIColors.success(f"Downloaded mmproj '{mmproj_filename}'.")
-                self.bind_multimodal_model(filename, mmproj_filename)
+                # Bind by BASENAME: servers and the mm-registry are keyed by the
+                # flattened filename, not the repo-relative subfolder path.
+                self.bind_multimodal_model(Path(filename).name, proj_path.name)
 
             msg = f"Successfully downloaded '{filename}'"
             if mmproj_filename:

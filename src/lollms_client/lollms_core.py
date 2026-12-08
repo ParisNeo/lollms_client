@@ -2207,7 +2207,7 @@ class LollmsClient():
         """Alias for install_model."""
         return self.install_model(model_name, modality=modality, **kwargs)
 
-    def ensure_tti(self) -> bool:
+    def ensure_tti(self, alias: Optional[str] = None) -> bool:
         """
         Ensures the TTI binding is instantiated. If None and profiles exist,
         attempts lazy mounting using the default or first available profile.
@@ -2218,19 +2218,19 @@ class LollmsClient():
         if not self.tti_model_profiles_registry:
             return False
 
-        default_alias = next(
+        target_alias = alias if (alias and alias in self.tti_model_profiles_registry) else next(
             (a for a, p in self.tti_model_profiles_registry.items() if p.is_default),
             next(iter(self.tti_model_profiles_registry))
         )
         ASCIIColors.warning(
-            f"[LollmsClient] TTI binding is None. Attempting lazy mount of '{default_alias}'..."
+            f"[LollmsClient] TTI binding is None. Attempting lazy mount of '{target_alias}'..."
         )
-        success = self.switch_tti(default_alias)
+        success = self.switch_tti(target_alias)
         if success:
-            ASCIIColors.success(f"[LollmsClient] Lazy TTI mount succeeded for '{default_alias}'.")
+            ASCIIColors.success(f"[LollmsClient] Lazy TTI mount succeeded for '{target_alias}'.")
         else:
             err = self._binding_init_errors.get("tti", "Unknown error")
-            ASCIIColors.error(f"[LollmsClient] Lazy TTI mount failed for '{default_alias}': {err}")
+            ASCIIColors.error(f"[LollmsClient] Lazy TTI mount failed for '{target_alias}': {err}")
         return success
 
     def generate_image(self, *args, **kwargs):
@@ -2247,7 +2247,7 @@ class LollmsClient():
 
     # --- 🎵 Music / Speech / Video Generation & Editing Facade (chat-mixin tags) ---
 
-    def ensure_tts(self) -> bool:
+    def ensure_tts(self, alias: Optional[str] = None) -> bool:
         """
         Ensures the TTS binding is instantiated. If None and profiles exist,
         attempts lazy mounting using the default or first available profile.
@@ -2258,22 +2258,22 @@ class LollmsClient():
         if not self.tts_model_profiles_registry:
             return False
 
-        default_alias = next(
+        target_alias = alias if (alias and alias in self.tts_model_profiles_registry) else next(
             (a for a, p in self.tts_model_profiles_registry.items() if p.is_default),
             next(iter(self.tts_model_profiles_registry))
         )
         ASCIIColors.warning(
-            f"[LollmsClient] TTS binding is None. Attempting lazy mount of '{default_alias}'..."
+            f"[LollmsClient] TTS binding is None. Attempting lazy mount of '{target_alias}'..."
         )
-        success = self.switch_tts(default_alias)
+        success = self.switch_tts(target_alias)
         if success:
-            ASCIIColors.success(f"[LollmsClient] Lazy TTS mount succeeded for '{default_alias}'.")
+            ASCIIColors.success(f"[LollmsClient] Lazy TTS mount succeeded for '{target_alias}'.")
         else:
             err = self._binding_init_errors.get("tts", "Unknown error")
-            ASCIIColors.error(f"[LollmsClient] Lazy TTS mount failed for '{default_alias}': {err}")
+            ASCIIColors.error(f"[LollmsClient] Lazy TTS mount failed for '{target_alias}': {err}")
         return success
 
-    def ensure_ttm(self) -> bool:
+    def ensure_ttm(self, alias: Optional[str] = None) -> bool:
         """
         Ensures the TTM binding is instantiated. If None and profiles exist,
         attempts lazy mounting using the default or first available profile.
@@ -2284,22 +2284,22 @@ class LollmsClient():
         if not self.ttm_model_profiles_registry:
             return False
 
-        default_alias = next(
+        target_alias = alias if (alias and alias in self.ttm_model_profiles_registry) else next(
             (a for a, p in self.ttm_model_profiles_registry.items() if p.is_default),
             next(iter(self.ttm_model_profiles_registry))
         )
         ASCIIColors.warning(
-            f"[LollmsClient] TTM binding is None. Attempting lazy mount of '{default_alias}'..."
+            f"[LollmsClient] TTM binding is None. Attempting lazy mount of '{target_alias}'..."
         )
-        success = self.switch_ttm(default_alias)
+        success = self.switch_ttm(target_alias)
         if success:
-            ASCIIColors.success(f"[LollmsClient] Lazy TTM mount succeeded for '{default_alias}'.")
+            ASCIIColors.success(f"[LollmsClient] Lazy TTM mount succeeded for '{target_alias}'.")
         else:
             err = self._binding_init_errors.get("ttm", "Unknown error")
-            ASCIIColors.error(f"[LollmsClient] Lazy TTM mount failed for '{default_alias}': {err}")
+            ASCIIColors.error(f"[LollmsClient] Lazy TTM mount failed for '{target_alias}': {err}")
         return success
 
-    def ensure_ttv(self) -> bool:
+    def ensure_ttv(self, alias: Optional[str] = None) -> bool:
         """
         Ensures the TTV binding is instantiated. If None and profiles exist,
         attempts lazy mounting using the default or first available profile.
@@ -2310,20 +2310,91 @@ class LollmsClient():
         if not self.ttv_model_profiles_registry:
             return False
 
-        default_alias = next(
+        target_alias = alias if (alias and alias in self.ttv_model_profiles_registry) else next(
             (a for a, p in self.ttv_model_profiles_registry.items() if p.is_default),
             next(iter(self.ttv_model_profiles_registry))
         )
         ASCIIColors.warning(
-            f"[LollmsClient] TTV binding is None. Attempting lazy mount of '{default_alias}'..."
+            f"[LollmsClient] TTV binding is None. Attempting lazy mount of '{target_alias}'..."
         )
-        success = self.switch_ttv(default_alias)
+        success = self.switch_ttv(target_alias)
         if success:
-            ASCIIColors.success(f"[LollmsClient] Lazy TTV mount succeeded for '{default_alias}'.")
+            ASCIIColors.success(f"[LollmsClient] Lazy TTV mount succeeded for '{target_alias}'.")
         else:
             err = self._binding_init_errors.get("ttv", "Unknown error")
-            ASCIIColors.error(f"[LollmsClient] Lazy TTV mount failed for '{default_alias}': {err}")
+            ASCIIColors.error(f"[LollmsClient] Lazy TTV mount failed for '{target_alias}': {err}")
         return success
+
+    def _ensure_modality_binding(self, modality: str, alias: Optional[str] = None) -> bool:
+        """Generic alias-aware lazy mount for a modality binding.
+
+        Shared implementation for the per-modality ``ensure_*`` helpers so every
+        modality (including STT/RAG/CONNECTION/TOOLS) resolves consistently and
+        honours an explicit profile alias instead of always mounting the default.
+        """
+        attr = modality.lower()
+        registry = getattr(self, f"{attr}_model_profiles_registry", {})
+        current = getattr(self, attr, None)
+        if current is not None:
+            return True
+        if not registry:
+            return False
+
+        target_alias = alias if (alias and alias in registry) else next(
+            (a for a, p in registry.items() if p.is_default),
+            next(iter(registry)),
+        )
+        ASCIIColors.warning(
+            f"[LollmsClient] {modality.upper()} binding is None. "
+            f"Attempting lazy mount of '{target_alias}'..."
+        )
+        # The LLM switch method is named ``switch_model`` (not ``switch_llm``).
+        switch_name = "switch_model" if attr == "llm" else f"switch_{attr}"
+        switch_fn = getattr(self, switch_name, None)
+        if not callable(switch_fn):
+            return False
+        success = switch_fn(target_alias)
+        if success:
+            ASCIIColors.success(
+                f"[LollmsClient] Lazy {modality.upper()} mount succeeded for '{target_alias}'."
+            )
+        else:
+            err = self._binding_init_errors.get(attr, "Unknown error")
+            ASCIIColors.error(
+                f"[LollmsClient] Lazy {modality.upper()} mount failed for '{target_alias}': {err}"
+            )
+        return success
+
+    def ensure_stt(self, alias: Optional[str] = None) -> bool:
+        """Ensure the STT binding is instantiated, mounting it lazily if needed."""
+        return self._ensure_modality_binding("stt", alias)
+
+    def ensure_rag(self, alias: Optional[str] = None) -> bool:
+        """Ensure the RAG binding is instantiated, mounting it lazily if needed."""
+        return self._ensure_modality_binding("rag", alias)
+
+    def ensure_connection(self, alias: Optional[str] = None) -> bool:
+        """Ensure the CONNECTION binding is instantiated, mounting it lazily if needed."""
+        return self._ensure_modality_binding("connection", alias)
+
+    def ensure_tools(self, alias: Optional[str] = None) -> bool:
+        """Ensure the TOOLS binding is instantiated, mounting it lazily if needed."""
+        return self._ensure_modality_binding("tools", alias)
+
+    def get_modality_binding(self, modality: str, alias: Optional[str] = None):
+        """Return a mounted binding instance for *modality*, mounting on demand.
+
+        Decorrelated accessor: never read ``self.<modality>`` directly when the
+        binding may be lazily loaded — use this instead.
+        """
+        attr = modality.lower()
+        ensure_fn = getattr(self, f"ensure_{attr}", None)
+        if callable(ensure_fn):
+            try:
+                ensure_fn(alias)
+            except TypeError:
+                ensure_fn()
+        return getattr(self, attr, None)
 
     def generate_music(self, *args, **kwargs):
         self._cooperative_unload_except("ttm")

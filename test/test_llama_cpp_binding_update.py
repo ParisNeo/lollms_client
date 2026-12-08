@@ -196,6 +196,151 @@ class TestLazyMountAccessor:
         assert hasattr(client.llm, "update")
 
 
+class TestSubfolderGgufDownloads:
+    """Repos that publish quants in subfolders (e.g. unsloth/Qwen*-GGUF) must
+    still be listable, loadable and vision-bindable after download.
+
+    ``hf_hub_download`` mirrors the repo layout, so files land under
+    ``models_dir/<subfolder>/``; we flatten them to the root and make listings
+    recurse, because llama.cpp keys everything on the basename.
+    """
+
+    def _make_binding(self, tmp_path):
+        from lollms_client.llm_bindings.llama_cpp_server import LlamaCppServerBinding
+
+        # Build without triggering binary install / network.
+        b = object.__new__(LlamaCppServerBinding)
+        b.models_dir = tmp_path
+        b.servers_dir = tmp_path / "servers"
+        b.servers_dir.mkdir(parents=True, exist_ok=True)
+        b.multimodal = True
+        # Isolate the recursive-glob behaviour under test from the multimodal
+        # registry machinery, which needs the fully-constructed binding.
+        b._load_mm_registry = lambda: {}
+        b._find_mmproj = lambda _p: None
+        return b
+
+    def test_flatten_moves_subfolder_file_to_root(self, tmp_path):
+        sub = tmp_path / "UD-Q8_K_XL"
+        sub.mkdir()
+        f = sub / "Qwen-00001-of-00002.gguf"
+        f.write_bytes(b"x")
+        b = self._make_binding(tmp_path)
+
+        out = b._flatten_into_models_dir(f)
+
+        assert out == tmp_path / "Qwen-00001-of-00002.gguf"
+        assert out.exists()
+        assert not f.exists()
+        # The now-empty subfolder is pruned.
+        assert not sub.exists()
+
+    def test_flatten_is_idempotent_when_already_at_root(self, tmp_path):
+        f = tmp_path / "model.gguf"
+        f.write_bytes(b"x")
+        b = self._make_binding(tmp_path)
+        out = b._flatten_into_models_dir(f)
+        assert out == f
+        assert out.exists()
+
+    def test_list_models_finds_subfolder_models(self, tmp_path):
+        # Simulate a model that was NOT flattened (legacy / manual placement).
+        sub = tmp_path / "Q4_K_M"
+        sub.mkdir()
+        (sub / "model-00001-of-00002.gguf").write_bytes(b"x")
+        (sub / "model-00002-of-00002.gguf").write_bytes(b"x")
+        b = self._make_binding(tmp_path)
+
+        names = {m["model_name"] for m in b.list_models()}
+        # Only the first shard is listed, with its relative subfolder path.
+        assert "Q4_K_M/model-00001-of-00002.gguf" in names
+        assert "Q4_K_M/model-00002-of-00002.gguf" not in names
+
+
+class TestModalityLazyMountUniformity:
+    """All command-bearing modalities must expose alias-aware lazy mounting.
+
+    The 'update'-style bug (dispatching a command against a lightly-mounted
+    binding) applies to every modality that declares ``commands:``. Every
+    modality must therefore expose an alias-aware ``ensure_<modality>`` and a
+    generic ``get_modality_binding`` accessor.
+    """
+
+    # The LLM switch method is named ``switch_model``; all others are switch_<mod>.
+    _SWITCH_NAME = {
+        "llm": "switch_model",
+        "tti": "switch_tti",
+        "tts": "switch_tts",
+        "stt": "switch_stt",
+        "ttv": "switch_ttv",
+        "ttm": "switch_ttm",
+        "rag": "switch_rag",
+        "connection": "switch_connection",
+        "tools": "switch_tools",
+    }
+
+    def test_all_modalities_expose_ensure_and_switch(self):
+        from lollms_client.lollms_core import LollmsClient
+
+        for modality, switch_name in self._SWITCH_NAME.items():
+            assert hasattr(LollmsClient, f"ensure_{modality}"), modality
+            assert hasattr(LollmsClient, switch_name), switch_name
+
+    def test_get_modality_binding_exists(self):
+        from lollms_client.lollms_core import LollmsClient
+
+        assert hasattr(LollmsClient, "get_modality_binding")
+
+    def test_ensure_stt_mounts_specific_alias(self):
+        from lollms_client.lollms_core import (
+            LollmsClient,
+            LollmsModelProfile,
+            LollmsBindingProfile,
+        )
+
+        class _FakeBinding:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class _FakeManager:
+            def __init__(self):
+                self.available_bindings = {"whisper": _FakeBinding}
+
+            def create_binding(self, binding_name, **kwargs):
+                return self.available_bindings[binding_name](**kwargs)
+
+        client = object.__new__(LollmsClient)
+        client.stt = None
+        client.stts = {}
+        client.stt_binding_manager = _FakeManager()
+        client.stt_binding_profiles_registry = {
+            "whisper": LollmsBindingProfile(
+                name="whisper", binding_name="whisper", binding_config={}
+            )
+        }
+        client.stt_model_profiles_registry = {
+            "default_stt": LollmsModelProfile(
+                name="default_stt", binding_profile_name="whisper", model_name=None, is_default=True
+            ),
+            "other_stt": LollmsModelProfile(
+                name="other_stt", binding_profile_name="whisper", model_name=None
+            ),
+        }
+        client._binding_init_errors = {}
+        client._active_stt_alias = None
+        client.debug = False
+        client.system_dir = None
+        client.ai_name = "ai"
+        client.user_name = "user"
+
+        assert client.stt is None
+        ok = client.ensure_stt("other_stt")
+        assert ok is True
+        assert client.stt is not None
+        # The explicitly requested alias must have been the one mounted.
+        assert client._active_stt_alias == "other_stt"
+
+
 class TestConstructionResilience:
     def test_construction_survives_failed_auto_install(self, monkeypatch, tmp_path):
         """A missing/uninstallable binary must not abort construction.
