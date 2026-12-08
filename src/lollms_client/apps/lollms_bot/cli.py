@@ -379,10 +379,13 @@ def main() -> int:
         return 0
 
     from lollms_client.apps.lollms_bot.daemon import BotDaemon
+    print("[LOLLMS_DEBUG] cli.main: constructing BotDaemon...", flush=True)
     daemon = BotDaemon(config)
+    print("[LOLLMS_DEBUG] cli.main: BotDaemon constructed, entering asyncio.run(start())...", flush=True)
 
     try:
         asyncio.run(daemon.start())
+        print("[LOLLMS_DEBUG] cli.main: asyncio.run(start()) returned", flush=True)
     except KeyboardInterrupt:
         ASCIIColors.yellow("\n🛑 Bot stopped by user.")
         return 0

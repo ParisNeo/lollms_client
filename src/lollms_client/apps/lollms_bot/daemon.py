@@ -300,18 +300,26 @@ class BotDaemon:
     """
 
     def __init__(self, config: BotConfig):
+        import sys as _sys
+        print("[LOLLMS_DEBUG] BotDaemon.__init__: begin", flush=True)
         self.config = config
+        print("[LOLLMS_DEBUG] BotDaemon.__init__: building client...", flush=True)
         self.client = _build_client()
+        print(f"[LOLLMS_DEBUG] BotDaemon.__init__: client={self.client!r}", flush=True)
         self.persona_registry = _scan_personas(config)
+        print(f"[LOLLMS_DEBUG] BotDaemon.__init__: personas={list(self.persona_registry)}", flush=True)
         startup_persona = (config.config.get("personality", {}) or {}).get("persona_name")
+        print(f"[LOLLMS_DEBUG] BotDaemon.__init__: building personality (persona={startup_persona})...", flush=True)
         self.personality: Optional["LollmsPersonality"] = build_personality(
             self.client, config, persona_name=startup_persona
         )
+        print(f"[LOLLMS_DEBUG] BotDaemon.__init__: personality={self.personality!r}", flush=True)
         self.personality_factory = (
             lambda name: build_personality(self.client, self.config, persona_name=name)
             if self.client is not None
             else None
         )
+        print("[LOLLMS_DEBUG] BotDaemon.__init__: done", flush=True)
 
     def _persist_persona(self, name: str) -> None:
         personality_cfg = self.config.config.setdefault("personality", {})
@@ -322,7 +330,9 @@ class BotDaemon:
             ASCIIColors.warning(f"Could not persist the persona selection: {e}")
 
     async def start(self):
+        print("[LOLLMS_DEBUG] BotDaemon.start(): entered", flush=True)
         ASCIIColors.info("🚀 Starting Lollms-Bot Daemon...")
+        print("[LOLLMS_DEBUG] BotDaemon.start(): banner printed", flush=True)
 
         if self.client is None:
             ASCIIColors.red("No LLM client available. The bot cannot respond.")
@@ -345,7 +355,9 @@ class BotDaemon:
                 f"({', '.join(sorted(self.persona_registry))})."
             )
 
+        print(f"[LOLLMS_DEBUG] BotDaemon.start(): resolving bindings...", flush=True)
         bindings = _active_connection_bindings(self.client)
+        print(f"[LOLLMS_DEBUG] BotDaemon.start(): bindings={[type(b).__name__ for b in bindings]}", flush=True)
         if not bindings:
             ASCIIColors.yellow(
                 "No connection bindings configured. Add one in the wizard:\n"
@@ -353,6 +365,7 @@ class BotDaemon:
             )
             return
 
+        print("[LOLLMS_DEBUG] BotDaemon.start(): attaching personality to bindings...", flush=True)
         _attach_personality(
             bindings,
             self.personality,
@@ -360,4 +373,6 @@ class BotDaemon:
             persona_registry=self.persona_registry,
             on_persona_selected=self._persist_persona,
         )
+        print("[LOLLMS_DEBUG] BotDaemon.start(): calling _start_connections (this may await forever for a daemon)...", flush=True)
         await _start_connections(bindings)
+        print("[LOLLMS_DEBUG] BotDaemon.start(): _start_connections returned", flush=True)

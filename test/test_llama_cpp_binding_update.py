@@ -117,6 +117,36 @@ class TestRuntimePacks:
         assert lcs._collect_runtime_pack_urls(_assets(), "Linux") == []
 
 
+class TestConstructionResilience:
+    def test_construction_survives_failed_auto_install(self, monkeypatch, tmp_path):
+        """A missing/uninstallable binary must not abort construction.
+
+        Regression: a failed auto-install used to raise inside ``__init__``,
+        leaving ``LollmsClient.llm`` set to ``None``. The admin API then saw
+        ``hasattr(service, "update") is False`` and reported
+        "Command 'update' not supported by binding 'llama_cpp_server'".
+        """
+        monkeypatch.setattr(
+            lcs.LlamaCppServerBinding,
+            "install_llama_cpp",
+            lambda self, force=False: {"status": False, "message": "simulated offline"},
+            raising=True,
+        )
+        monkeypatch.setattr(
+            lcs.LlamaCppServerBinding,
+            "resolve_system_path",
+            lambda self, p: tmp_path / Path(p).name,
+            raising=True,
+        )
+
+        binding = lcs.LlamaCppServerBinding(model_name=None)
+
+        assert binding is not None
+        assert hasattr(binding, "update")
+        assert hasattr(binding, "update_binaries")
+        assert binding._last_error == "simulated offline"
+
+
 class TestUpdateCommandContract:
     def test_described_command_has_matching_method(self):
         """The 'update' command declared in description.yaml must be callable."""

@@ -1753,7 +1753,14 @@ def create_shell_personality(
         enable_model_switching=False,
         enable_skill_creation=False,
         enable_skill_loading=False,
-        enable_workspace_tools=False,
+        # Workspace tools (tool_write_file / read_file / list_files / find_files
+        # / grep_*) are ENABLED. Without them the shell agent had no way to write
+        # a file except `python -c "open(...).write(...)"` inside a cmd string,
+        # where quoting mangles the payload and a failed append is silent — so
+        # it re-read the file, saw an unchanged line count, and retried the same
+        # command 8+ times. `personality.workspace_path` is seeded just below, so
+        # the `_resolved_workspace` precondition for these tools is satisfied.
+        enable_workspace_tools=True,
         allow_computer_use=False,
         skills_mode="off",
         enable_image_generation=False,
@@ -2115,6 +2122,12 @@ class ShellStreamRenderer:
         # richer one carrying the command) replaces it instead of stacking a
         # phantom "→ working" line above the real one.
         self._pending_start = ""
+        # Heartbeat probes counted since the last real output. Drawn as one
+        # dim line instead of one `→ running …` line per probe.
+        self._noop_pending = 0
+        # True while the call in flight is such a probe, so its TOOL_END is
+        # silent (TOOL_END carries no `parameters`, so it cannot re-check).
+        self._in_noop_call = False
 
     # ── output primitives ────────────────────────────────────────────────
 
@@ -2140,7 +2153,7 @@ class ShellStreamRenderer:
         self._stop_status()
         _write_stdout(text + end)
 
-    def _flush_start(self) -> None:
+    def _flush_start(self, tally_only: bool = False) -> None:
         """Prints the deferred tool-call line, once, then clears it.
 
         The upstream announces a tool call twice in a row (a bare event, then
@@ -2148,7 +2161,18 @@ class ShellStreamRenderer:
         label back means the richer announcement overwrites the poorer one, so
         exactly one `→ running ...` line is drawn per call instead of a phantom
         `→ working` stacked above the real one.
+
+        `tally_only` reports the accumulated probe count without drawing a
+        pending start line (used at end of turn).
         """
+        # Real work is starting: report the probes that preceded it as a single
+        # tallied line, so the user sees "3 checks" instead of three no-ops.
+        if self._noop_pending:
+            count, self._noop_pending = self._noop_pending, 0
+            noun = "check" if count == 1 else "checks"
+            self._write(f"  · {count} liveliness {noun} (no-op)")
+        if tally_only:
+            return
         label, self._pending_start = self._pending_start, ""
         if not label:
             return
@@ -2181,6 +2205,7 @@ class ShellStreamRenderer:
                 params.get("path")
                 or params.get("file_path")
                 or params.get("filename")
+                or params.get("file_name")
                 or params.get("target_file")
             )
             if not path:
@@ -2197,6 +2222,29 @@ class ShellStreamRenderer:
         if path:
             return f"working on {path}"
         return "working"
+
+    #: Commands that do nothing but prove the shell is alive. The model emits
+    #: these as heartbeats between real steps (`print('ready')`, `echo ok`), and
+    #: drawing each one as a full `→ running …` line made a 4-step task look
+    #: like a dozen commands. They are collapsed into a single dim tally.
+    _NOOP_PATTERNS = (
+        re.compile(r"""^python(?:3)?\s+-c\s+["']\s*print\s*\(\s*["'](?:ready|ok|noop|done|hi|hello|test|yes|okay)["']\s*\)\s*["']\s*$""", re.I),
+        re.compile(r"""^python(?:3)?\s+-c\s+["']\s*pass\s*["']\s*$""", re.I),
+        re.compile(r"^echo(\s+(ok|ready|done|noop|hi|hello|test|yes))?\s*$", re.I),
+        re.compile(r"^(true|:)\s*$", re.I),
+        re.compile(r"^rem(\s.*)?$", re.I),
+    )
+
+    @classmethod
+    def _is_noop_command(cls, params: Any) -> bool:
+        """True for heartbeat commands that carry no real work."""
+        if not isinstance(params, dict):
+            return False
+        command = params.get("command")
+        if not isinstance(command, str):
+            return False
+        squeezed = " ".join(command.split())
+        return any(p.match(squeezed) for p in cls._NOOP_PATTERNS)
 
     def _result_summary(self, success: bool, output: str, error: str) -> str:
         """One-line digest of a tool result; the body stays with the agent.
@@ -2238,9 +2286,21 @@ class ShellStreamRenderer:
             return
 
         if self._is(msg_type, MSG_TYPE.MSG_TYPE_TOOL_START):
+            params = meta.get("parameters", {}) or {}
+            # Heartbeat probes (`print('ready')`, `echo ok`) are not work; they
+            # are the model proving the shell is alive between real steps. They
+            # are tallied and drawn once, instead of one `→ running …` line each.
+            # The flag is remembered so the matching TOOL_END stays silent too —
+            # TOOL_END carries no `parameters`, so its command cannot be
+            # re-inspected; only state can tell a probe's result from a real one.
+            if self._is_noop_command(params):
+                self._noop_pending += 1
+                self._in_noop_call = True
+                return
+            self._in_noop_call = False
             label = self._activity_label(
                 meta.get("tool_name") or "",
-                meta.get("parameters", {}) or {},
+                params,
                 title=meta.get("title") or "",
             )
             # Deferred: hold the label instead of printing it. The upstream
@@ -2252,7 +2312,11 @@ class ShellStreamRenderer:
                 self._pending_start = label
             return
 
-        elif self._is(msg_type, MSG_TYPE.MSG_TYPE_TOOL_END):
+        if self._is(msg_type, MSG_TYPE.MSG_TYPE_TOOL_END):
+            if self._in_noop_call:
+                # The probe's own result is silent; it is already tallied.
+                self._in_noop_call = False
+                return
             self._flush_start()
             self._write(
                 "  "
@@ -2262,9 +2326,12 @@ class ShellStreamRenderer:
                     meta.get("error") or "",
                 )
             )
+            return
 
-        elif self._is(msg_type, MSG_TYPE.MSG_TYPE_INFO):
+        if self._is(msg_type, MSG_TYPE.MSG_TYPE_INFO):
             if meta.get("done_intercepted"):
+                # Report probes still pending at turn end, then close.
+                self._flush_start(tally_only=True)
                 self._write("  ✅ Done")
 
     def __call__(self, chunk: str, msg_type: Any = None, meta: dict | None = None) -> bool:

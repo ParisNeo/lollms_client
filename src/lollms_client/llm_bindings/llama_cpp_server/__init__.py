@@ -531,14 +531,21 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             self._start_watchdog()
 
         # ── Auto-install llama.cpp if missing ────────────────────────────────
+        # A missing/uninstallable binary must NOT abort construction: doing so
+        # makes the binding instance None, which in turn makes every binding
+        # command (including 'update') unreachable through the admin API
+        # ("Command 'update' not supported"). We degrade gracefully and let the
+        # caller invoke install_llama_cpp()/update() to recover.
         if not self._get_server_executable().exists():
             ASCIIColors.warning("llama.cpp binary not found. Attempting auto-install …")
             install_result = self.install_llama_cpp()
             if not install_result.get("status", False):
-                raise RuntimeError(
-                    f"Failed to initialize LLM engine: {install_result.get('message', 'Unknown error')}. "
-                    f"The llama.cpp binary could not be installed. Please check your network connection "
-                    f"and ensure you have write permissions to: {self.bin_dir}"
+                self._last_error = install_result.get("message", "Unknown error")
+                ASCIIColors.error(
+                    f"llama.cpp binary is unavailable: {self._last_error}. "
+                    f"The binding is usable for maintenance commands such as "
+                    f"'update'; run it once the issue is resolved. Target "
+                    f"directory: {self.bin_dir}"
                 )
 
         # ── Vision capability detection ──────────────────────────────────────
@@ -732,10 +739,22 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             )
             resp.raise_for_status()
             assets = resp.json().get("assets", [])
-            if not assets:
-                # Newer llama.cpp tags can be source-only; fall back to the
-                # latest release that actually ships runtime bundles.
-                assets = self._fetch_latest_build_assets()
+            # Newer llama.cpp tags can be source-only (only ``nightly-tag.txt``)
+            # or ship archives without a runtime bundle. Fall back to the most
+            # recent release that actually contains a ``bin-*`` runtime archive.
+            has_runtime_bundle = any(
+                "bin-" in a.get("name", "").lower()
+                and a.get("name", "").lower().endswith((".zip", ".tar.gz"))
+                for a in assets
+            )
+            if not has_runtime_bundle:
+                ASCIIColors.info(
+                    "Latest llama.cpp release has no runtime bundle; "
+                    "searching recent releases …"
+                )
+                fallback = self._fetch_latest_build_assets()
+                if fallback:
+                    assets = fallback
 
             staging_dir.mkdir(parents=True, exist_ok=True)
             self._install_into(staging_dir, assets)
