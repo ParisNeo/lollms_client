@@ -48,6 +48,11 @@ from typing import Any, Callable, Optional, Tuple
 
 _log = logging.getLogger(__name__)
 
+# Privilege elevation is delegated to the dedicated, credential-isolating module.
+# Imported lazily inside the elevation tools so a broken/missing module degrades
+# to a clear "elevation unavailable" answer instead of breaking the whole tool.
+_PRIVILEGE_SYS_ATTR = "_lollms_shell_privilege_vault"
+
 # ── CONSTANTS ──────────────────────────────────────────────────────────────
 
 _CANONICAL_MODULE = "lollms_client.apps.lollms_shell.tools.shell_session"
@@ -683,6 +688,244 @@ def _current_cwd(session: Any) -> str:
         return "?"
 
 
+# ── PRIVILEGE ELEVATION ────────────────────────────────────────────────────
+#
+# The agent can ask for an elevated command. It NEVER receives, holds, or sees a
+# password: the CLI prompts the human directly (hidden input / secure desktop),
+# stores the unlocked channel in a process-global vault, and this tool just
+# asks the vault to run. Every result is run through `redact_secrets` before it
+# is returned, and the elevation request itself is ALWAYS surfaced to the user.
+
+def _privilege_vault() -> Any:
+    """Returns the process-global privilege vault, or None when unavailable."""
+    try:
+        import importlib
+        mod = importlib.import_module(
+            "lollms_client.apps.lollms_shell.privileged"
+        )
+        vault = getattr(sys, _PRIVILEGE_SYS_ATTR, None)
+        if vault is not None:
+            return vault
+        getter = getattr(mod, "get_vault", None)
+        return getter() if callable(getter) else None
+    except Exception:
+        return None
+
+
+def _redact(text: str) -> str:
+    """Scrubs credential-shaped content without importing the vault eagerly."""
+    try:
+        import importlib
+        mod = importlib.import_module(
+            "lollms_client.apps.lollms_shell.privileged"
+        )
+        return mod.redact_secrets(text)
+    except Exception:
+        return text
+
+
+def tool_shell_privileged_status() -> dict:
+    """Reports whether elevated execution is available / currently unlocked.
+
+    Call this BEFORE asking for an elevated run so you know whether the user
+    will be prompted for a password (or an OS admin consent dialog) and whether
+    an earlier unlock is still valid. This tool never prompts and never runs a
+    command.
+    """
+    vault = _privilege_vault()
+    if vault is None:
+        return {
+            "available": False,
+            "unlocked": False,
+            "seconds_remaining": 0,
+            "advice": (
+                "Privilege elevation is not wired in this session. Tell the "
+                "user to restart lollms-shell; do not claim you can elevate."
+            ),
+        }
+    try:
+        available = bool(vault.is_available())
+        unlocked = bool(vault.is_unlocked())
+        remaining = float(vault.seconds_remaining())
+    except Exception as exc:  # pragma: no cover — vault is defensive
+        return {
+            "available": False,
+            "unlocked": False,
+            "seconds_remaining": 0,
+            "advice": f"Elevation status check failed: {exc}",
+        }
+
+    if not available:
+        advice = (
+            "Elevation is impossible on this system (no sudo/UAC). Run "
+            "lollms-shell from an administrator/root terminal instead."
+        )
+    elif unlocked:
+        advice = (
+            f"Elevation is UNLOCKED for ~{int(remaining)}s. Call "
+            "`tool_shell_privileged_execute` directly — no new prompt."
+        )
+    else:
+        advice = (
+            "Elevation is available but LOCKED. Calling "
+            "`tool_shell_privileged_execute` will prompt the USER to authorize "
+            "(hidden password / OS consent dialog). You will never see the "
+            "password."
+        )
+    return {
+        "available": available,
+        "unlocked": unlocked,
+        "seconds_remaining": int(remaining),
+        "advice": advice,
+    }
+
+
+def tool_shell_privileged_execute(
+    command: str,
+    explanation: Optional[str] = None,
+    timeout_seconds: int = _DEFAULT_COMMAND_TIMEOUT_SECONDS,
+) -> dict:
+    """Runs ONE command with administrator/root rights, without seeing secrets.
+
+    Use this ONLY when a normal `tool_shell_session_execute` failed because the
+    operation needs elevation (the failure carried a `diagnosis` mentioning
+    "needs higher privileges" / "permission denied" / "access is denied"),
+    or when the task is inherently administrative (install a service, edit a
+    protected file, write outside the user's home, manage drivers).
+
+    The human is ALWAYS asked to authorize: the permission prompt/OS dialog is
+    shown to the USER, never to you. The password (if any) is typed by the USER
+    into a hidden prompt and is never placed in your context, a log, or the
+    result. The elevated channel stays unlocked for a short window so a
+    multi-step admin task does not prompt on every call.
+
+    Args:
+        command: The exact command to run elevated. Same shell conventions as
+            `tool_shell_session_execute`.
+        explanation: One-line, human-readable reason for the elevated run.
+            Shown to the user in the authorization prompt.
+        timeout_seconds: Safety timeout; default 120, hard-capped at 600.
+
+    Returns:
+        dict with `success`, `output`, `exit_code`, `cwd`, and `elevated`
+        (bool). On refusal/timeout it returns a model-safe explanation.
+    """
+    if not command or not str(command).strip():
+        return {
+            "success": False,
+            "elevated": False,
+            "output": "Empty command — nothing to execute.",
+            "exit_code": 1,
+            "cwd": "?",
+        }
+
+    vault = _privilege_vault()
+    if vault is None:
+        return {
+            "success": False,
+            "elevated": False,
+            "output": (
+                "Privilege elevation is not available in this session. Do not "
+                "retry; tell the user to restart lollms-shell, or run the "
+                "command from an administrator/root terminal themselves."
+            ),
+            "exit_code": 1,
+            "cwd": _current_cwd(_resolve_session()),
+        }
+
+    # Doctrinal gate: elevated commands ALWAYS require explicit human approval,
+    # even when the channel is unlocked and even in `full_access`. The handler
+    # is what actually obtains the password / triggers the OS consent dialog.
+    handler = _resolve_confirm_handler()
+    if handler is None:
+        return {
+            "success": False,
+            "elevated": False,
+            "output": (
+                "No authorization handler is wired, so an elevated command "
+                "cannot be safely approved. Refusing. Restart lollms-shell "
+                "(the interactive REPL wires the handler)."
+            ),
+            "exit_code": 1,
+            "cwd": _current_cwd(_resolve_session()),
+        }
+    request = {
+        "elevated": True,
+        "command": command,
+        "explanation": (explanation or "").strip(),
+        "unlocked": bool(vault.is_unlocked()),
+    }
+    try:
+        decision, feedback = handler(request)
+    except Exception as exc:  # pragma: no cover — defensive only
+        _log.warning("[shell_session] elevation handler raised: %s", exc)
+        return {
+            "success": False,
+            "elevated": False,
+            "output": f"Authorization handler failed: {exc}",
+            "exit_code": 1,
+            "cwd": _current_cwd(_resolve_session()),
+        }
+    if str(decision).lower() not in ("allow", "always"):
+        return {
+            "success": False,
+            "elevated": False,
+            "output": (
+                "Elevated command NOT run — the user declined or elevation "
+                "could not be unlocked.\n"
+                f"Detail: {_redact(str(feedback or 'Declined by user.'))}\n"
+                "Do not retry the same command; ask the user how they want to "
+                "proceed."
+            ),
+            "exit_code": 1,
+            "cwd": _current_cwd(_resolve_session()),
+        }
+
+    try:
+        bounded_timeout = max(1.0, min(float(timeout_seconds), _MAX_COMMAND_TIMEOUT_SECONDS))
+    except (TypeError, ValueError):
+        bounded_timeout = _DEFAULT_COMMAND_TIMEOUT_SECONDS
+
+    result = vault.run(command, timeout=bounded_timeout)
+    if result is None:
+        return {
+            "success": False,
+            "elevated": False,
+            "output": (
+                "The elevated channel was locked or expired before the command "
+                "ran. Call `tool_shell_privileged_execute` again to re-authorize."
+            ),
+            "exit_code": 1,
+            "cwd": _current_cwd(_resolve_session()),
+        }
+
+    output, code = result
+    code_int = int(code)
+    session = vault.get_session()
+    elevated_cwd = "?"
+    if session is not None:
+        try:
+            elevated_cwd = str(session.cwd())
+        except Exception:
+            elevated_cwd = "?"
+
+    payload: dict = {
+        "success": code_int == 0,
+        "elevated": True,
+        "output": _redact(output),
+        "exit_code": code_int,
+        "cwd": elevated_cwd,
+        "seconds_remaining": int(vault.seconds_remaining()),
+    }
+    if code_int != 0:
+        payload["hint"] = (
+            "The elevated command failed even with admin/root rights. Read the "
+            "FIRST error line and explain it to the user in plain language; do "
+            "not blindly retry."
+        )
+    return payload
+
+
 # ── LCP LOADER ENTRY POINT ─────────────────────────────────────────────────
 
 def init_tools_library(config: Optional[dict] = None) -> dict:
@@ -692,6 +935,69 @@ def init_tools_library(config: Optional[dict] = None) -> dict:
     ``tools_bindings/lcp/default_tools/*`` so the LCP loader and the LLM
     binding both consume it without shims.
     """
+    tools: dict = _build_core_tools()
+    tools.update(_build_privilege_tools())
+    return tools
+
+
+def _build_privilege_tools() -> dict:
+    """Elevated-execution tool surface (kept separate for readability)."""
+    return {
+        "tool_shell_privileged_status": {
+            "description": (
+                "Reports whether administrator/root execution is available and "
+                "whether an earlier unlock is still active. Call this before "
+                "asking for an elevated run. Never prompts and never executes."
+            ),
+            "function": tool_shell_privileged_status,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+        "tool_shell_privileged_execute": {
+            "description": (
+                "Runs ONE command with administrator/root rights when a normal "
+                "command failed due to insufficient privileges. The USER is "
+                "always prompted to authorize (hidden password prompt or OS "
+                "admin consent dialog) — you never see or handle the password. "
+                "Use `tool_shell_privileged_status` first to check availability."
+            ),
+            "function": tool_shell_privileged_execute,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": (
+                            "The exact command to run elevated; same shell "
+                            "conventions as tool_shell_session_execute."
+                        ),
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": (
+                            "One-line, human-readable reason for the elevated "
+                            "run. Shown to the user in the authorization prompt."
+                        ),
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": (
+                            "Safety timeout in seconds. Default 120, hard-capped "
+                            "at 600."
+                        ),
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    }
+
+
+def _build_core_tools() -> dict:
+    """The four always-on persistent-shell tools."""
     return {
         "tool_shell_session_execute": {
             "description": (
@@ -802,6 +1108,8 @@ __all__ = [
     "attach_session",
     "init_tools_library",
     "tool_shell_common_tasks",
+    "tool_shell_privileged_execute",
+    "tool_shell_privileged_status",
     "tool_shell_safety_check",
     "tool_shell_session_execute",
     "tool_shell_which",

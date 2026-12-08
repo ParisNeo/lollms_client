@@ -117,6 +117,85 @@ class TestRuntimePacks:
         assert lcs._collect_runtime_pack_urls(_assets(), "Linux") == []
 
 
+class TestLazyMountAccessor:
+    """Regression: LLM bindings are lazily loaded; 'update' must be reachable.
+
+    ``LollmsClient.llm`` is ``None`` until the active/default model profile is
+    mounted. Administrative command dispatch must not read ``lc.llm`` directly;
+    it must go through ``get_llm_binding()`` which mounts lazily. Otherwise the
+    command lookup ``hasattr(lc.llm, "update")`` fails on a perfectly valid
+    binding and reports "Command 'update' not supported".
+    """
+
+    @staticmethod
+    def _client_with_lazy_binding():
+        from lollms_client.lollms_core import (
+            LollmsClient,
+            LollmsModelProfile,
+            LollmsBindingProfile,
+        )
+
+        class _FakeBinding:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def update(self):
+                return {"status": True, "message": "ok"}
+
+            def is_local(self):
+                return False
+
+        class _FakeManager:
+            def __init__(self):
+                self.available_bindings = {"llama_cpp_server": _FakeBinding}
+
+            def create_binding(self, binding_name, **kwargs):
+                return self.available_bindings[binding_name](**kwargs)
+
+        client = object.__new__(LollmsClient)
+        client.llm = None
+        client.llms = {}
+        client.llm_binding_manager = _FakeManager()
+        client.llm_binding_profiles_registry = {
+            "llama_cpp": LollmsBindingProfile(
+                name="llama_cpp",
+                binding_name="llama_cpp_server",
+                binding_config={},
+            )
+        }
+        client.llm_model_profiles_registry = {
+            "local_llama": LollmsModelProfile(
+                name="local_llama",
+                binding_profile_name="llama_cpp",
+                model_name=None,
+            )
+        }
+        client._binding_init_errors = {}
+        client._active_llm_alias = None
+        client._ctx_size_cache = {}
+        client.debug = False
+        client.system_dir = None
+        client.ai_name = "ai"
+        client.user_name = "user"
+        return client
+
+    def test_get_llm_binding_mounts_lazy_binding(self):
+        client = self._client_with_lazy_binding()
+        assert client.llm is None
+
+        binding = client.get_llm_binding()
+
+        assert binding is not None
+        assert hasattr(binding, "update")
+        assert client.llm is not None
+
+    def test_ensure_llm_returns_true_after_mount(self):
+        client = self._client_with_lazy_binding()
+        assert client.ensure_llm() is True
+        assert client.llm is not None
+        assert hasattr(client.llm, "update")
+
+
 class TestConstructionResilience:
     def test_construction_survives_failed_auto_install(self, monkeypatch, tmp_path):
         """A missing/uninstallable binary must not abort construction.

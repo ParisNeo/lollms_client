@@ -27,6 +27,8 @@ try:  # Normal path — the package is installed alongside the handbag.
         attach_session,
         init_tools_library,
         tool_shell_common_tasks,
+        tool_shell_privileged_execute,
+        tool_shell_privileged_status,
         tool_shell_safety_check,
         tool_shell_session_execute,
         tool_shell_which,
@@ -60,6 +62,12 @@ except ImportError as _exc:  # pragma: no cover — defensive only
 
     def tool_shell_common_tasks(intent=None):  # type: ignore[override]
         return _unavailable("tool_shell_common_tasks")
+
+    def tool_shell_privileged_status():  # type: ignore[override]
+        return _unavailable("tool_shell_privileged_status")
+
+    def tool_shell_privileged_execute(command: str, explanation=None, timeout_seconds: int = 120):  # type: ignore[override]
+        return _unavailable("tool_shell_privileged_execute")
 
 
 def init_tools_library(config=None):  # type: ignore[override]

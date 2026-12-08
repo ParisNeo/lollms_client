@@ -959,6 +959,65 @@ class LollmsClient():
     def mount_connection(self, alias: str) -> bool: return self.switch_connection(alias)
     def mount_tools(self, alias: str) -> bool: return self.switch_tools(alias)
 
+    # --- Lazy LLM mounting (parity with ensure_tti/ensure_tts/...) ---
+    def ensure_llm(self, alias: Optional[str] = None) -> bool:
+        """Ensure the LLM binding is instantiated, mounting it lazily if needed.
+
+        LLM bindings are lazily loaded: ``self.llm`` stays ``None`` until the
+        active (or default) model profile is mounted via ``switch_model``.
+        Administrative / maintenance callers that need the raw binding instance
+        (e.g. to run binding commands like ``update`` or ``pull_model``) must
+        not assume ``self.llm`` is already populated. This method mounts the
+        requested alias (or the currently-active alias, or the default/first
+        profile) and returns ``True`` once ``self.llm`` holds a live instance.
+
+        Args:
+            alias: Optional model-profile alias to mount. When omitted the
+                active alias is used, then the default profile, then the first
+                registered profile.
+
+        Returns:
+            True if an LLM binding instance is available after the call.
+        """
+        if self.llm is not None:
+            return True
+        if not self.llm_model_profiles_registry:
+            return False
+
+        target_alias = alias
+        if not target_alias or target_alias not in self.llm_model_profiles_registry:
+            active_alias = getattr(self, "_active_llm_alias", None)
+            if active_alias and active_alias in self.llm_model_profiles_registry:
+                target_alias = active_alias
+            else:
+                target_alias = next(
+                    (a for a, p in self.llm_model_profiles_registry.items() if p.is_default),
+                    next(iter(self.llm_model_profiles_registry)),
+                )
+
+        ASCIIColors.warning(
+            f"[LollmsClient] LLM binding is None. Attempting lazy mount of '{target_alias}'..."
+        )
+        success = self.switch_model(target_alias)
+        if success:
+            ASCIIColors.success(f"[LollmsClient] Lazy LLM mount succeeded for '{target_alias}'.")
+        else:
+            err = self._binding_init_errors.get("llm", "Unknown error")
+            ASCIIColors.error(f"[LollmsClient] Lazy LLM mount failed for '{target_alias}': {err}")
+        return success
+
+    def get_llm_binding(self, alias: Optional[str] = None) -> Optional["LollmsLLMBinding"]:
+        """Return a live LLM binding instance, mounting it lazily if required.
+
+        Decorrelated accessor: callers should use this instead of reading
+        ``self.llm`` directly, because the binding is lazily mounted.
+        """
+        if self.llm is not None and (alias is None or alias == getattr(self, "_active_llm_alias", None)):
+            return self.llm
+        if not self.ensure_llm(alias):
+            return None
+        return self.llm
+
     # --- Properties delegating to LLM ---
     @property
     def start_header_id_template(self): return self.llm.start_header_id_template if self.llm else "!@>"

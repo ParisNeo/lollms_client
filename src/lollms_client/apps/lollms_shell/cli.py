@@ -642,7 +642,7 @@ def build_environment_context(
     lines.append(
         "=== SHELL TOOLS (this exact set) ===\n"
         "  · tool_shell_session_execute(command, explanation?, timeout_seconds?)\n"
-        "      Runs a command in the persistent shell. The ONLY execution tool.\n"
+        "      Runs a command in the persistent shell. The normal execution tool.\n"
         "  · tool_shell_safety_check(command)\n"
         "      Classifies risk WITHOUT running: read / write / destructive /\n"
         "      catastrophic + plain-language reasons. Use before non-trivial commands.\n"
@@ -652,9 +652,18 @@ def build_environment_context(
         "  · tool_shell_common_tasks(intent?)\n"
         "      Correct native command for a common job (disk, find, processes, copy,\n"
         "      zip, git, venv, network). Use instead of guessing flags.\n"
+        "  · tool_shell_privileged_status()\n"
+        "      Is admin/root execution available, and is it already unlocked?\n"
+        "  · tool_shell_privileged_execute(command, explanation?, timeout_seconds?)\n"
+        "      Run ONE command with administrator/root rights. Use ONLY when a normal\n"
+        "      command failed for lack of privileges (permission denied / access\n"
+        "      denied) or the task is inherently administrative. The USER always\n"
+        "      authorizes it and types the password themselves — you NEVER see,\n"
+        "      request, or handle the password. Never ask the user for their password.\n"
         "  · Safe loop: safety_check -> which -> execute -> read `diagnosis` on failure\n"
-        "    -> verify the outcome. Failures return `diagnosis` + `next_steps`; use them\n"
-        "    to explain the problem to a NON-PROFESSIONAL user in plain words."
+        "    -> if it needs privileges, explain and use privileged_execute -> verify\n"
+        "    the outcome. Failures return `diagnosis` + `next_steps`; use them to\n"
+        "    explain the problem to a NON-PROFESSIONAL user in plain words."
     )
     lines.append("=== END ENVIRONMENT CONTEXT ===")
     return "\n".join(lines)
@@ -967,6 +976,13 @@ class ShellAgentConfig:
         # DESTRUCTIVE-COMMAND doctrine (SOUL.md) is enforced *in addition*
         # to the tool gate — see `_make_confirm_handler`.
         self.shell_autonomy_level: str = "full_access"
+        # Privilege elevation. When enabled, the agent may ask to run a command
+        # with admin/root rights; the USER always authorizes and authenticates,
+        # and the password never reaches the model (see `privileged.py`).
+        self.enable_privileged_execution: bool = True
+        # How long an unlocked elevation channel stays valid. Short enough that
+        # an abandoned terminal does not remain root-capable.
+        self.privilege_session_ttl_seconds: int = 900
         self.enable_memory: bool = True
         self.handbag_path: str = str(APP_DEFAULT_HANDBAG_DIR / "default_shell")
 
@@ -1115,6 +1131,10 @@ class ShellAgentConfig:
             config.debug = cli_args.debug
         if cli_args.no_shell_execution:
             config.enable_shell_execution = False
+        if getattr(cli_args, "no_elevation", False):
+            config.enable_privileged_execution = False
+        if getattr(cli_args, "elevation_ttl", None):
+            config.privilege_session_ttl_seconds = max(60, int(cli_args.elevation_ttl))
         if cli_args.shell_autonomy:
             config.shell_autonomy_level = cli_args.shell_autonomy
         if cli_args.no_memory:
@@ -1166,24 +1186,136 @@ def _looks_destructive(command: str) -> bool:
     return bool(_DESTRUCTIVE_CMD_PATTERNS.search(command))
 
 
+def _elevation_vault(config: ShellAgentConfig):
+    """Returns (lazily created) the process-global privilege vault, or None.
+
+    The vault is created ONCE and published on `sys` so every tool module copy
+    resolves the SAME unlocked channel. When privilege execution is disabled in
+    config, we return None and elevation is reported as unavailable.
+    """
+    if not getattr(config, "enable_privileged_execution", True):
+        return None
+    try:
+        from lollms_client.apps.lollms_shell import privileged as _priv
+    except ImportError:
+        return None
+    vault = _priv.get_vault()
+    if vault is None:
+        vault = _priv.PrivilegeVault(
+            ttl_seconds=getattr(config, "privilege_session_ttl_seconds", 900)
+        )
+        _priv.set_vault(vault)
+    return vault
+
+
+def _authorize_elevated(request: dict, config: ShellAgentConfig) -> tuple[str, str]:
+    """Human authorization + vault unlock for ONE elevated request.
+
+    Security invariants enforced here (and only here):
+      * The password is never stored in this module, never logged, never
+        returned, never placed in the model's context.
+      * A non-interactive session can never silently elevate.
+      * If the channel is already unlocked we skip the password but STILL ask
+        the human to authorize this specific command.
+    """
+    command = str(request.get("command", ""))
+    explanation = str(request.get("explanation", "") or "").strip()
+
+    vault = _elevation_vault(config)
+    if vault is None:
+        return "reject", (
+            "Privileged execution is disabled in this configuration, so no "
+            "elevated command can run. Tell the user they can enable it with "
+            "`enable_privileged_execution: true` in the lollms-shell config."
+        )
+
+    interactive = bool(
+        sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
+    )
+    if not interactive:
+        return "reject", (
+            "Non-interactive session: an elevated command cannot be authorized, "
+            "so it is refused. Run lollms-shell interactively to elevate."
+        )
+
+    already_unlocked = False
+    try:
+        already_unlocked = bool(vault.is_unlocked())
+    except Exception:
+        already_unlocked = False
+
+    _print_panel(
+        f"[bold cyan]Elevated command:[/bold cyan] [yellow]{command or '(see request)'}[/yellow]\n"
+        + (f"[dim]Reason:[/dim] {explanation}\n" if explanation else "")
+        + (
+            "[dim]An ADMINISTRATOR/ROOT channel is already unlocked this session.[/dim]"
+            if already_unlocked
+            else "[dim]This requires administrator/root rights. You will be asked "
+                 "to authenticate.\nYour password is never shown to the assistant.[/dim]"
+        ),
+        title="[bold magenta]🔐 PRIVILEGE ELEVATION — authorize[/bold magenta]",
+        border_style="magenta",
+    )
+    try:
+        choice = input("  Authorize elevated execution? [y]es / [n]o (default n): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "reject", "Elevation cancelled by user."
+    if choice not in ("y", "yes"):
+        return "reject", "User declined elevated execution."
+
+    if already_unlocked:
+        return "allow", ""
+
+    try:
+        ok, message = vault.unlock(shell_kind=_active_shell())
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "reject", "Elevation cancelled by user."
+    except Exception as exc:  # pragma: no cover — unlock is defensive
+        return "reject", f"Elevation failed: {exc}"
+    if not ok:
+        return "reject", message
+    remaining = 0
+    try:
+        remaining = int(vault.seconds_remaining())
+    except Exception:
+        remaining = 0
+    ASCIIColors.green(
+        f"  ✓ Elevation unlocked for ~{remaining}s. The password was consumed "
+        f"and is not stored anywhere in the assistant context."
+    )
+    return "allow", ""
+
+
 def _make_confirm_handler(config: ShellAgentConfig):
     """Confirmation callback for LCP tool execution.
 
-    Two responsibilities:
+    Three responsibilities:
       1. **Doctrinal safety net** — destructive commands ALWAYS prompt, even
          in `full_access` mode. This is the belt to SOUL.md's suspenders.
       2. **Autonomy bridge** — in `full_access`, non-destructive commands are
          auto-approved without prompting. In `safe`/`strict`, the tool itself
          gates them and calls us.
+      3. **Privilege elevation** — an elevated request ALWAYS prompts and is
+         the ONLY place a password is ever read. It is read with hidden input
+         (or delegated to the OS secure desktop on Windows) inside
+         `privileged.PrivilegeVault.unlock`, stored only in the vault, and
+         never returned, logged, or placed in the model's context.
     """
     def _handler(*args, **kwargs) -> tuple[str, str]:
-        command = ""
+        request: dict = {}
         if len(args) >= 1 and isinstance(args[0], dict):
-            command = args[0].get("command", "") or args[0].get("code", "")
-        elif len(args) >= 1:
-            command = str(args[0])
+            request = args[0]
         elif kwargs:
-            command = kwargs.get("command", "") or kwargs.get("code", "")
+            request = kwargs
+        command = request.get("command", "") or request.get("code", "")
+        if not command and len(args) >= 1 and not isinstance(args[0], dict):
+            command = str(args[0])
+
+        # ── Elevated path: ALWAYS authorize, then unlock the vault ──
+        if request.get("elevated"):
+            return _authorize_elevated(request, config)
 
         # In full_access, non-destructive commands flow through silently.
         if config.shell_autonomy_level == "full_access" and not _looks_destructive(command):
@@ -1468,6 +1600,8 @@ def _registered_shell_tools(client) -> set:
         "tool_shell_safety_check",
         "tool_shell_which",
         "tool_shell_common_tasks",
+        "tool_shell_privileged_status",
+        "tool_shell_privileged_execute",
     }
     found = set()
     binding = getattr(client, "tools", None)
@@ -1495,7 +1629,7 @@ def _ensure_shell_session_library(client, config) -> None:
     emitting the misleading "[LCP Mount] not found" warning.
     """
     already = _registered_shell_tools(client)
-    if len(already) >= 4:
+    if len(already) >= 6:
         if config.debug:
             ASCIIColors.success(
                 "[CLI] shell_session tools already registered by the handbag loader."
@@ -2554,6 +2688,12 @@ def run_interactive(
             else:
                 ASCIIColors.info("  • No images staged.")
             continue
+        if user_input.lower() in ("/sudo", "/elevate"):
+            _handle_sudo_command(config)
+            continue
+        if user_input.lower() in ("/sudo-lock", "/elevate-lock"):
+            _handle_sudo_lock(config)
+            continue
         if user_input.lower() in ("/help", "help", "?"):
             _show_help()
             continue
@@ -2618,6 +2758,64 @@ def run_interactive(
         ASCIIColors.rich_print(
             f"[dim]⏱️  {elapsed} round(s) | tools: {len(result.get('tool_calls', []))}[/dim]"
         )
+
+
+def _handle_sudo_command(config: ShellAgentConfig) -> None:
+    """User-initiated `/sudo` — unlock the elevation channel up front.
+
+    Unlocking ahead of time means the agent can run a multi-step admin task
+    without the user authenticating on every call. The password is still typed
+    by the USER at a hidden prompt and lives ONLY in the vault.
+    """
+    vault = _elevation_vault(config)
+    if vault is None:
+        ASCIIColors.yellow(
+            "  ⚠️  Privileged execution is disabled in this configuration.\n"
+            "     Start lollms-shell without `--no-elevation` to enable it."
+        )
+        return
+    if not vault.is_available():
+        ASCIIColors.yellow(
+            "  ⚠️  Elevation is not available on this system "
+            "(no sudo / no UAC). Run lollms-shell as administrator instead."
+        )
+        return
+    if vault.is_unlocked():
+        ASCIIColors.info(
+            f"  ✓ Elevation already unlocked (~{int(vault.seconds_remaining())}s remaining)."
+        )
+        return
+
+    _print_panel(
+        "[dim]An elevated (administrator/root) shell will be unlocked so the\n"
+        "assistant can run admin tasks. Your password is typed here, never\n"
+        "shown to the assistant, and never stored in the conversation.[/dim]",
+        title="[bold magenta]🔐 Unlock elevation[/bold magenta]",
+        border_style="magenta",
+    )
+    try:
+        ok, message = vault.unlock(shell_kind=_active_shell())
+    except (EOFError, KeyboardInterrupt):
+        print()
+        ASCIIColors.yellow("  Elevation cancelled.")
+        return
+    if not ok:
+        ASCIIColors.red(f"  ✗ {message}")
+        return
+    ASCIIColors.green(
+        f"  ✓ Elevation unlocked for ~{int(vault.seconds_remaining())}s. "
+        f"Use /sudo-lock to revoke it immediately."
+    )
+
+
+def _handle_sudo_lock(config: ShellAgentConfig) -> None:
+    """User-initiated `/sudo-lock` — revoke the elevated channel now."""
+    vault = _elevation_vault(config)
+    if vault is None or not vault.is_unlocked():
+        ASCIIColors.info("  • Elevation is not currently unlocked.")
+        return
+    vault.lock()
+    ASCIIColors.green("  ✓ Elevation revoked. Elevated shell closed.")
 
 
 def _refresh_environment_block(
@@ -2755,6 +2953,8 @@ def _show_help() -> None:
         "  [cyan]/memory[/cyan]           — show what I remember about this machine\n"
         "  [cyan]/doctor[/cyan]           — run a self-check (is everything wired correctly?)\n"
         "  [cyan]/reset[/cyan]            — start a fresh shell (drops cwd/env/venv state)\n"
+        "  [cyan]/sudo[/cyan]             — unlock administrator/root for the agent (you type the password; it is never shown to the model)\n"
+        "  [cyan]/sudo-lock[/cyan]        — revoke elevated access immediately\n"
         "  [cyan]/help[/cyan]             — this message\n\n"
         "[bold]Shell-native conveniences:[/bold]\n"
         "  All of the agent's commands run in ONE persistent shell process —\n"
@@ -2806,6 +3006,12 @@ Examples:
                             "Destructive commands STILL prompt regardless of level."
                         ))
     parser.add_argument("--no-shell-execution", action="store_true", help="Disable shell execution.")
+    parser.add_argument("--no-elevation", action="store_true",
+                        help=("Disable administrator/root elevation. When left enabled, the agent "
+                              "may request an elevated command; YOU always authorize it and the "
+                              "password is never shown to the model."))
+    parser.add_argument("--elevation-ttl", type=int, default=None, metavar="SECONDS",
+                        help="How long an unlocked elevation channel stays valid (default 900).")
     parser.add_argument("--no-memory", action="store_true", help="Disable shell memory.")
     parser.add_argument("--handbag", "--handbag-path", dest="handbag_path", type=str, default=None,
                         help="Path to a custom Handbag folder.")
@@ -2942,6 +3148,16 @@ def main() -> int:
         _ps.set_active_session(session)
     except Exception:
         pass
+
+    # Publish the privilege vault BEFORE any tool can be called. Creating it up
+    # front (rather than lazily on first elevated request) guarantees every tool
+    # module copy resolves the SAME vault through the `sys` singleton, and lets
+    # `/doctor` report its state.
+    try:
+        _elevation_vault(config)
+    except Exception as e:
+        if config.debug:
+            ASCIIColors.warning(f"[CLI] Could not initialize privilege vault: {e}")
 
     try:
         with _quiet_startup():
