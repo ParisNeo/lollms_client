@@ -81,14 +81,19 @@ DEFAULT_TTL_SECONDS = 900.0  # 15 min
 
 # Anything that could be a leaked credential in tool output. Deliberately broad
 # — over-redacting a log line is harmless; leaking a password is not.
+# ORDER MATTERS: the broadest whole-line prompts are matched FIRST so the
+# generic `key: value` rule cannot partially mask them and leave the username
+# visible (e.g. `[sudo] password for alice: ********` would leak `alice`).
 _SECRET_PATTERNS = (
-    # Mask the value of any credential-looking `key: value` / `key=value` pair.
-    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\b\s*[:=]\s*\S+"),
-    # Mask a whole sudo prompt (the username is not a secret, but quoting the
-    # prompt verbatim into the model's context is unnecessary noise).
+    # Mask a whole sudo prompt line.
     re.compile(r"(?i)\[sudo\]\s+password for [^\n]*"),
     re.compile(r"(?i)\bsudo:\s+[^\n]*"),
+    # Mask the value of any credential-looking `key: value` / `key=value` pair.
+    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\b\s*[:=]\s*\S+"),
 )
+
+# Replacement text used for every masked span.
+_REDACTION_MASK = "********"
 
 
 def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -104,11 +109,28 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     result = text
     for secret in extra_secrets:
         if secret:
-            result = result.replace(secret, "********")
-    for pattern in _SECRET_PATTERNS:
-        result = pattern.sub(lambda m: m.group(0).split(":", 1)[0] + ": ********"
-                             if ":" in m.group(0) else "********", result)
+            result = result.replace(secret, _REDACTION_MASK)
+    # Mask whole-line prompt patterns verbatim, then partially mask `key: value`
+    # / `key=value` pairs by keeping the key (it is not a secret) and replacing
+    # the value. The separator is preserved so the masked line stays readable.
+    for index, pattern in enumerate(_SECRET_PATTERNS):
+        if index < 2:
+            result = pattern.sub(_REDACTION_MASK, result)
+        else:
+            result = pattern.sub(_mask_value_keep_key, result)
     return result
+
+
+def _mask_value_keep_key(match: "re.Match[str]") -> str:
+    """Rewrites ``key: secret`` / ``key=secret`` as ``key: ********``.
+
+    Preserves whichever separator the match used so the redacted line remains
+    legible while the secret itself is removed.
+    """
+    text = match.group(0)
+    separator = "=" if "=" in text.split(" ", 1)[0] else ":"
+    key = text.split(separator, 1)[0].rstrip()
+    return f"{key}{separator} {_REDACTION_MASK}"
 
 
 # ── ELEVATION DETECTION ────────────────────────────────────────────────────

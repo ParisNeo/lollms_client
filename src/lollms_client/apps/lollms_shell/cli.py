@@ -663,7 +663,15 @@ def build_environment_context(
         "  · Safe loop: safety_check -> which -> execute -> read `diagnosis` on failure\n"
         "    -> if it needs privileges, explain and use privileged_execute -> verify\n"
         "    the outcome. Failures return `diagnosis` + `next_steps`; use them to\n"
-        "    explain the problem to a NON-PROFESSIONAL user in plain words."
+        "    explain the problem to a NON-PROFESSIONAL user in plain words.\n"
+        "  · ANTI-HALLUCINATION (privileges):\n"
+        "      - Never ask the user for a password, and never invent one.\n"
+        "      - Never claim you are elevated unless privileged_status said\n"
+        "        `unlocked: true` or privileged_execute returned `elevated: true`.\n"
+        "      - Never claim a command succeeded without a result showing\n"
+        "        `success: true`. No proof, no claim.\n"
+        "      - If elevation is unavailable or declined, say so and stop — do not\n"
+        "        pretend you worked around it."
     )
     lines.append("=== END ENVIRONMENT CONTEXT ===")
     return "\n".join(lines)
