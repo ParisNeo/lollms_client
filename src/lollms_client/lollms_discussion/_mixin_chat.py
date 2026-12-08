@@ -8595,6 +8595,33 @@ class ChatMixin:
 
             active_tools.update(personality.skills_manager.build_skill_tools())
 
+        # ── 🗂️ PROJECT-SKILL CRUD TOOLS (WORKSPACE-LOCAL SKILLS) ──
+        # A discussion with a workspace owns a project-skills manager over
+        # `<workspace>/skills` (see WorkshopMixin). Its CRUD surface is mounted
+        # here so the LLM can create / rewrite / append / delete project skills
+        # in a plain conversation with no personality attached. The specs carry
+        # live `callable`s, which the direct-call dispatch path executes.
+        if not _persona_active and hasattr(self, "get_project_skills_manager"):
+            try:
+                _project_sm = self.get_project_skills_manager()
+            except Exception as _project_sm_ex:  # noqa: BLE001 - registry must not break
+                trace_exception(_project_sm_ex)
+                _project_sm = None
+            if _project_sm is not None:
+                try:
+                    _project_skill_tools = _project_sm.build_skill_tools()
+                    if _project_skill_tools:
+                        active_tools.update(_project_skill_tools)
+                        _dbg(
+                            f"[ChatMixin] Mounted {len(_project_skill_tools)} project-skill "
+                            f"tool(s): {sorted(_project_skill_tools)}"
+                        )
+                except Exception as _project_tools_ex:  # noqa: BLE001
+                    trace_exception(_project_tools_ex)
+                    ASCIIColors.warning(
+                        f"[ChatMixin] Failed to mount project-skill tools: {_project_tools_ex}"
+                    )
+
         if isinstance(tools, dict):
             active_tools.update(tools)
         elif isinstance(tools, list):
@@ -9591,6 +9618,43 @@ class ChatMixin:
         if resolved_max_rounds is None:
             resolved_max_rounds = 20
 
+        # ── WORKSHOP BINDING (DISCUSSION ABOUT A TOOL OR A SKILL) ──
+        # A discussion bound to a toolset or skill persists its binding in
+        # `discussion_metadata["workshop_binding"]`. The binding decides WHICH
+        # editor surface is mounted and WHICH folder is a valid target, so the
+        # caller does not repeat `enable_*_editing` flags on every turn.
+        #
+        # Precedence: an EXPLICIT caller flag wins. We only fill in what the
+        # caller left unset, and we always union the declared paths so a caller
+        # may edit several subjects in one session.
+        try:
+            _workshop_kwargs = (
+                self.workshop_turn_kwargs()
+                if hasattr(self, "workshop_turn_kwargs")
+                else {}
+            )
+        except Exception as _workshop_ex:  # noqa: BLE001 - binding must never break a turn
+            ASCIIColors.warning(
+                f"[ChatMixin] Workshop binding resolution failed (ignored): {_workshop_ex}"
+            )
+            _workshop_kwargs = {}
+
+        if _workshop_kwargs:
+            if _workshop_kwargs.get("enable_toolset_editing"):
+                enable_toolset_editing = True
+                _shop_staging = _workshop_kwargs.get("toolset_editing_paths") or []
+                if _shop_staging:
+                    toolset_editing_paths = list(
+                        dict.fromkeys(list(toolset_editing_paths or []) + list(_shop_staging))
+                    )
+            if _workshop_kwargs.get("enable_skill_editing"):
+                enable_skill_editing = True
+                _shop_skills = _workshop_kwargs.get("skill_editing_paths") or []
+                if _shop_skills:
+                    skill_editing_paths = list(
+                        dict.fromkeys(list(skill_editing_paths or []) + list(_shop_skills))
+                    )
+
         # ── TOOLSET-EDITING (STAGING) PATH VALIDATION ──
         # Mirrors the `builtin_tools_activation_list` seam: strings only,
         # deduplicated, order-preserved, resolved to absolute paths so the
@@ -10093,6 +10157,30 @@ class ChatMixin:
                     full_system_prompt += compact_stub
             elif artefacts_zone:
                 full_system_prompt += "\n=== ACTIVE ARTIFACTS ===\n" + artefacts_zone + "\n"
+
+        # ── 🧪 BOUND WORKSHOP SUBJECT (TOOL / SKILL) ──
+        # A discussion bound to a toolset or skill injects that subject's CURRENT
+        # on-disk source here, re-read every round. Unlike the staged-toolset
+        # region (which lives in the personality prompt builder), this path works
+        # for a plain LollmsDiscussion with no personality attached — which is
+        # exactly the "create a discussion about a tool/skill" case.
+        #
+        # Rendered AFTER the artefacts zone so the subject's source is the last
+        # thing the model reads before the tool doctrine, and OUTSIDE the
+        # `enable_artefacts` gate so a read-only workshop still sees its subject.
+        #
+        # Renders BOTH workshop regions: the bound subject (toolset or skill) and
+        # the workspace-local project skills. `apply_workshop_prompt_regions`
+        # strips any previously rendered copy first, so re-rendering is
+        # idempotent — the same call is reused at the round head to pick up
+        # mid-turn edits.
+        if hasattr(self, "apply_workshop_prompt_regions"):
+            try:
+                full_system_prompt = self.apply_workshop_prompt_regions(full_system_prompt)
+            except Exception as _workshop_prompt_ex:  # noqa: BLE001 - never break a turn
+                ASCIIColors.warning(
+                    f"[ChatMixin] Workshop prompt region failed (ignored): {_workshop_prompt_ex}"
+                )
 
         # Only inject memory context if memory is enabled AND memory manager exists
         if enable_memory and _mm:
@@ -11115,6 +11203,25 @@ class ChatMixin:
                 break
 
             _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_START)
+
+            # ── 🔄 WORKSHOP CONTENT REFRESH (LIVE SKILL / TOOLSET EDITS) ──
+            # A bound subject or a project skill may have been modified on disk
+            # by ANY writer since the last round — an `<artifact>` write, a
+            # skill-editor tool, `tool_stage_patch`, or an external save. The
+            # prompt regions are re-rendered here so the model reads the CURRENT
+            # source on this round instead of a stale snapshot. The check is one
+            # stat() per tracked file and is a no-op when nothing changed.
+            if hasattr(self, "refresh_workshop_state"):
+                try:
+                    if self.refresh_workshop_state():
+                        full_system_prompt = self.apply_workshop_prompt_regions(
+                            full_system_prompt
+                        )
+                except Exception as _ws_refresh_ex:  # noqa: BLE001 - never break a turn
+                    ASCIIColors.warning(
+                        f"[ChatMixin] Workshop mid-turn refresh failed (ignored): "
+                        f"{_ws_refresh_ex}"
+                    )
 
             # Consume a pending soft-shake request raised by the native
             # failure-signature guard (same failure across renamed files). This

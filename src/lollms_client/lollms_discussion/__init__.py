@@ -40,8 +40,38 @@ from ._mixin_branch import BranchMixin, BranchInfo, MessageNode
 from ._mixin_memory import MemoryMixin
 from ._mixin_history import HistoryMixin
 from ._mixin_compression import CompressionMixin, DEFAULT_COMPRESSION_THRESHOLD
+from ._mixin_workshop import (
+    WorkshopMixin,
+    WORKSHOP_METADATA_KEY,
+    WORKSHOP_KIND_TOOL,
+    WORKSHOP_KIND_SKILL,
+    WORKSHOP_PROMPT_BEGIN,
+    WORKSHOP_PROMPT_END,
+    PROJECT_SKILLS_PROMPT_BEGIN,
+    PROJECT_SKILLS_PROMPT_END,
+    resolve_toolset_subject,
+    resolve_skill_subject,
+    iter_skill_attachments,
+    build_bound_prompt_block,
+    binding_turn_kwargs,
+    project_skills_root,
+    get_project_skills_manager,
+    discover_project_skills,
+    project_skills_prompt_block,
+    workshop_disk_signature,
+    refresh_workshop_state,
+    apply_workshop_regions,
+    STAGED_SKILLS_METADATA_KEY,
+    staged_skills_root,
+    stage_handbag_skill,
+    commit_staged_skill,
+    discard_staged_skill,
+    list_staged_skills,
+    autoload_toolset,
+    autoload_skill,
+)
 
-class LollmsDiscussion(CoreMixin, PromptMixin, ChatMixin, HistoryMixin, UtilsMixin, BranchMixin, CompressionMixin, MemoryMixin, FileImportMixin, InternetImportMixin, ExportMixin):
+class LollmsDiscussion(CoreMixin, PromptMixin, ChatMixin, HistoryMixin, UtilsMixin, BranchMixin, CompressionMixin, MemoryMixin, WorkshopMixin, FileImportMixin, InternetImportMixin, ExportMixin):
     """
     Represents and manages a single discussion.
 
@@ -124,5 +154,36 @@ __all__ = [
     "MemoryMixin",
     "FileImportMixin",
     "InternetImportMixin",
-    "ExportMixin"
+    "ExportMixin",
+    # Workshop (discussion about a tool or a skill)
+    "WorkshopMixin",
+    "WORKSHOP_METADATA_KEY",
+    "WORKSHOP_KIND_TOOL",
+    "WORKSHOP_KIND_SKILL",
+    "WORKSHOP_PROMPT_BEGIN",
+    "WORKSHOP_PROMPT_END",
+    "PROJECT_SKILLS_PROMPT_BEGIN",
+    "PROJECT_SKILLS_PROMPT_END",
+    "resolve_toolset_subject",
+    "resolve_skill_subject",
+    "iter_skill_attachments",
+    "build_bound_prompt_block",
+    "binding_turn_kwargs",
+    "project_skills_root",
+    "get_project_skills_manager",
+    "discover_project_skills",
+    "project_skills_prompt_block",
+    "workshop_disk_signature",
+    "refresh_workshop_state",
+    "apply_workshop_regions",
+    # Handbag-skill staging (copy in -> edit -> commit back -> remove)
+    "STAGED_SKILLS_METADATA_KEY",
+    "staged_skills_root",
+    "stage_handbag_skill",
+    "commit_staged_skill",
+    "discard_staged_skill",
+    "list_staged_skills",
+    # One-call autoload
+    "autoload_toolset",
+    "autoload_skill",
 ]

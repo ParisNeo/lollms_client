@@ -1,3 +1,4 @@
+
 """
 shell_session — LCP tool that talks to the persistent shell worker.
 ====================================================================
@@ -23,6 +24,13 @@ module defers its session resolution to the **canonical** copy
 that it is a duplicate import. The canonical copy owns ``_SESSION`` and the
 process-global registry in ``persistent_shell``.
 
+Tool surface
+------------
+  * ``tool_shell_session_execute`` — run a command in the persistent shell.
+  * ``tool_shell_safety_check``    — classify risk WITHOUT running anything.
+  * ``tool_shell_which``           — does the binary exist on the shell's PATH?
+  * ``tool_shell_common_tasks``    — native recipes for common jobs.
+
 Destructive-command safety net
 ------------------------------
 Per the lollms_shell doctrine, destructive commands MUST be confirmed even in
@@ -34,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from typing import Any, Callable, Optional, Tuple
 
@@ -186,10 +195,6 @@ def attach_session(session: Any, confirm_handler: Optional[Callable] = None) -> 
     except Exception:  # pragma: no cover — registry publish is best-effort
         pass
 
-    # Forward the wiring to the canonical copy when we ARE the canonical (no
-    # forwarding needed) or when the canonical exists independently. This
-    # guarantees that whichever copy the LCP loader dispatches to sees the
-    # handler — but only ONE write to `_CONFIRM_HANDLER` occurs per module.
     if not _is_canonical():
         canonical = _canonical_module()
         if canonical is not None:
@@ -201,12 +206,93 @@ def attach_session(session: Any, confirm_handler: Optional[Callable] = None) -> 
                     pass
 
 
+# ── GUARD (risk classification / probing / diagnosis) ──────────────────────
+#
+# `shell_guard` is stdlib-only and importable from any loader context. It is
+# loaded lazily and defensively: if it is somehow missing (broken install), the
+# tool still runs with the legacy substring safety net instead of crashing.
+
+_guard: Any = None
+_guard_loaded = False
+
+
+def _load_guard() -> Any:
+    """Import `shell_guard` once, tolerating every loader module identity.
+
+    Returns the module, or None when unavailable (tool degrades gracefully to
+    the substring safety net).
+    """
+    global _guard, _guard_loaded
+    if _guard_loaded:
+        return _guard
+    _guard_loaded = True
+    try:
+        from lollms_client.apps.lollms_shell.tools import shell_guard as _g
+        _guard = _g
+        return _g
+    except ImportError:
+        pass
+    # Loader-aliased contexts (handbag copy imported by path) may not have the
+    # package importable — load the sibling file directly from disk.
+    try:
+        import importlib.util
+        sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shell_guard.py")
+        if os.path.isfile(sibling):
+            spec = importlib.util.spec_from_file_location("_lollms_shell_guard", sibling)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["_lollms_shell_guard"] = mod
+                spec.loader.exec_module(mod)
+                _guard = mod
+    except Exception:  # pragma: no cover — defensive only
+        _guard = None
+    return _guard
+
+
+def _active_shell_kind() -> str:
+    """Best-effort shell name for guard decisions (never raises)."""
+    try:
+        from lollms_client.apps.lollms_shell.cli import _active_shell
+        return _active_shell()
+    except Exception:
+        return "cmd" if os.name == "nt" else "sh"
+
+
+def _worker_path(session: Any) -> str:
+    """Reads PATH from the worker shell so probes match what the agent will run."""
+    try:
+        snap = session.snapshot_env(("PATH",))
+        return snap.get("PATH", "") or ""
+    except Exception:
+        return ""
+
+
+def _risk(command: str) -> Any:
+    """Classifies `command`, falling back to a None-shaped result when unavailable."""
+    g = _load_guard()
+    if g is None:
+        return None
+    try:
+        return g.classify_command(command, _active_shell_kind())
+    except Exception:  # pragma: no cover — the classifier never raises
+        return None
+
+
 # ── SAFETY NET ─────────────────────────────────────────────────────────────
 
 def _looks_destructive(command: str) -> bool:
-    """Fast substring check — paired with the authoritative regex in `cli.py`."""
+    """Fast substring check — paired with the authoritative regex in `cli.py`.
+
+    When `shell_guard` is available its tiered classifier is authoritative
+    (it catches compound-command hides and catastrophic patterns); the
+    substring list remains as a fail-safe so the gate can never silently
+    disappear on a degraded install.
+    """
     if not command:
         return False
+    risk = _risk(command)
+    if risk is not None:
+        return bool(risk.is_destructive)
     normalized = f" {command.lower()} "
     return any(marker in normalized for marker in _DESTRUCTIVE_MARKERS)
 
@@ -262,6 +348,7 @@ def tool_shell_session_execute(
           * ``output`` (str) — stdout+stderr, sentinel/echo scrubbed
           * ``exit_code`` (int)
           * ``cwd`` (str) — the shell's working directory AFTER the command
+          * on failure: ``diagnosis``, ``next_steps``, ``diagnosed``, ``hint``
     """
     if not command or not str(command).strip():
         return {
@@ -317,14 +404,275 @@ def tool_shell_session_execute(
             "output": f"Shell session raised: {exc}",
             "exit_code": 1,
             "cwd": _current_cwd(session),
+            "diagnosis": "The shell worker itself failed — not a problem with your command.",
+            "next_steps": "Run `/reset` in the shell to start a fresh worker, then retry.",
         }
 
-    return {
-        "success": int(code) == 0,
+    code_int = int(code)
+    payload: dict = {
+        "success": code_int == 0,
         "output": output,
-        "exit_code": int(code),
+        "exit_code": code_int,
         "cwd": _current_cwd(session),
     }
+
+    # Novice-friendly recovery: on failure, attach a plain-language cause and a
+    # concrete next step so the agent can explain + recover instead of dumping
+    # raw stderr at the user.
+    if code_int != 0:
+        guard = _load_guard()
+        diag: Optional[dict] = None
+        if guard is not None:
+            try:
+                diag = guard.diagnose_failure(
+                    command, output, code_int, _active_shell_kind()
+                )
+            except Exception:  # pragma: no cover — never raises
+                diag = None
+        if diag:
+            payload["diagnosis"] = diag.get("cause", "")
+            payload["next_steps"] = diag.get("next_step", "")
+            payload["diagnosed"] = bool(diag.get("diagnosed"))
+        else:
+            payload["diagnosis"] = "The command exited non-zero (no recognised error signature)."
+            payload["next_steps"] = (
+                "Re-run with a verbose/debug flag and read the FIRST error line."
+            )
+            payload["diagnosed"] = False
+        payload["hint"] = (
+            "Report this failure to the user in plain language and state the "
+            "next step you intend to take — do not silently retry a destructive "
+            "command."
+        )
+
+    return payload
+
+
+def tool_shell_safety_check(command: str) -> dict:
+    """Classifies a command's risk BEFORE running it — the agent's seatbelt.
+
+    Use this whenever you are about to run something whose effect is not
+    obviously read-only. It answers three questions in plain language:
+      * What tier is it? (read / write / destructive / catastrophic)
+      * Which part of the command makes it risky?
+      * Must the user be asked first?
+
+    This tool NEVER executes anything — it is safe to call freely.
+
+    Args:
+        command: The exact command you intend to run.
+
+    Returns:
+        dict with `tier`, `is_destructive`, `is_catastrophic`, `reasons`
+        (plain-language list), `segments` (the classified pieces), and
+        `verdict` — a one-line instruction telling you what to do next.
+    """
+    if not command or not str(command).strip():
+        return {
+            "tier": "read",
+            "is_destructive": False,
+            "is_catastrophic": False,
+            "reasons": ["empty command — nothing to run"],
+            "segments": [],
+            "verdict": "Provide a command to check.",
+        }
+
+    risk = _risk(command)
+    if risk is None:
+        # Degraded mode: fall back to the substring net so the agent still gets
+        # an answer rather than an error.
+        destructive = _looks_destructive(command)
+        return {
+            "tier": "destructive" if destructive else "write",
+            "is_destructive": destructive,
+            "is_catastrophic": False,
+            "reasons": [
+                "risk classifier unavailable; judged by the legacy destructive "
+                "marker list"
+            ],
+            "segments": [command.strip()],
+            "verdict": (
+                "Ask the user before running this." if destructive
+                else "Proceed, but state what it will do in one line."
+            ),
+        }
+
+    payload = risk.to_dict()
+    if risk.is_catastrophic:
+        payload["verdict"] = (
+            "STOP. This can destroy the OS, a disk, or the machine and may be "
+            "unrecoverable. Explain the risk to the user and get explicit "
+            "confirmation before running it — prefer a safer alternative."
+        )
+    elif risk.is_destructive:
+        payload["verdict"] = (
+            "Ask the user in ONE line before running (what will be deleted or "
+            "changed). The tool gate will also prompt."
+        )
+    elif risk.tier == "write":
+        payload["verdict"] = (
+            "Safe to run, but say in one line what it will create or change."
+        )
+    else:
+        payload["verdict"] = "Read-only — run it freely, no confirmation needed."
+    return payload
+
+
+def tool_shell_which(name: str) -> dict:
+    """Checks whether a command/binary actually exists in the live shell.
+
+    Call this BEFORE using a tool the user may not have installed (ffmpeg, rg,
+    jq, docker, …). It resolves the binary against the persistent shell's own
+    PATH — the exact environment the command will run in — so you never send a
+    novice into a raw "command not found".
+
+    Args:
+        name: The binary/command name to look up (e.g. "ffmpeg", "python").
+
+    Returns:
+        dict with `found` (bool), `path` (resolved path or ""), `shell`, and a
+        plain-language `advice` string.
+    """
+    if not name or not str(name).strip():
+        return {
+            "found": False,
+            "path": "",
+            "shell": _active_shell_kind(),
+            "advice": "Provide a command name to look up.",
+        }
+
+    guard = _load_guard()
+    session = _resolve_session()
+    worker_path = _worker_path(session) if session is not None else ""
+    shell_kind = _active_shell_kind()
+
+    resolved: Optional[str] = None
+    if guard is not None:
+        try:
+            resolved = guard.probe_binary(name, worker_path, shell_kind)
+        except Exception:  # pragma: no cover — probe never raises
+            resolved = None
+    if resolved is None:
+        import shutil as _shutil
+        resolved = _shutil.which(str(name).strip())
+
+    if resolved:
+        advice = f"`{name}` is available at `{resolved}` — use it as normal."
+    else:
+        native_hint = (
+            "Get-Command" if shell_kind == "powershell"
+            else "where" if shell_kind == "cmd"
+            else "command -v"
+        )
+        advice = (
+            f"`{name}` was NOT found on the shell's PATH and is probably not "
+            f"installed. Do not run it blindly. Tell the user it is missing, "
+            f"offer to install it, or use a native alternative. Double-check "
+            f"with `{native_hint} {name}` if unsure."
+        )
+
+    return {
+        "found": bool(resolved),
+        "path": resolved or "",
+        "shell": shell_kind,
+        "advice": advice,
+    }
+
+
+# Curated natural-language → command recipes, keyed by intent. Each entry is
+# (intent_key, description, shell_family, command_template). The agent uses
+# these as a starting point so novice phrasing maps to correct, native syntax.
+_COMMON_TASKS: tuple[tuple[str, str, str, str], ...] = (
+    ("list_files", "list files in the current folder",
+     "any", "dir" if os.name == "nt" else "ls -la"),
+    ("where_am_i", "show the current directory", "any",
+     "echo %CD%" if os.name == "nt" else "pwd"),
+    ("disk_usage", "see how full each drive is", "windows", "Get-PSDrive -PSProvider FileSystem"),
+    ("disk_usage", "see how full each drive is", "posix", "df -h"),
+    ("biggest_folders", "find what is eating disk space", "posix", "du -sh * | sort -h"),
+    ("biggest_folders", "find what is eating disk space", "windows",
+     "Get-ChildItem | ForEach-Object { [PSCustomObject]@{Name=$_.Name; MB=[math]::Round((Get-ChildItem $_.FullName -Recurse -File -EA SilentlyContinue | Measure-Object Length -Sum).Sum/1MB,1)} } | Sort-Object MB -Descending"),
+    ("find_file", "find a file anywhere under the current folder", "posix", "find . -name \"*.txt\""),
+    ("find_file", "find a file anywhere under the current folder", "windows", "Get-ChildItem -Recurse -Filter *.txt"),
+    ("search_text", "search inside files for a word", "posix", "grep -rn \"word\" ."),
+    ("search_text", "search inside files for a word", "windows", "findstr /s /i /n \"word\" *.*"),
+    ("running_processes", "see what programs are running", "posix", "ps aux"),
+    ("running_processes", "see what programs are running", "windows", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 15"),
+    ("kill_process", "stop a running program by PID", "posix", "kill <pid>"),
+    ("kill_process", "stop a running program by PID", "windows", "Stop-Process -Id <pid>"),
+    ("free_memory", "check available RAM", "posix", "free -h"),
+    ("free_memory", "check available RAM", "windows",
+     "Get-CimInstance Win32_OperatingSystem | Select-Object @{n='FreeGB';e={[math]::Round($_.FreePhysicalMemory/1MB,2)}},@{n='TotalGB';e={[math]::Round($_.TotalVisibleMemorySize/1MB,2)}}"),
+    ("create_folder", "make a new folder", "any", "mkdir <name>"),
+    ("copy_file", "copy a file", "posix", "cp <src> <dst>"),
+    ("copy_file", "copy a file", "windows", "Copy-Item <src> <dst>"),
+    ("move_file", "move or rename a file", "posix", "mv <src> <dst>"),
+    ("move_file", "move or rename a file", "windows", "Move-Item <src> <dst>"),
+    ("delete_file", "delete a file (ask first)", "posix", "rm <file>"),
+    ("delete_file", "delete a file (ask first)", "windows", "Remove-Item <file>"),
+    ("archive", "zip a folder", "posix", "tar -czf out.tar.gz <folder>"),
+    ("archive", "zip a folder", "windows", "Compress-Archive -Path <folder> -DestinationPath out.zip"),
+    ("git_status", "see pending changes in a repo", "any", "git status"),
+    ("python_version", "check which Python is active", "any",
+     "python -c \"import sys;print(sys.executable);print(sys.version)\""),
+    ("venv_activate", "activate a virtual environment", "posix", "source <venv>/bin/activate"),
+    ("venv_activate", "activate a virtual environment", "windows", "<venv>\\Scripts\\Activate.ps1"),
+    ("network_test", "check whether a host is reachable", "posix", "ping -c 4 <host>"),
+    ("network_test", "check whether a host is reachable", "windows", "Test-NetConnection <host>"),
+)
+
+_FAMILY_ALIASES = {
+    "cmd": "windows", "powershell": "windows", "pwsh": "windows",
+    "bash": "posix", "zsh": "posix", "sh": "posix", "fish": "posix",
+    "wsl": "posix", "dash": "posix",
+}
+
+
+def tool_shell_common_tasks(intent: Optional[str] = None) -> dict:
+    """Returns ready-made, shell-native command recipes for common jobs.
+
+    Use this when the user describes a goal in plain words ("clean up my disk",
+    "find a big file", "why is it slow?") and you want the correct commands for
+    the shell they are actually in — instead of guessing flags that may not
+    exist. The recipes are starting points: adapt paths and names, and check
+    risky ones with `tool_shell_safety_check` first.
+
+    Args:
+        intent: Optional filter keyword (e.g. "disk", "find", "process").
+            Omit to list every recipe available for the current shell.
+
+    Returns:
+        dict with `shell`, `recipes` (list of {intent, description, command}),
+        and `note`.
+    """
+    shell_kind = _active_shell_kind()
+    family = _FAMILY_ALIASES.get(shell_kind, "posix")
+    wanted = (intent or "").strip().lower()
+
+    recipes = []
+    for key, description, task_family, command in _COMMON_TASKS:
+        if task_family not in ("any", family):
+            continue
+        if wanted and wanted not in key and wanted not in description.lower():
+            continue
+        recipes.append({
+            "intent": key,
+            "description": description,
+            "command": command,
+        })
+
+    note = (
+        f"Recipes are native to `{shell_kind}`. Replace <placeholders>. "
+        "Check anything that writes or deletes with `tool_shell_safety_check` "
+        "before running it."
+    )
+    if not recipes:
+        note = (
+            f"No recipe matched '{intent}' for shell `{shell_kind}`. Call "
+            "`tool_shell_common_tasks()` with no argument to list them all."
+        )
+
+    return {"shell": shell_kind, "recipes": recipes, "note": note}
 
 
 def _current_cwd(session: Any) -> str:
@@ -353,7 +701,8 @@ def init_tools_library(config: Optional[dict] = None) -> dict:
                 "every shell command; prefer incremental commands over "
                 "`A && B` chaining because each call keeps its state. "
                 "Destructive commands (delete, format, shutdown, "
-                "uninstall, etc.) are blocked until the user confirms."
+                "uninstall, etc.) are blocked until the user confirms. On "
+                "failure the result includes `diagnosis` and `next_steps`."
             ),
             "function": tool_shell_session_execute,
             "parameters_schema": {
@@ -384,12 +733,76 @@ def init_tools_library(config: Optional[dict] = None) -> dict:
                 },
                 "required": ["command"],
             },
-        }
+        },
+        "tool_shell_safety_check": {
+            "description": (
+                "Classifies a shell command's risk WITHOUT running it: returns "
+                "tier (read/write/destructive/catastrophic), the plain-language "
+                "reasons, and whether the user must be asked first. Call this "
+                "before any command whose effect is not obviously read-only."
+            ),
+            "function": tool_shell_safety_check,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The exact command you intend to run.",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+        "tool_shell_which": {
+            "description": (
+                "Checks whether a command/binary exists in the live shell's PATH "
+                "before you use it, returning its resolved path or install "
+                "guidance. Use before calling tools the user may not have "
+                "(ffmpeg, rg, jq, docker, ...)."
+            ),
+            "function": tool_shell_which,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The binary/command name to look up.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+        "tool_shell_common_tasks": {
+            "description": (
+                "Returns ready-made, shell-native command recipes for common "
+                "jobs (list files, disk usage, find a file, running processes, "
+                "copy/delete/zip, git status, venv activation, network test). "
+                "Use when the user states a goal in plain words and you want "
+                "correct syntax for THEIR shell instead of guessing flags."
+            ),
+            "function": tool_shell_common_tasks,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "intent": {
+                        "type": "string",
+                        "description": (
+                            "Optional keyword filter (e.g. 'disk', 'find', "
+                            "'process'). Omit to list every recipe."
+                        ),
+                    },
+                },
+                "required": [],
+            },
+        },
     }
 
 
 __all__ = [
     "attach_session",
     "init_tools_library",
+    "tool_shell_common_tasks",
+    "tool_shell_safety_check",
     "tool_shell_session_execute",
+    "tool_shell_which",
 ]

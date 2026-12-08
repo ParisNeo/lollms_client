@@ -367,15 +367,19 @@ class PersistentShellSession:
             # The sentinel line must be distinctive and MUST be the last thing
             # the shell echoes. Different shells report exit codes differently.
             if self.shell_kind == "cmd":
-                sentinel = f"echo __LOLLMS_{exit_marker}__ %ERRORLEVEL%"
+                sentinel = (
+                    f"echo __LOLLMS_{exit_marker}__ %ERRORLEVEL%||%CD%"
+                )
             elif self.shell_kind == "powershell":
                 sentinel = (
                     f"Write-Output \"__LOLLMS_{exit_marker}__ $("
                     f"if ($LASTEXITCODE -ne $null) {{ $LASTEXITCODE }} "
-                    f"elseif ($?) {{ 0 }} else {{ 1 }})\""
+                    f"elseif ($?) {{ 0 }} else {{ 1 }})||$((Get-Location).Path)\""
                 )
             else:
-                sentinel = f"printf '__LOLLMS_{exit_marker}_%s__\\n' \"$?\""
+                sentinel = (
+                    f"printf '__LOLLMS_{exit_marker}_%s||%s__\\n' \"$?\" \"$PWD\""
+                )
 
             full = command + "\n" + sentinel + "\n"
             try:
@@ -389,11 +393,23 @@ class PersistentShellSession:
             needle = f"__LOLLMS_{exit_marker}__"
             for line in iter(proc.stdout.readline, ""):
                 if needle in line:
-                    tail = line.split(needle, 1)[1].strip().rstrip("__").strip()
+                    tail = line.split(needle, 1)[1].strip()
+                    # Format: `<exit>||<cwd>__`. Split off the cwd FIRST so a
+                    # Windows path containing `__` cannot corrupt the exit code.
+                    cwd_field = ""
+                    if "||" in tail:
+                        code_part, _, after = tail.partition("||")
+                        if after.endswith("__"):
+                            after = after[:-2]
+                        cwd_field = after.strip()
+                    else:
+                        code_part = tail.rstrip("__").strip()
                     try:
-                        exit_code = int(tail) if tail else 0
+                        exit_code = int(code_part.strip()) if code_part.strip() else 0
                     except ValueError:
                         exit_code = 0
+                    if cwd_field:
+                        self._accept_reported_cwd(cwd_field)
                     break
                 collected.append(line.rstrip("\r"))
             else:
@@ -438,6 +454,19 @@ class PersistentShellSession:
                     head, _, tail_part = stripped.partition(">")
                     if tail_part.lstrip().startswith(first_cmd_token):
                         continue
+                # Reject a bare prompt line (cmd style `<cwd>>`, powershell
+                # `PS <cwd>>`). These appear between the command and its output
+                # when the previous command left no trailing newline.
+                if self._is_bare_prompt_line(stripped):
+                    continue
+                # cmd may glue the prompt straight onto the FIRST line of real
+                # output: `<cwd>>actual output`. Strip only the prompt prefix
+                # and keep the payload instead of dropping the line.
+                unglued = self._strip_prompt_glue(s)
+                if unglued is not None:
+                    if unglued.strip():
+                        cleaned.append(unglued)
+                    continue
                 cleaned.append(s)
 
             while cleaned and cleaned[0].strip() == "":
@@ -526,6 +555,74 @@ class PersistentShellSession:
                 continue
             result[name] = rhs
         return result
+
+    def _prompt_cwd_prefix(self, text: str) -> str | None:
+        """Returns the `<cwd>>` prompt prefix if `text` starts with one.
+
+        Accepts cmd (`C:\\dir>`) and PowerShell (`PS C:\\dir>`) prompts. The
+        candidate directory must be absolute; existence is checked by callers
+        that strip the glue (a deleted cwd is still a legitimate prompt).
+        """
+        candidate = text.lstrip()
+        if candidate.upper().startswith("PS "):
+            candidate = candidate[3:]
+        # Find the LAST '>' so paths containing '>' (rare, legal on POSIX) are
+        # not mistaken for the prompt terminator.
+        gt = candidate.rfind(">")
+        if gt <= 0:
+            return None
+        head = candidate[: gt + 1]
+        path_part = head.rstrip(">").strip().strip('"').strip("'")
+        if not path_part:
+            return None
+        try:
+            if not Path(path_part).is_absolute():
+                return None
+        except (OSError, ValueError):
+            return None
+        return text[: len(text) - len(text.lstrip())] + head
+
+    def _is_bare_prompt_line(self, stripped: str) -> bool:
+        """True when the whole line is nothing but a shell prompt."""
+        prefix = self._prompt_cwd_prefix(stripped)
+        if prefix is None:
+            return False
+        return prefix.strip() == stripped.strip()
+
+    def _strip_prompt_glue(self, line: str) -> str | None:
+        """Removes a leading `<cwd>>` prompt from a data line.
+
+        Returns the payload (possibly empty) when a prompt prefix was found,
+        or None when the line does not begin with one. Only applies on Windows
+        shells, where cmd is known to glue prompts onto output.
+        """
+        if self.shell_kind not in ("cmd", "powershell"):
+            return None
+        prefix = self._prompt_cwd_prefix(line)
+        if prefix is None:
+            return None
+        payload = line[len(prefix):]
+        if not payload.strip():
+            return ""
+        return payload
+
+    def _accept_reported_cwd(self, raw: str) -> None:
+        """Stores a cwd reported in-band by the shell (authoritative).
+
+        Called from `run()` with the value the child itself printed, so it is
+        immune to prompt-format differences between shells. Only an absolute,
+        existing directory is accepted — a malformed value never clobbers the
+        cached cwd.
+        """
+        candidate = (raw or "").strip().strip('"').strip("'")
+        if not candidate:
+            return
+        try:
+            path = Path(candidate)
+            if path.is_absolute() and path.is_dir():
+                self._last_cwd = path.resolve()
+        except (OSError, ValueError):
+            return
 
     def _update_cwd_from_prompt(self, lines: list[str]) -> None:
         """Updates `_last_cwd` from the child's trailing prompt line.

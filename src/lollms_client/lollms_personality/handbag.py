@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from ascii_colors import ASCIIColors
+from lollms_client.lollms_console import (
+    verror,
+    vinfo,
+    vsuccess,
+    vwarn,
+)
 
 from .mcp_hooks import MCPServerSpec, load_mcp_manifests
 
@@ -61,7 +66,7 @@ class Handbag:
                     ][:20]
                 except Exception:
                     _rag_scan_preview = ["<scan failed>"]
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag-SCAN] handbag='{self.path.name}' "
                 f"rag_dir='{self.rag_dir}' exists={_rag_dir_exists} "
                 f"files_found={len(_rag_scan_preview)} preview={_rag_scan_preview}"
@@ -114,7 +119,7 @@ class Handbag:
 
         if _rag_db_files:
             try:
-                ASCIIColors.success(
+                vsuccess(
                     f"[Handbag] Auto-discovered {len(_rag_db_files)} .db datastore(s) "
                     f"under rag/: {[str(f.relative_to(self.path)) for f in _rag_db_files]}"
                 )
@@ -130,13 +135,13 @@ class Handbag:
                 if self.rag_dir.exists():
                     _rag_files_all = list(self.rag_files)  # non-.db (already filtered)
                     if _rag_files_all:
-                        ASCIIColors.info(
+                        vinfo(
                             f"[Handbag] rag/ contains {len(_rag_files_all)} plain-text "
                             f"document(s) but ZERO .db datastores: "
                             f"{[str(f.relative_to(self.path)) for f in _rag_files_all][:10]}"
                         )
                     else:
-                        ASCIIColors.warning(
+                        vwarn(
                             f"[Handbag] rag/ exists at '{self.rag_dir}' but contains "
                             f"NO files (no .db datastores, no plain-text documents). "
                             f"The agent will report 'no RAG database' — check that the "
@@ -185,7 +190,7 @@ class Handbag:
         # rag/ .db entries, deduped by resolved path). Do NOT re-load here — that
         # would re-introduce the "yaml-only, no auto-db" bug.
         try:
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag-DBG] _load_extra_knowledge_bases_rich() returned "
                 f"{len(_all_extra)} entry(ies): "
                 f"{[(str(e.get('path')), e.get('name'), e.get('description')) for e in _all_extra]}"
@@ -201,7 +206,7 @@ class Handbag:
             _is_db = self._is_safe_store_db(p)
 
             try:
-                ASCIIColors.info(
+                vinfo(
                     f"[Handbag-DBG] Classifying KB entry path='{p}' "
                     f"suffix='{p.suffix}' declared_name={declared_name!r} "
                     f"is_safe_store_db={_is_db} exists_on_disk={p.exists()} "
@@ -222,7 +227,7 @@ class Handbag:
             if self._is_safe_store_db(p):
                 binding = self._open_safe_store(p)
                 try:
-                    ASCIIColors.info(
+                    vinfo(
                         f"[Handbag-DBG] _open_safe_store('{p}') returned "
                         f"{type(binding).__name__ if binding is not None else 'None'}"
                     )
@@ -241,7 +246,7 @@ class Handbag:
                         pass
                     self.extra_safe_stores.append(binding)
                     try:
-                        ASCIIColors.info(
+                        vinfo(
                             f"[Handbag] SafeStore '{display}' ← '{p.name}' "
                             f"(description={'set' if declared_desc else 'auto'})"
                         )
@@ -263,7 +268,7 @@ class Handbag:
                         "description": desc,
                     })
                     try:
-                        ASCIIColors.warning(
+                        vwarn(
                             f"[Handbag] SafeStore '{display}' ← '{p.name}' could not be "
                             f"opened eagerly; registered as deferred store config "
                             f"(will be built on first query)."
@@ -274,7 +279,7 @@ class Handbag:
                 self.extra_knowledge_bases.append(p)
 
         try:
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag] extra_knowledge_bases={len(self.extra_knowledge_bases)} "
                 f"plain path(s) + extra_safe_stores={len(self.extra_safe_stores)} "
                 f"auto-instantiated SafeStore(s) — handbag='{self.path.name}'"
@@ -290,14 +295,14 @@ class Handbag:
                         _store_summary.append(
                             f"{getattr(_s, '_handbag_label', getattr(_s, 'db_path', '?'))}"
                         )
-                ASCIIColors.success(
+                vsuccess(
                     f"[Handbag] ✅ RAG SafeStores registered: {_store_summary} — "
                     f"the agent WILL see these databases in its system prompt."
                 )
             elif self.rag_dir.exists():
                 _db_lookaround = [str(p.relative_to(self.path)) for p in self.rag_dir.rglob("*.db")]
                 if _db_lookaround:
-                    ASCIIColors.warning(
+                    vwarn(
                         f"[Handbag] ⚠️ Found .db file(s) under rag/ but ZERO stores were "
                         f"registered: {_db_lookaround}. This means the auto-discovery "
                         f"failed — please report this state."
@@ -319,18 +324,18 @@ class Handbag:
         try:
             self.mcp_servers, self.mcp_warnings = load_mcp_manifests(self.mcp_dir)
             if self.mcp_servers:
-                ASCIIColors.success(
+                vsuccess(
                     f"[Handbag] Loaded {len(self.mcp_servers)} MCP server "
                     f"manifest(s) from '{self.mcp_dir}': "
                     f"{[s.server_id for s in self.mcp_servers]}"
                 )
             if self.mcp_warnings:
-                ASCIIColors.warning(
+                vwarn(
                     f"[Handbag] {len(self.mcp_warnings)} MCP manifest(s) in "
                     f"'{self.mcp_dir}' were skipped: {self.mcp_warnings}"
                 )
         except Exception as exc:
-            ASCIIColors.warning(
+            vwarn(
                 f"[Handbag] MCP subsystem failed to initialise for handbag "
                 f"'{self.path.name}': {exc} — continuing without MCP hooks."
             )
@@ -552,7 +557,7 @@ class Handbag:
                 declared.extend(val)
             else:
                 try:
-                    ASCIIColors.warning(
+                    vwarn(
                         f"[Handbag] Ignored manifest key '{key}': expected list/mapping, "
                         f"got {type(val).__name__}."
                     )
@@ -560,7 +565,7 @@ class Handbag:
                     pass
 
         try:
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag-DBG] KB manifest keys found={_found_keys or '(none)'} "
                 f"→ {len(declared)} candidate(s) to normalise."
             )
@@ -589,7 +594,7 @@ class Handbag:
                     declared_name = None
                     declared_desc = None
                 else:
-                    ASCIIColors.warning(
+                    vwarn(
                         f"[Handbag] Skipped malformed KB declaration entry: {item!r}"
                     )
                     continue
@@ -611,7 +616,7 @@ class Handbag:
                 })
             except Exception as e:
                 try:
-                    ASCIIColors.warning(
+                    vwarn(
                         f"[Handbag] Skipped malformed KB declaration entry: {item!r} ({e})"
                     )
                 except Exception:
@@ -650,7 +655,7 @@ class Handbag:
             safe_store cannot be imported. Never raises.
         """
         try:
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag-DBG] _open_safe_store ENTRY db_path='{db_path}' "
                 f"exists={db_path.exists()} suffix='{db_path.suffix}'"
             )
@@ -658,7 +663,7 @@ class Handbag:
             pass
         try:
             if not db_path.exists():
-                ASCIIColors.warning(
+                vwarn(
                     f"[Handbag] Declared safe_store '.db' not found on disk: {db_path} — "
                     f"the store cannot be auto-instantiated. Create the file or remove "
                     f"the declaration from handbag.yaml."
@@ -666,7 +671,7 @@ class Handbag:
                 return None
 
             try:
-                ASCIIColors.info(
+                vinfo(
                     f"[Handbag-DBG] Importing SafeStoreRAGBinding from "
                     f"lollms_client.rag_bindings.safe_store ..."
                 )
@@ -674,7 +679,7 @@ class Handbag:
                 pass
             from lollms_client.rag_bindings.safe_store import SafeStoreRAGBinding
             try:
-                ASCIIColors.info(
+                vinfo(
                     f"[Handbag-DBG] SafeStoreRAGBinding imported OK: {SafeStoreRAGBinding}"
                 )
             except Exception:
@@ -686,7 +691,7 @@ class Handbag:
                 port=8765,
             )
             # Do NOT force .get_store() here — keep the lazy contract.
-            ASCIIColors.info(
+            vinfo(
                 f"[Handbag] Auto-instantiated SafeStoreRAGBinding from '.db' file: {db_path} "
                 f"(vectorizer={getattr(binding, 'vectorizer_name', '?')}, "
                 f"chunk_size={getattr(binding, 'chunk_size', '?')}, "
@@ -695,14 +700,14 @@ class Handbag:
             )
             return binding
         except ImportError as ie:
-            ASCIIColors.warning(
+            vwarn(
                 f"[Handbag] Cannot auto-instantiate SafeStore for '{db_path}': "
                 f"`safe_store` package is not installed ({ie}). "
                 f"Install it with: pip install safe_store"
             )
             return None
         except Exception as e:
-            ASCIIColors.warning(
+            vwarn(
                 f"[Handbag] Failed to auto-instantiate SafeStore for '{db_path}': {e} — "
                 f"the store will be skipped for this handbag build."
             )
@@ -770,7 +775,7 @@ class Handbag:
                 )
             p = Path(entry).expanduser().resolve()
             if not p.exists():
-                ASCIIColors.warning(f"extra_knowledge_bases entry not found, skipping: {p}")
+                vwarn(f"extra_knowledge_bases entry not found, skipping: {p}")
                 continue
             if p in seen:
                 continue

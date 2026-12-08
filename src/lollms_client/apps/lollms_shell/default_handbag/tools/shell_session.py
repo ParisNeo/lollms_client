@@ -26,7 +26,10 @@ try:  # Normal path — the package is installed alongside the handbag.
     from lollms_client.apps.lollms_shell.tools.shell_session import (  # noqa: F401
         attach_session,
         init_tools_library,
+        tool_shell_common_tasks,
+        tool_shell_safety_check,
         tool_shell_session_execute,
+        tool_shell_which,
     )
 except ImportError as _exc:  # pragma: no cover — defensive only
     _IMPORT_ERR = _exc
@@ -34,18 +37,32 @@ except ImportError as _exc:  # pragma: no cover — defensive only
     def attach_session(session, confirm_handler=None):  # type: ignore[override]
         return None
 
-    def tool_shell_session_execute(command: str, explanation=None, timeout_seconds: int = 120):  # type: ignore[override]
+    def _unavailable(tool_name: str) -> dict:
         return {
             "success": False,
             "output": (
                 f"lollms_shell.tools.shell_session could not be imported "
                 f"({_IMPORT_ERR}). Install or repair lollms_client."
             ),
+            "error": f"{tool_name} unavailable — import failure.",
             "exit_code": 1,
             "cwd": "?",
         }
 
-    def init_tools_library(config=None):  # type: ignore[override]
+    def tool_shell_session_execute(command: str, explanation=None, timeout_seconds: int = 120):  # type: ignore[override]
+        return _unavailable("tool_shell_session_execute")
+
+    def tool_shell_safety_check(command: str):  # type: ignore[override]
+        return _unavailable("tool_shell_safety_check")
+
+    def tool_shell_which(name: str):  # type: ignore[override]
+        return _unavailable("tool_shell_which")
+
+    def tool_shell_common_tasks(intent=None):  # type: ignore[override]
+        return _unavailable("tool_shell_common_tasks")
+
+
+def init_tools_library(config=None):  # type: ignore[override]
         return {
             "tool_shell_session_execute": {
                 "description": "Persistent shell tool (unavailable — import failure).",

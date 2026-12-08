@@ -17,6 +17,7 @@ import pipmaster as pm
 import requests
 import tiktoken
 from ascii_colors import ASCIIColors, trace_exception
+from lollms_client.lollms_console import vdebug, verror, vinfo, vsuccess, vwarn
 
 
 pm.ensure_packages(["ollama>=0.6.2", "pillow", "tiktoken"])
@@ -939,7 +940,7 @@ class OllamaBinding(LollmsLLMBinding):
 
             return False
         except Exception as e:
-            ASCIIColors.warning(f"Failed to determine vision support for '{self.model_name}': {e!s}")
+            vwarn(f"Failed to determine vision support for '{self.model_name}': {e!s}")
             return True
 
     @staticmethod

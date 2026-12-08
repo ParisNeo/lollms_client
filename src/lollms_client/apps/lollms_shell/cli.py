@@ -105,6 +105,87 @@ class _DropShellRagEmptyWarning(logging.Filter):
         return not any(frag in msg for frag in _RAG_EMPTY_WARNING_FRAGMENTS)
 
 
+# -- STARTUP NOISE SUPPRESSION (console-level) -------------------------------
+#
+# [Handbag] / [LCP Mount] / [Personality-DBG] / config-resolver lines are
+# emitted through ASCIIColors (direct console writes), NOT the logging module,
+# so a logging.Filter cannot suppress them. We temporarily wrap stdout/stderr
+# while the client and personality are constructed, dropping ONLY these known
+# prefixes. Everything else passes through untouched.
+
+_NOISE_LINE_PREFIXES = (
+    "[Handbag]",
+    "[Handbag-SCAN]",
+    "[Personality-DBG]",
+    "[LCP Mount]",
+    "[LCP-Tools]",
+    "[Config]",
+    "[ConfigResolver]",
+    "[config-resolver]",
+    "[RAG]",
+    "[rag]",
+)
+
+
+class _NoiseSuppressingStream:
+    """Drops lines starting with a known-noise prefix; forwards everything else."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self._buffer = ""
+
+    def write(self, text):
+        if not isinstance(text, str):
+            return self._wrapped.write(text)
+        self._buffer += text
+        emitted = []
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            if any(line.lstrip().startswith(p) for p in _NOISE_LINE_PREFIXES):
+                continue
+            emitted.append(line)
+        if emitted:
+            self._wrapped.write("\n".join(emitted) + "\n")
+        return len(text)
+
+    def flush(self):
+        if self._buffer:
+            if not any(self._buffer.lstrip().startswith(p) for p in _NOISE_LINE_PREFIXES):
+                self._wrapped.write(self._buffer)
+            self._buffer = ""
+        try:
+            self._wrapped.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+class _quiet_startup:
+    """Context manager that silences known startup noise on stdout/stderr."""
+
+    def __enter__(self):
+        self._orig_out = sys.stdout
+        self._orig_err = sys.stderr
+        try:
+            sys.stdout = _NoiseSuppressingStream(self._orig_out)
+            sys.stderr = _NoiseSuppressingStream(self._orig_err)
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, *exc_info):
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        sys.stdout = self._orig_out
+        sys.stderr = self._orig_err
+        return False
+
+
 def _silence_empty_rag_warning() -> None:
     """Installs the narrow RAG-empty-warning filter on ASCIIColors' logger (idempotent)."""
     try:
@@ -556,6 +637,23 @@ def build_environment_context(
         "    shutdown, reg add, setx, package install) — ask the user in prose first.\n"
         "  · When diagnosing, run concrete diagnostic commands and interpret the numbers."
     )
+    lines.append(
+        "=== SHELL TOOLS (this exact set) ===\n"
+        "  · tool_shell_session_execute(command, explanation?, timeout_seconds?)\n"
+        "      Runs a command in the persistent shell. The ONLY execution tool.\n"
+        "  · tool_shell_safety_check(command)\n"
+        "      Classifies risk WITHOUT running: read / write / destructive /\n"
+        "      catastrophic + plain-language reasons. Use before non-trivial commands.\n"
+        "  · tool_shell_which(name)\n"
+        "      Is the binary installed? Resolves it on THIS shell's PATH. Use before\n"
+        "      any tool the user may not have (ffmpeg, rg, jq, docker, node, ...).\n"
+        "  · tool_shell_common_tasks(intent?)\n"
+        "      Correct native command for a common job (disk, find, processes, copy,\n"
+        "      zip, git, venv, network). Use instead of guessing flags.\n"
+        "  · Safe loop: safety_check -> which -> execute -> read `diagnosis` on failure\n"
+        "    -> verify the outcome. Failures return `diagnosis` + `next_steps`; use them\n"
+        "    to explain the problem to a NON-PROFESSIONAL user in plain words."
+    )
     lines.append("=== END ENVIRONMENT CONTEXT ===")
     return "\n".join(lines)
 
@@ -672,16 +770,36 @@ def _wire_persistent_session_tool(
 
 
 def _venv_name_for_prompt(session: Optional["PersistentShellSession"] = None) -> str:
-    """Returns the active venv/conda env *name* (not full path), or ''.
+    """Returns the active venv/conda env *label* (no parentheses), or ''.
 
     When a session is provided, the worker's env is authoritative — so
     `activate` / `deactivate` performed inside the persistent shell are
     reflected on the very next prompt render.
+
+    Label resolution order (matches what real shells show):
+      1. ``VIRTUAL_ENV_PROMPT`` — the shell's own chosen label, e.g. ``(myproj)``
+         or ``(.venv)``. Honouring it keeps the prompt identical to the user's
+         real terminal. Surrounding parentheses are stripped because the caller
+         re-adds them.
+      2. The venv directory name (``C:\\proj\\.venv`` -> ``.venv``).
     """
     venv = _active_venv(session)
     if not venv:
         return ""
-    return Path(venv).name or ""
+
+    label = ""
+    if session is not None:
+        try:
+            snap = session.snapshot_env(("VIRTUAL_ENV_PROMPT",))
+            label = (snap.get("VIRTUAL_ENV_PROMPT") or "").strip()
+        except Exception:
+            label = ""
+    if not label:
+        label = (os.getenv("VIRTUAL_ENV_PROMPT") or "").strip()
+
+    # `VIRTUAL_ENV_PROMPT` usually arrives already wrapped, e.g. `(myproj)`.
+    label = label.strip().strip("()").strip()
+    return label or Path(venv).name or ""
 
 
 def _cwd_for_prompt(cwd: Optional[Path] = None) -> str:
@@ -733,15 +851,19 @@ def _build_shell_prompt(session: Optional["PersistentShellSession"] = None) -> s
     user = os.getenv("USER") or os.getenv("USERNAME") or "user"
     hostname_env = os.getenv("HOSTNAME") or platform.node().split(".")[0] or "host"
 
+    # The robot marks this prompt as lollms-shell, NOT the user's real terminal.
+    # It is placed FIRST so it survives long paths / narrow windows.
     if shell == "powershell":
-        return f"{prefix}PS {cwd_display}> "
-    if shell == "cmd":
-        return f"{prefix}{cwd_display}> "
-    if shell == "fish":
-        return f"{prefix}{user}@{hostname_env} {cwd_display}> "
-    # bash / zsh / sh / wsl
-    suffix = "# " if user == "root" else "$ "
-    return f"{prefix}{user}@{hostname_env}:{cwd_display}{suffix}"
+        body = f"PS {cwd_display}> "
+    elif shell == "cmd":
+        body = f"{cwd_display}> "
+    elif shell == "fish":
+        body = f"{user}@{hostname_env} {cwd_display}> "
+    else:  # bash / zsh / sh / wsl
+        suffix = "# " if user == "root" else "$ "
+        body = f"{user}@{hostname_env}:{cwd_display}{suffix}"
+
+    return f"🤖 {prefix}{body}"
 
 
 def _render_startup_banner(
@@ -814,6 +936,12 @@ class ShellAgentConfig:
 
         self.show_tool_calls: bool = True
         self.debug: bool = False
+
+        # How many lines of a tool's output the console shows before collapsing
+        # to head+tail. Listings (`dir`, `ls`, `git log`) are the answer the
+        # user asked for, so the default is generous; set it higher (or to 0
+        # for "never truncate") in the config JSON if you want more.
+        self.max_output_lines: int = 200
 
     @property
     def active_profile_alias(self) -> str:
@@ -1296,6 +1424,86 @@ def _handbag_tools_dir(config: "ShellAgentConfig") -> Optional[Path]:
     return None
 
 
+
+def _registered_shell_tools(client) -> set:
+    """Returns the names of our 4 shell tools already registered on the client."""
+    wanted = {
+        "tool_shell_session_execute",
+        "tool_shell_safety_check",
+        "tool_shell_which",
+        "tool_shell_common_tasks",
+    }
+    found = set()
+    binding = getattr(client, "tools", None)
+    if binding is None:
+        return found
+    for attr in ("discovered_tools", "available_tools", "tools", "_tools", "_available_tools"):
+        mapping = getattr(binding, attr, None)
+        if isinstance(mapping, dict):
+            found.update(name for name in mapping if name in wanted)
+        elif isinstance(mapping, (list, tuple)):
+            for item in mapping:
+                name = item.get("name") if isinstance(item, dict) else None
+                if name in wanted:
+                    found.add(name)
+    return found
+
+
+def _ensure_shell_session_library(client, config) -> None:
+    """Makes the persistent-shell tools available without spurious warnings.
+
+    ``shell_session`` ships as a FLAT FILE (``<handbag>/tools/shell_session.py``),
+    which the name-based ``mount_tool_library`` API cannot resolve (it looks for
+    a ``shell_session/`` DIRECTORY). The handbag loader already registers all
+    four tools, so we only act when something is genuinely missing — never
+    emitting the misleading "[LCP Mount] not found" warning.
+    """
+    already = _registered_shell_tools(client)
+    if len(already) >= 4:
+        if config.debug:
+            ASCIIColors.success(
+                "[CLI] shell_session tools already registered by the handbag loader."
+            )
+        return
+
+    binding = getattr(client, "tools", None)
+    if binding is None:
+        return
+
+    resolves_as_dir = False
+    try:
+        finder = getattr(binding, "_find_library_dir", None)
+        if callable(finder):
+            candidate = finder("shell_session")
+            resolves_as_dir = bool(candidate) and candidate.is_dir()
+    except Exception:
+        resolves_as_dir = False
+
+    if resolves_as_dir:
+        try:
+            if hasattr(binding, "mount_tool_library_if_absent"):
+                binding.mount_tool_library_if_absent("shell_session")
+            else:
+                binding.mount_tool_library("shell_session")
+            if config.debug:
+                ASCIIColors.success("[CLI] shell_session library mounted (directory layout).")
+        except (AttributeError, OSError, RuntimeError) as exc:
+            ASCIIColors.warning(f"[CLI] Could not mount shell_session: {exc}")
+        return
+
+    if config.debug:
+        missing = {
+            "tool_shell_session_execute",
+            "tool_shell_safety_check",
+            "tool_shell_which",
+            "tool_shell_common_tasks",
+        } - already
+        ASCIIColors.warning(
+            f"[CLI] Shell tools not registered ({', '.join(sorted(missing))}). "
+            f"Ensure the handbag tools folder is in the LCP tools_folders."
+        )
+
+
 def create_client(config: ShellAgentConfig) -> LollmsClient:
     active_model_alias = config.active_profile_alias
     active_model_profile = config.llm_model_profiles.get(active_model_alias, {})
@@ -1385,44 +1593,12 @@ def create_client(config: ShellAgentConfig) -> LollmsClient:
         pass
 
     if client.tools:
-        # Mount our handbag-provided persistent-session library.
-        # The stock `system_shell` toolset is intentionally NOT mounted: it
-        # spawns a fresh subprocess per call, so `cd` / `set VAR` / `activate`
-        # cannot survive between tool calls — the exact bug we're fixing.
-        lib_name = "shell_session"
-        try:
-            mounted = False
-            if hasattr(client.tools, "mount_tool_library_if_absent"):
-                client.tools.mount_tool_library_if_absent(lib_name)
-                mounted = True
-            else:
-                client.tools.mount_tool_library(lib_name)
-                mounted = True
-            # Defensive: explicitly unmount system_shell if it slipped in via
-            # any default configuration. Two shell tools with different state
-            # models is a recipe for LLM confusion.
-            for stale in ("system_shell",):
-                libs = getattr(client.tools, "mounted_libraries", None) or {}
-                if stale in libs:
-                    try:
-                        unmount = getattr(client.tools, "unmount_tool_library", None)
-                        if callable(unmount):
-                            unmount(stale)
-                        else:
-                            libs.pop(stale, None)
-                    except Exception:
-                        pass
-            if config.debug and mounted:
-                ASCIIColors.success(f"[CLI] ✅ {lib_name} library mounted (persistent shell).")
-        except (AttributeError, OSError, RuntimeError) as e:
-            if config.debug:
-                ASCIIColors.warning(f"Failed to mount {lib_name}: {e}")
-
-        # ── FALLBACK-PROOF: prune any stale `tool_execute_shell_command` ──
-        # The LCP binding may have pre-exposed `system_shell` tools during
-        # client construction (they get registered before `mount_*` runs).
-        # We remove them from every plausible tool registry on the client so
-        # the LLM has exactly ONE shell tool: `tool_shell_session_execute`.
+        # Resolve the persistent-shell library WITHOUT the noisy
+        # name-based mount (which cannot find a flat-file library and
+        # prints a misleading '[LCP Mount] not found' warning).
+        _ensure_shell_session_library(client, config)
+        # Remove any stateless shell tool that slipped into the registry
+        # during client construction.
         _prune_foreign_shell_tools(client, config)
 
     return client
@@ -1643,6 +1819,14 @@ class ShellStreamRenderer:
     def __init__(self, config: ShellAgentConfig):
         self.config = config
 
+    def _max_output_lines(self) -> int:
+        """Resolves the display cap, tolerating old configs/bad values."""
+        raw = getattr(self.config, "max_output_lines", 200)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 200
+
     def _render_event(self, msg_type: Any, meta: dict | None):
         if not meta:
             return
@@ -1673,9 +1857,22 @@ class ShellStreamRenderer:
                 output = meta.get("output", "") or ""
                 error = meta.get("error") or ""
                 log = str(output if success else (error or output or "(no output)")).splitlines()
-                max_lines = 40
-                if len(log) > max_lines:
-                    log = log[:20] + [f"... [{len(log) - max_lines} lines omitted] ..."] + log[-20:]
+                total_lines = len(log)
+                max_lines = self._max_output_lines()
+                # 0 (or negative) means "never truncate" — the user explicitly
+                # opted out of clipping.
+                if max_lines > 0 and total_lines > max_lines:
+                    # Spend at least half the budget on the head: a listing's
+                    # beginning is far more informative than its tail.
+                    head = max(max_lines // 2, max_lines - 20)
+                    tail = max(max_lines - head, 0)
+                    hidden = total_lines - head - tail
+                    marker = (
+                        f"... [{hidden} line(s) hidden from display — "
+                        f"the agent received all {total_lines}; "
+                        f"raise `max_output_lines` or ask me to show more] ..."
+                    )
+                    log = log[:head] + [marker] + (log[-tail:] if tail else [])
                 color = "green" if success else "red"
                 ASCIIColors.panel(
                     "\n".join(log) if log else "(no output)",
@@ -1770,6 +1967,9 @@ def run_interactive(
         if user_input.lower() == "/memory":
             _show_memory(personality)
             continue
+        if user_input.lower() in ("/doctor", "/diagnose"):
+            _show_doctor(personality, session)
+            continue
         if user_input.lower() == "/reset":
             try:
                 session.reset(Path.cwd())
@@ -1858,6 +2058,88 @@ def _refresh_environment_block(
         personality.system_prompt = prompt.rstrip() + "\n\n" + new_block
 
 
+def _show_doctor(
+    personality: LollmsPersonality,
+    session: Optional["PersistentShellSession"] = None,
+) -> None:
+    """Self-diagnostic panel — verifies every link the agent depends on."""
+    checks: list[str] = []
+
+    def _ok(label: str, detail: str = "") -> None:
+        checks.append(f"[green]OK[/green] {label}" + (f" [dim]({detail})[/dim]" if detail else ""))
+
+    def _bad(label: str, detail: str = "") -> None:
+        checks.append(f"[red]X[/red] {label}" + (f" [dim]({detail})[/dim]" if detail else ""))
+
+    if session is not None:
+        try:
+            live_cwd = session.cwd()
+            if live_cwd.is_dir():
+                _ok("Shell worker alive", f"cwd={live_cwd}")
+            else:
+                _bad("Shell worker cwd missing", str(live_cwd))
+        except Exception as e:
+            _bad("Shell worker unreachable", str(e))
+    else:
+        _bad("No persistent shell session object")
+
+    try:
+        from lollms_client.apps.lollms_shell.tools import shell_session as _canon
+        probe = _canon.tool_shell_session_execute("", explanation="doctor")
+        if isinstance(probe, dict) and "No persistent shell session is attached" in str(probe.get("output", "")):
+            _bad("Tool cannot see the session", "run /reset, then restart if it persists")
+        else:
+            _ok("Persistent tool sees the session")
+    except Exception as e:
+        _bad("Persistent tool import failed", str(e))
+
+    try:
+        from lollms_client.apps.lollms_shell.tools import shell_guard as _g
+        risk = _g.classify_command("rm -rf /", _active_shell())
+        if risk.is_catastrophic:
+            _ok("Risk classifier loaded", f"tier={risk.tier}")
+        else:
+            _bad("Risk classifier misjudged a known pattern", f"tier={risk.tier}")
+    except Exception as e:
+        _bad("Risk classifier unavailable", str(e))
+
+    expected = {
+        "tool_shell_session_execute",
+        "tool_shell_safety_check",
+        "tool_shell_which",
+        "tool_shell_common_tasks",
+    }
+    exposed: set[str] = set()
+    for attr in ("_discovered_tools", "_available_tools", "_tool_registry"):
+        mapping = getattr(personality, attr, None)
+        if isinstance(mapping, dict):
+            exposed.update(n for n in mapping if n.startswith("tool_shell_"))
+    try:
+        discovered = personality._discover_tools(None, [])  # type: ignore[attr-defined]
+        if isinstance(discovered, dict):
+            exposed.update(n for n in discovered if n.startswith("tool_shell_"))
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+    missing = expected - exposed
+    if not missing:
+        _ok("All 4 shell tools registered")
+    elif exposed:
+        _bad("Some shell tools missing", ", ".join(sorted(missing)))
+    else:
+        _bad("No shell tools visible to the LLM", "restart lollms-shell")
+
+    checks.append(
+        f"[dim]Shell: {_active_shell()} | Python: {platform.python_version()} | "
+        f"Model: {getattr(personality, 'name', '?')}[/dim]"
+    )
+
+    ASCIIColors.panel(
+        "\n".join(checks),
+        title="[bold cyan]lollms-shell doctor[/bold cyan]",
+        border_style="cyan",
+    )
+
+
 def _show_memory(personality: LollmsPersonality) -> None:
     try:
         if not getattr(personality, "memory_manager", None):
@@ -1875,6 +2157,8 @@ def _show_help() -> None:
         "  [cyan]exit[/cyan] / [cyan]quit[/cyan]  — leave lollms_shell\n"
         "  [cyan]/cwd[/cyan] / [cyan]pwd[/cyan]  — print current directory (and venv if any)\n"
         "  [cyan]/memory[/cyan]           — show what I remember about this machine\n"
+        "  [cyan]/doctor[/cyan]           — run a self-check (is everything wired correctly?)\n"
+        "  [cyan]/reset[/cyan]            — start a fresh shell (drops cwd/env/venv state)\n"
         "  [cyan]/help[/cyan]             — this message\n\n"
         "[bold]Shell-native conveniences:[/bold]\n"
         "  All of the agent's commands run in ONE persistent shell process —\n"
@@ -2013,7 +2297,8 @@ def main() -> int:
         ASCIIColors.warning(f"[CLI] Could not re-ensure handbag structure: {e}")
 
     try:
-        client = create_client(config)
+        with _quiet_startup():
+            client = create_client(config)
     except (ImportError, RuntimeError, ValueError, OSError, ConnectionError) as e:
         trace_exception(e)
         ASCIIColors.red(f"Failed to create LollmsClient: {e}")
@@ -2040,7 +2325,8 @@ def main() -> int:
         pass
 
     try:
-        personality = create_shell_personality(config, client, session=session)
+        with _quiet_startup():
+            personality = create_shell_personality(config, client, session=session)
     except (ImportError, RuntimeError, ValueError, OSError) as e:
         session.close()
         trace_exception(e)

@@ -34,6 +34,13 @@ if TYPE_CHECKING:
     from lollms_client.lollms_client import LollmsClient
 
 from ascii_colors import ASCIIColors, trace_exception
+from lollms_client.lollms_console import (
+    vdebug,
+    verror,
+    vinfo,
+    vsuccess,
+    vwarn,
+)
 
 from .doc_navigator import DocNavigator, build_doc_tools, build_docs_scope_block
 from .handbag import Handbag
@@ -2716,7 +2723,7 @@ class LollmsPersonality:
         self.extra_knowledge_bases: List[Path] = [Path(p) for p in (extra_knowledge_bases or [])]
         self.extra_safe_stores: List[Any] = list(extra_safe_stores or [])
         try:
-            ASCIIColors.info(
+            vdebug(
                 f"[Personality-DBG] __init__ received extra_knowledge_bases="
                 f"{[str(p) for p in self.extra_knowledge_bases]} "
                 f"extra_safe_stores="
@@ -2757,7 +2764,7 @@ class LollmsPersonality:
                         _existing_store_paths.add(str(_kb))
                         _promoted += 1
                         try:
-                            ASCIIColors.info(
+                            vdebug(
                                 f"[Personality-DBG] Promoted .db KB path '{_kb}' → "
                                 f"extra_safe_stores['{_key}'] (deferred config)"
                             )
@@ -2765,7 +2772,7 @@ class LollmsPersonality:
                             pass
                     else:
                         try:
-                            ASCIIColors.info(
+                            vdebug(
                                 f"[Personality-DBG] .db KB path '{_kb}' already in "
                                 f"extra_safe_stores — skipped promotion"
                             )
@@ -2778,7 +2785,7 @@ class LollmsPersonality:
             # the safe_store_map entry.
             if _promoted:
                 try:
-                    ASCIIColors.info(
+                    vdebug(
                         f"[Personality-DBG] Promoted {_promoted} .db KB path(s) → "
                         f"extra_safe_stores (total stores now {len(self.extra_safe_stores)})"
                     )
@@ -3245,7 +3252,7 @@ class LollmsPersonality:
                         f"Check for syntax errors or missing 'tool_' function definitions."
                     )
                 else:
-                    ASCIIColors.success(
+                    vsuccess(
                         f"[Handbag] Loaded {discovered_count} tool(s) from handbag: "
                         f"{[t.get('name') for t in tool_binding.discovered_tools]}"
                     )
@@ -8222,7 +8229,7 @@ JSON:"""
                         f"(3) the toolset module syntax is valid."
                     )
                 else:
-                    ASCIIColors.success(
+                    vsuccess(
                         f"[{self.name}] ✅ Personality tool binding '{binding_name}' "
                         f"surfaced {len(personality_specs)} tool(s) to the LLM: "
                         f"{merged_new} new, {merged_overridden} overriding default name(s). "
