@@ -82,9 +82,12 @@ DEFAULT_TTL_SECONDS = 900.0  # 15 min
 # Anything that could be a leaked credential in tool output. Deliberately broad
 # — over-redacting a log line is harmless; leaking a password is not.
 _SECRET_PATTERNS = (
+    # Mask the value of any credential-looking `key: value` / `key=value` pair.
     re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\b\s*[:=]\s*\S+"),
-    re.compile(r"(?i)\bsudo:\s+\S+"),
-    re.compile(r"\[sudo\] password for [^:]+:"),
+    # Mask a whole sudo prompt (the username is not a secret, but quoting the
+    # prompt verbatim into the model's context is unnecessary noise).
+    re.compile(r"(?i)\[sudo\]\s+password for [^\n]*"),
+    re.compile(r"(?i)\bsudo:\s+[^\n]*"),
 )
 
 
