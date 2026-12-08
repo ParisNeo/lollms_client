@@ -25,13 +25,59 @@ from lollms_client.lollms_types import MSG_TYPE
 from lollms_client.lollms_discussion import LollmsDiscussion
 from lollms_client.lollms_utilities import to_int, to_float, _convert_to_bool
 
-# Ensure dependencies
-pm.ensure_packages(["openai", "huggingface_hub", "filelock", "requests", "tqdm", "psutil", "pyyaml"])
-import openai
-from huggingface_hub import hf_hub_download
-from filelock import FileLock
-from tqdm import tqdm
-import psutil
+# ── Optional dependencies ────────────────────────────────────────────────────
+# The binding must stay IMPORTABLE even when an optional dependency is missing
+# or ``pipmaster`` cannot reach PyPI (offline / restricted server). If import
+# fails outright, ``LollmsLLMBindingManager._load_binding`` records a load error
+# and ``create_binding`` raises, leaving ``LollmsClient.llm`` set to None and
+# making EVERY binding command (including the maintenance-only ``update``)
+# unreachable through the admin API. Core maintenance needs only stdlib +
+# requests + yaml, so we never hard-fail on these optional packages here; they
+# are imported lazily where actually used.
+_OPTIONAL_IMPORT_ERRORS: Dict[str, str] = {}
+
+
+def _ensure_optional_dependencies() -> None:
+    """Best-effort install of optional runtime dependencies via pipmaster."""
+    try:
+        pm.ensure_packages(
+            ["openai", "huggingface_hub", "filelock", "tqdm", "psutil"]
+        )
+    except Exception as exc:  # pragma: no cover - environment dependent
+        ASCIIColors.warning(
+            f"llama_cpp_server: could not ensure optional dependencies: {exc}"
+        )
+
+
+try:  # openai is required for generation but not for maintenance commands
+    import openai
+except Exception as _exc:  # pragma: no cover - environment dependent
+    openai = None  # type: ignore
+    _OPTIONAL_IMPORT_ERRORS["openai"] = str(_exc)
+
+try:
+    from huggingface_hub import hf_hub_download
+except Exception as _exc:  # pragma: no cover
+    hf_hub_download = None  # type: ignore
+    _OPTIONAL_IMPORT_ERRORS["huggingface_hub"] = str(_exc)
+
+try:
+    from filelock import FileLock
+except Exception as _exc:  # pragma: no cover
+    FileLock = None  # type: ignore
+    _OPTIONAL_IMPORT_ERRORS["filelock"] = str(_exc)
+
+try:
+    from tqdm import tqdm
+except Exception as _exc:  # pragma: no cover
+    tqdm = None  # type: ignore
+    _OPTIONAL_IMPORT_ERRORS["tqdm"] = str(_exc)
+
+try:
+    import psutil
+except Exception as _exc:  # pragma: no cover
+    psutil = None  # type: ignore
+    _OPTIONAL_IMPORT_ERRORS["psutil"] = str(_exc)
 
 BindingName = "LlamaCppServerBinding"
 
@@ -441,6 +487,12 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         super().__init__(BindingName, **kwargs)
         self.config = kwargs
 
+        # Best-effort: install optional runtime deps that were missing at import
+        # time so generation/pull still work later in this process. Failure here
+        # must never abort construction of a maintenance-capable binding.
+        if _OPTIONAL_IMPORT_ERRORS:
+            _ensure_optional_dependencies()
+
         def _clean(val, parse_fn=None):
             if val is None:
                 return None
@@ -605,17 +657,30 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         return exact or fuzzy
 
     def _download_to(self, url: str, dest_file: Path) -> None:
-        """Streams *url* to *dest_file* with a progress bar and size validation."""
+        """Streams *url* to *dest_file* with a progress bar and size validation.
+
+        ``tqdm`` is optional: when it is unavailable the download proceeds
+        silently so the ``update`` command keeps working on minimal installs.
+        """
         ASCIIColors.info(f"Downloading {dest_file.name} …")
         with requests.get(url, stream=True, timeout=120) as r:
             r.raise_for_status()
             total = int(r.headers.get("content-length", 0))
-            with open(dest_file, "wb") as f, tqdm(
-                total=total, unit="B", unit_scale=True, desc=dest_file.name
-            ) as bar:
-                for chunk in r.iter_content(chunk_size=65536):
-                    f.write(chunk)
-                    bar.update(len(chunk))
+            with open(dest_file, "wb") as f:
+                if tqdm is not None:
+                    bar = tqdm(
+                        total=total, unit="B", unit_scale=True, desc=dest_file.name
+                    )
+                else:
+                    bar = None
+                try:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        f.write(chunk)
+                        if bar is not None:
+                            bar.update(len(chunk))
+                finally:
+                    if bar is not None:
+                        bar.close()
         written = dest_file.stat().st_size
         if written == 0:
             raise RuntimeError(f"Downloaded archive is empty: {dest_file.name}")
@@ -917,19 +982,33 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         """Terminates the server process and removes its registry entry."""
         pid = info.get("pid")
         ASCIIColors.info(f"Stopping server '{model_name}' (PID {pid}) …")
-        try:
-            p = psutil.Process(pid)
-            p.terminate()
-            p.wait(timeout=10)
-        except psutil.NoSuchProcess:
-            pass
-        except psutil.TimeoutExpired:
+        if psutil is not None:
             try:
-                p.kill()
-            except Exception:
+                p = psutil.Process(pid)
+                p.terminate()
+                p.wait(timeout=10)
+            except psutil.NoSuchProcess:
                 pass
-        except Exception as e:
-            ASCIIColors.error(f"Error killing PID {pid}: {e}")
+            except psutil.TimeoutExpired:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            except Exception as e:
+                ASCIIColors.error(f"Error killing PID {pid}: {e}")
+        else:
+            # psutil unavailable: fall back to a plain OS kill via subprocess.
+            try:
+                if platform.system() == "Windows":
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        capture_output=True,
+                        check=False,
+                    )
+                else:
+                    os.kill(int(pid), 15)
+            except Exception as e:
+                ASCIIColors.error(f"Error killing PID {pid}: {e}")
         self._get_registry_file(model_name).unlink(missing_ok=True)
 
     def _ensure_capacity_locked(self):
