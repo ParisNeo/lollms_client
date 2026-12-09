@@ -470,6 +470,8 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         "unload_model": "unload_model",
         "binary_info": "binary_info",
         "build_from_source": "build_from_source",
+        "list_binary_versions": "list_binary_versions",
+        "install_binary_version": "install_binary_version",
     }
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -636,6 +638,24 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         except Exception:
             pass
         return "cpu"
+
+    @staticmethod
+    def _cuda_toolkit_available() -> bool:
+        """True only when the CUDA *compiler* (``nvcc``) is usable.
+
+        Having ``nvidia-smi`` (a GPU driver) is **not** enough to build
+        llama.cpp with ``-DGGML_CUDA=ON``: CMake then runs ``enable_language(CUDA)``
+        and fails hard with ``CMAKE_CUDA_COMPILER-NOTFOUND`` when the toolkit is
+        missing. We therefore require ``nvcc`` on PATH (or ``$CUDA_HOME``).
+        """
+        if shutil.which("nvcc"):
+            return True
+        cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+        if cuda_home:
+            candidate = Path(cuda_home) / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc")
+            if candidate.exists():
+                return True
+        return False
 
     @staticmethod
     def _locate_server_binary(root: Path) -> Optional[Path]:
@@ -1002,25 +1022,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     ),
                 }
 
-            # Promote the validated staging tree into bin_dir.
-            for item in staging_dir.iterdir():
-                destination = self.bin_dir / item.name
-                if item.is_dir():
-                    if destination.exists():
-                        shutil.rmtree(destination, ignore_errors=True)
-                    shutil.copytree(item, destination)
-                else:
-                    if destination.exists():
-                        destination.unlink()
-                    shutil.copy2(item, destination)
-
-            installed = self._get_server_executable()
-            if not installed.exists():
-                raise RuntimeError(
-                    f"'llama-server' missing from {self.bin_dir} after promotion."
-                )
-            if platform.system() != "Windows":
-                os.chmod(installed, 0o755)
+            self._promote_staging(staging_dir)
 
             ASCIIColors.success("llama.cpp installed successfully.")
             return {"status": True, "message": "llama.cpp updated successfully."}
@@ -1031,6 +1033,306 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             return {"status": False, "message": error_msg}
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _promote_staging(self, staging_dir: Path) -> None:
+        """Copies a validated staging tree into ``bin_dir`` and marks it executable.
+
+        Shared by :meth:`install_llama_cpp` and :meth:`install_binary_version`
+        so the atomic-promotion semantics are identical everywhere.
+        """
+        for item in staging_dir.iterdir():
+            destination = self.bin_dir / item.name
+            if item.is_dir():
+                if destination.exists():
+                    shutil.rmtree(destination, ignore_errors=True)
+                shutil.copytree(item, destination)
+            else:
+                if destination.exists():
+                    destination.unlink()
+                shutil.copy2(item, destination)
+
+        installed = self._get_server_executable()
+        if not installed.exists():
+            raise RuntimeError(
+                f"'llama-server' missing from {self.bin_dir} after promotion."
+            )
+        if platform.system() != "Windows":
+            os.chmod(installed, 0o755)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Version listing / installation
+    # ──────────────────────────────────────────────────────────────────────────
+
+    # llama.cpp lives under two orgs over time; try both so listing keeps
+    # working across the rename.
+    _RELEASE_REPOS = ("ggml-org/llama.cpp", "ggerganov/llama.cpp")
+
+    @classmethod
+    def _github_releases(cls, per_page: int = 30) -> List[Dict[str, Any]]:
+        """Returns recent llama.cpp release objects (newest first).
+
+        Tries each known repository org and returns the first non-empty list.
+        Returns an empty list on any network/API failure.
+        """
+        last_error: Optional[Exception] = None
+        for repo in cls._RELEASE_REPOS:
+            try:
+                resp = requests.get(
+                    f"https://api.github.com/repos/{repo}/releases",
+                    params={"per_page": per_page},
+                    headers={"Accept": "application/vnd.github+json"},
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if isinstance(data, list) and data:
+                    return data
+            except Exception as exc:  # pragma: no cover - network
+                last_error = exc
+        if last_error is not None:
+            ASCIIColors.warning(f"Could not enumerate llama.cpp releases: {last_error}")
+        return []
+
+    def _list_installed_version(self) -> Optional[str]:
+        """Best-effort: read the tag of the currently installed build.
+
+        llama.cpp release bundles ship a ``build-info.txt`` (or ``version``)
+        next to the binary. When absent we fall back to running
+        ``llama-server --version`` and scraping a ``b<number>``/tag token.
+        """
+        for candidate in ("build-info.txt", "version", "VERSION"):
+            marker = self.bin_dir / candidate
+            if marker.exists():
+                try:
+                    text = marker.read_text(encoding="utf-8", errors="ignore").strip()
+                    if text:
+                        return text.splitlines()[0].strip()[:120]
+                except Exception:
+                    pass
+        exe = self._get_server_executable()
+        if exe.exists():
+            try:
+                out = subprocess.run(
+                    [str(exe), "--version"],
+                    capture_output=True, text=True, timeout=15,
+                ).stdout or ""
+                out = out.strip().splitlines()[0] if out.strip() else ""
+                if out:
+                    return out[:120]
+            except Exception:
+                pass
+        return None
+
+    def list_binary_versions(self) -> dict:
+        """Command entry: lists available llama.cpp binary releases.
+
+        Returns a payload describing recent llama.cpp release tags, whether each
+        ships a runtime ``bin-*`` bundle, which one the automatic selector would
+        pick for this host, and which tag appears installed right now.
+        """
+        try:
+            releases = self._github_releases(per_page=30)
+            if not releases:
+                return {
+                    "status": False,
+                    "message": "Could not fetch llama.cpp releases from GitHub.",
+                    "versions": [],
+                }
+
+            system = platform.system()
+            machine = platform.machine()
+            hardware = self.detect_hardware()
+
+            versions: List[Dict[str, Any]] = []
+            recommended_tag: Optional[str] = None
+            for release in releases:
+                assets = release.get("assets", [])
+                has_bundle = any(
+                    "bin-" in a.get("name", "").lower()
+                    and a.get("name", "").lower().endswith((".zip", ".tar.gz"))
+                    for a in assets
+                )
+                tag = release.get("tag_name") or release.get("name") or "?"
+                matches_host = False
+                if has_bundle:
+                    matches_host = _select_llama_asset(assets, system, machine, hardware) is not None
+                if matches_host and recommended_tag is None:
+                    recommended_tag = tag
+                versions.append(
+                    {
+                        "tag": tag,
+                        "name": release.get("name") or tag,
+                        "published_at": release.get("published_at"),
+                        "prerelease": bool(release.get("prerelease")),
+                        "has_bundle": has_bundle,
+                        "compatible": matches_host,
+                        "assets_count": len(assets),
+                    }
+                )
+
+            installed = self._list_installed_version()
+            build_versions = [v["tag"] for v in versions if v["has_bundle"]]
+            message = (
+                f"Found {len(build_versions)} release(s) with binary bundles. "
+                f"Recommended for this host: {recommended_tag or 'none'}."
+            )
+            return {
+                "status": True,
+                "message": message,
+                "installed": installed,
+                "recommended": recommended_tag,
+                "versions": versions,
+            }
+        except Exception as e:  # pragma: no cover - defensive
+            trace_exception(e)
+            return {"status": False, "message": f"Failed to list versions: {e}", "versions": []}
+
+    def install_binary_version(
+        self,
+        version: Optional[str] = None,
+        request_input: Optional[Callable[..., Optional[dict]]] = None,
+        **kwargs,
+    ) -> dict:
+        """Command entry: installs a *specific* llama.cpp release tag.
+
+        Args:
+            version: A release tag such as ``b6000``. When blank and an
+                interactive channel is available, the user picks from a
+                dropdown of recent releases that ship binaries.
+            request_input: Injected prompt hook (web/CLI) for version selection
+                and the from-source fallback confirmation.
+        """
+        try:
+            # Interactive version selection when none was supplied.
+            if (not version or not str(version).strip()) and callable(request_input):
+                listing = self.list_binary_versions()
+                build_versions = [
+                    v["tag"] for v in listing.get("versions", []) if v.get("has_bundle")
+                ]
+                if not build_versions:
+                    return {
+                        "status": False,
+                        "message": "No llama.cpp releases with binary bundles were found.",
+                    }
+                answer = request_input(
+                    {
+                        "title": "Install a specific llama.cpp version",
+                        "message": (
+                            "Pick a release tag to install. The one marked "
+                            f"recommended ({listing.get('recommended')}) matches this host best."
+                        ),
+                        "fields": [
+                            {
+                                "name": "version",
+                                "label": "llama.cpp release",
+                                "type": "select",
+                                "options": build_versions,
+                                "default": listing.get("recommended") or build_versions[0],
+                                "required": True,
+                                "help": f"{len(build_versions)} releases with binaries available.",
+                            }
+                        ],
+                    }
+                )
+                if not answer:
+                    return {"status": False, "message": "Version selection cancelled."}
+                version = answer.get("version")
+
+            if not version or not str(version).strip():
+                return {"status": False, "message": "No version specified."}
+            version = str(version).strip()
+
+            ASCIIColors.info(f"Installing llama.cpp release '{version}'...")
+
+            # Stop running servers so files are not locked during promotion.
+            for rf in list(self.servers_dir.glob("*.json")):
+                try:
+                    with open(rf, "r") as f:
+                        info = json.load(f)
+                    self._kill_server(info.get("model_name", rf.stem), info)
+                except Exception as e:
+                    ASCIIColors.warning(f"Could not stop server from {rf.name}: {e}")
+            self.model_name = None
+
+            # Fetch the requested release by tag.
+            assets: List[Dict[str, Any]] = []
+            for repo in self._RELEASE_REPOS:
+                try:
+                    resp = requests.get(
+                        f"https://api.github.com/repos/{repo}/releases/tags/{version}",
+                        headers={"Accept": "application/vnd.github+json"},
+                        timeout=30,
+                    )
+                    if resp.status_code == 404:
+                        continue
+                    resp.raise_for_status()
+                    assets = resp.json().get("assets", [])
+                    if assets:
+                        break
+                except Exception as exc:
+                    ASCIIColors.warning(f"Release lookup failed for {repo}/{version}: {exc}")
+
+            if not assets:
+                return {
+                    "status": False,
+                    "message": f"Could not find release '{version}' (or it has no assets).",
+                }
+
+            self.bin_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir = self.bin_dir / f".staging_{int(time.time() * 1000)}"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                self._install_into(staging_dir, assets)
+            except RuntimeError as install_err:
+                msg = str(install_err)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                needs_build = platform.system() == "Linux" and (
+                    "failed to start" in msg or "GLIBC" in msg or "GLIBCXX" in msg
+                )
+                if not needs_build:
+                    raise
+                should_build = True
+                if callable(request_input):
+                    answer = request_input(
+                        {
+                            "title": "Rebuild llama.cpp from source?",
+                            "message": (
+                                f"Release '{version}' cannot run on this host "
+                                f"(requires a newer glibc). Details: {msg[:300]}\n\n"
+                                "Build this version from source locally instead?"
+                            ),
+                            "fields": [
+                                {
+                                    "name": "build_from_source",
+                                    "label": "Build from source now",
+                                    "type": "bool",
+                                    "default": True,
+                                    "required": False,
+                                }
+                            ],
+                        }
+                    )
+                    if answer is not None:
+                        should_build = bool(answer.get("build_from_source", True))
+                if not should_build:
+                    return {
+                        "status": False,
+                        "message": (
+                            f"Release '{version}' is incompatible with this host "
+                            f"({msg[:200]}); the user declined the source build."
+                        ),
+                    }
+                return self.build_from_source()
+
+            self._promote_staging(staging_dir)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return {
+                "status": True,
+                "message": f"Installed llama.cpp release '{version}' successfully.",
+            }
+        except Exception as e:  # pragma: no cover - defensive
+            trace_exception(e)
+            return {"status": False, "message": f"Failed to install '{version}': {e}"}
 
     @staticmethod
     def _fetch_latest_build_assets() -> List[Dict[str, Any]]:
@@ -2953,20 +3255,58 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             build_dir = source_dir / "build"
             build_dir.mkdir(parents=True, exist_ok=True)
 
-            # Configure: enable the server + a sensible backend.
-            cfg_args = [cmake, "-B", str(build_dir), "-S", str(source_dir),
-                        "-DLLAMA_BUILD_SERVER=ON", "-DCMAKE_BUILD_TYPE=Release"]
-            if self.detect_hardware() == "cuda":
-                cfg_args.append("-DGGML_CUDA=ON")
-            ASCIIColors.info("Configuring llama.cpp build …")
-            subprocess.run(cfg_args, check=True, capture_output=True, text=True, timeout=1200)
-
-            ASCIIColors.info("Building llama-server (this can take a while) …")
-            subprocess.run(
-                [cmake, "--build", str(build_dir), "--config", "Release",
-                 "--target", "llama-server", "-j"],
-                check=True, capture_output=True, text=True, timeout=3600,
+            # Choose the backend. CUDA also requires the *toolkit* (``nvcc``),
+            # not just the driver, otherwise CMake's enable_language(CUDA)
+            # aborts with CMAKE_CUDA_COMPILER-NOTFOUND.
+            want_cuda = (
+                self.detect_hardware() == "cuda"
+                and self._cuda_toolkit_available()
             )
+            if self.detect_hardware() == "cuda" and not want_cuda:
+                ASCIIColors.warning(
+                    "NVIDIA GPU detected but the CUDA toolkit (nvcc) is not installed; "
+                    "building a CPU-only llama-server. Install the CUDA toolkit and "
+                    "rebuild to enable GPU acceleration."
+                )
+
+            def _configure_and_build(use_cuda: bool):
+                # Always start from a clean build dir so a failed CUDA configure
+                # does not poison the CPU retry.
+                if build_dir.exists():
+                    shutil.rmtree(build_dir, ignore_errors=True)
+                build_dir.mkdir(parents=True, exist_ok=True)
+                cfg_args = [cmake, "-B", str(build_dir), "-S", str(source_dir),
+                            "-DLLAMA_BUILD_SERVER=ON", "-DCMAKE_BUILD_TYPE=Release"]
+                if use_cuda:
+                    cfg_args.append("-DGGML_CUDA=ON")
+                ASCIIColors.info(
+                    f"Configuring llama.cpp build ({'CUDA' if use_cuda else 'CPU'}) 🏗️"
+                )
+                subprocess.run(cfg_args, check=True, capture_output=True, text=True, timeout=1200)
+                ASCIIColors.info("Building llama-server (this can take a while) ⏳")
+                subprocess.run(
+                    [cmake, "--build", str(build_dir), "--config", "Release",
+                     "--target", "llama-server", "-j"],
+                    check=True, capture_output=True, text=True, timeout=3600,
+                )
+
+            try:
+                _configure_and_build(want_cuda)
+            except subprocess.CalledProcessError as e:
+                if not want_cuda:
+                    detail = (e.stderr or e.stdout or str(e))[-1500:]
+                    return {"status": False, "message": f"Build failed: {detail}"}
+                # CUDA attempt failed at configure/build — retry CPU-only so the
+                # user still gets a working (if slower) server.
+                ASCIIColors.warning(
+                    "CUDA build failed; retrying as a CPU-only build. "
+                    f"CUDA error: {(e.stderr or e.stdout or str(e))[-400:]}"
+                )
+                try:
+                    _configure_and_build(False)
+                except subprocess.CalledProcessError as e2:
+                    detail = (e2.stderr or e2.stdout or str(e2))[-1500:]
+                    return {"status": False, "message": f"Build failed (CPU fallback): {detail}"}
 
             built = self._locate_server_binary(build_dir)
             if built is None:

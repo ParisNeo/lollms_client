@@ -377,3 +377,28 @@ commands:
         type: bool
       - name: message
         type: str
+
+  - name: list_binary_versions
+    title: List llama.cpp Binary Versions
+    description: "Lists recent llama.cpp release tags available on GitHub, whether each ships a runtime bundle compatible with this host, which one is recommended, and which version is currently installed."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: install_binary_version
+    title: Install a Specific llama.cpp Version
+    description: "Downloads and installs a chosen llama.cpp release tag (e.g. b6000). Leave the version blank to pick from a dropdown of available releases. The install is atomic and validated; a failed or incompatible build never replaces a working binary."
+    interactive: true
+    parameters:
+      - name: version
+        type: str
+        description: "Release tag to install (e.g. b6000). Leave blank to choose interactively."
+        required: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str

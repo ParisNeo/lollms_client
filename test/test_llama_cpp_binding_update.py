@@ -860,3 +860,116 @@ class TestRuntimeValidation:
         # here we directly assert the invariant: after a failed validation the
         # original exe is intact.
         assert exe.read_text(encoding="utf-8") == "KEEP_ME"
+
+
+class TestVersionCommands:
+    """Listing + installing specific llama.cpp versions."""
+
+    def test_list_binary_versions_marks_compatibility(self, binding, monkeypatch):
+        releases = [
+            {
+                "tag_name": "b9000",
+                "name": "b9000",
+                "prerelease": False,
+                "published_at": "2025-01-02",
+                "assets": [
+                    {"name": PLATFORM_NAME, "browser_download_url": "http://x/dl"},
+                    {"name": "not-a-bundle.txt", "browser_download_url": "http://x/t"},
+                ],
+            },
+            {
+                "tag_name": "nightly-tag.txt",
+                "name": "source only",
+                "assets": [{"name": "nightly-tag.txt", "browser_download_url": "http://x/n"}],
+            },
+        ]
+        monkeypatch.setattr(
+            lcs.LlamaCppServerBinding, "_github_releases",
+            classmethod(lambda cls, per_page=30: releases),
+        )
+        result = binding.list_binary_versions()
+        assert result["status"] is True
+        tags = [v["tag"] for v in result["versions"]]
+        assert "b9000" in tags
+        by_tag = {v["tag"]: v for v in result["versions"]}
+        assert by_tag["b9000"]["has_bundle"] is True
+        assert by_tag["b9000"]["compatible"] is True
+        assert by_tag["nightly-tag.txt"]["has_bundle"] is False
+
+    def test_install_binary_version_specific_tag(self, binding, monkeypatch):
+        """An explicit tag downloads its assets and promotes the binary."""
+        payload = TestAtomicInstall._zip_bundle({"build/bin/llama-server": "NEW_VER"})
+
+        class _FakeResponse:
+            def __init__(self, js=None, content=b""):
+                self._js = js
+                self._content = content
+                self.headers = {"content-length": str(len(content))}
+                self.status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._js
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def iter_content(self, chunk_size=65536):
+                for i in range(0, len(self._content), chunk_size):
+                    yield self._content[i:i + chunk_size]
+
+        def fake_get(url, *args, **kwargs):
+            if "releases/tags/" in url:
+                return _FakeResponse(js={"assets": [
+                    {"name": PLATFORM_NAME, "browser_download_url": "http://x/dl"}
+                ]})
+            return _FakeResponse(content=payload)
+
+        monkeypatch.setattr(lcs.requests, "get", fake_get)
+        # Stub validation so the fake archive promotes (promotion under test).
+        monkeypatch.setattr(binding, "_validate_binary_runs", lambda _p: (True, ""))
+
+        result = binding.install_binary_version("b9000")
+        assert result["status"] is True, result
+        assert "b9000" in result["message"]
+        assert binding._get_server_executable().exists()
+
+    def test_install_binary_version_interactive_selection(self, binding, monkeypatch):
+        """Blank version + request_input -> a select of build versions."""
+        monkeypatch.setattr(
+            binding, "list_binary_versions",
+            lambda: {
+                "status": True,
+                "recommended": "b9000",
+                "versions": [
+                    {"tag": "b9000", "has_bundle": True},
+                    {"tag": "b8000", "has_bundle": True},
+                    {"tag": "src-only", "has_bundle": False},
+                ],
+            },
+        )
+        captured = {}
+
+        def fake_request_input(spec):
+            captured["spec"] = spec
+            opts = spec["fields"][0]["options"]
+            captured["options"] = opts
+            return {"version": "b8000"}
+
+        # Stop the actual download: intercept install_binary_version's later work
+        # by providing a tag and asserting selection happened before any network.
+        # We let it fail gracefully after selection via an empty-asset path.
+        monkeypatch.setattr(lcs.requests, "get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no-net")))
+
+        binding.install_binary_version(version=None, request_input=fake_request_input)
+        assert captured["options"] == ["b9000", "b8000"]
+
+    def test_install_binary_version_none_when_not_specified(self, binding):
+        result = binding.install_binary_version(version=None)
+        assert result["status"] is False
+        assert "No version" in result["message"]
