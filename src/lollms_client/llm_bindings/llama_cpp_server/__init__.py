@@ -1287,45 +1287,60 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             available_models = []
             try:
                 available_models = [m.get("model_name") for m in self.list_models() if m.get("model_name")]
-            except Exception:
-                available_models = []
+            except Exception as e:
+                trace_exception(e)
+                ASCIIColors.warning(f"[bind_multimodal_model] list_models() failed: {e}")
             available_mmproj = []
             try:
                 available_mmproj = [m.get("model_name") or m.get("name") for m in self.list_mmproj_models()]
                 available_mmproj = [x for x in available_mmproj if x]
-            except Exception:
-                available_mmproj = []
+            except Exception as e:
+                trace_exception(e)
+                ASCIIColors.warning(f"[bind_multimodal_model] list_mmproj_models() failed: {e}")
+
+            # A ``select`` with no options would render as an empty/disabled
+            # dropdown in the UI, so fall back to a free-text field whenever the
+            # list is empty. The user can always type a filename, and the help
+            # text explains where files should live.
+            def _field(name: str, label: str, options: List[str], empty_help: str) -> Dict[str, Any]:
+                if options:
+                    return {
+                        "name": name,
+                        "label": label,
+                        "type": "select",
+                        "options": options,
+                        "required": True,
+                        "help": f"{len(options)} found in the models folder.",
+                    }
+                return {
+                    "name": name,
+                    "label": label,
+                    "type": "text",
+                    "required": True,
+                    "placeholder": "",
+                    "help": empty_help,
+                }
 
             fields = []
             if want_model:
                 fields.append(
-                    {
-                        "name": "model_name",
-                        "label": "Model to bind",
-                        "type": "select",
-                        "options": available_models,
-                        "required": True,
-                        "help": (
-                            "GGUF models found in the models folder."
-                            if available_models
-                            else f"No .gguf models found in {getattr(self, 'models_dir', 'the models folder')}."
-                        ),
-                    }
+                    _field(
+                        "model_name",
+                        "Model to bind",
+                        available_models,
+                        f"No .gguf models found in {getattr(self, 'models_dir', 'the models folder')}. "
+                        "Type the model filename exactly, or install a model first.",
+                    )
                 )
             if want_mmproj:
                 fields.append(
-                    {
-                        "name": "mmproj_name",
-                        "label": "Vision projector (mmproj)",
-                        "type": "select",
-                        "options": available_mmproj,
-                        "required": True,
-                        "help": (
-                            "Projector files found in the models folder."
-                            if available_mmproj
-                            else "No mmproj files found. Place the .mmproj.gguf next to the model, or use pull_model with mmproj_filename."
-                        ),
-                    }
+                    _field(
+                        "mmproj_name",
+                        "Vision projector (mmproj)",
+                        available_mmproj,
+                        "No mmproj files found. Type the projector filename, place the "
+                        ".mmproj.gguf next to the model, or use pull_model with mmproj_filename.",
+                    )
                 )
 
             answer = request_input(

@@ -603,6 +603,30 @@ class TestInteractiveBind:
         assert result["status"] is True
         assert captured["registry"]["model-a.gguf"] == "mmproj-a.gguf"
 
+    def test_interactive_empty_options_fall_back_to_text(self, binding, monkeypatch):
+        """With no models/projectors on disk, fields must degrade to text inputs."""
+        monkeypatch.setattr(binding, "list_models", lambda: [])
+        monkeypatch.setattr(binding, "list_mmproj_models", lambda: [])
+
+        captured = {}
+        def fake_request_input(spec):
+            captured["spec"] = spec
+            return {"model_name": "typed-model.gguf", "mmproj_name": "typed-proj.gguf"}
+
+        import pathlib
+        monkeypatch.setattr(binding, "_load_mm_registry", lambda: {})
+        monkeypatch.setattr(binding, "_save_mm_registry", lambda reg: captured.update(registry=dict(reg)))
+        monkeypatch.setattr(binding, "_get_server_info", lambda name: None)
+        monkeypatch.setattr(binding, "models_dir", pathlib.Path("."))
+        monkeypatch.setattr(pathlib.Path, "exists", lambda self: True)
+
+        result = binding.bind_multimodal_model(request_input=fake_request_input)
+
+        fields = {f["name"]: f for f in captured["spec"]["fields"]}
+        assert fields["model_name"]["type"] == "text"
+        assert fields["mmproj_name"]["type"] == "text"
+        assert result["status"] is True
+
     def test_interactive_cancelled_returns_error(self, binding, monkeypatch):
         monkeypatch.setattr(binding, "list_models", lambda: [{"model_name": "m.gguf"}])
         monkeypatch.setattr(binding, "list_mmproj_models", lambda: [{"model_name": "p.gguf"}])

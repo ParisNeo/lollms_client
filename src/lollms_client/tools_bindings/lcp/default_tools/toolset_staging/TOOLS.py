@@ -581,6 +581,16 @@ def tool_stage_list_stageable(env: Optional[Any] = None) -> Dict[str, Any]:
     """
     workspace = _workspace_root(env)
     candidates = _list_candidate_toolsets(workspace, env)
+    try:
+        import logging as _lg
+        _lg.getLogger("lollms.lcp.toolset_staging").info(
+            "[LOLLMS_DEBUG][list_stageable] workspace=%s env_ws=%s declared=%s count=%d cands=%s", workspace,
+            getattr(env, "workspace_path", None) if env is not None else None,
+            list(_DECLARED_STAGING_PATHS), len(candidates),
+            [c.get("folder") for c in candidates],
+        )
+    except Exception:
+        pass
     reg = load_registry(workspace)
     staged_names = [s["name"] for s in reg["staged"]]
 
