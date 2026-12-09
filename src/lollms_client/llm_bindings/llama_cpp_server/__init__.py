@@ -15,7 +15,7 @@ import json
 import yaml
 import atexit
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Union, Callable
+from typing import Optional, List, Dict, Any, Union, Callable, Tuple
 
 
 import pipmaster as pm
@@ -468,6 +468,8 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         "pull_model": "pull_model",
         "bind_multimodal_model": "bind_multimodal_model",
         "unload_model": "unload_model",
+        "binary_info": "binary_info",
+        "build_from_source": "build_from_source",
     }
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -704,6 +706,69 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 return t.getnames()
         raise RuntimeError(f"Unsupported archive format: {archive.name}")
 
+    @staticmethod
+    def _get_host_glibc_version() -> Optional[tuple]:
+        """Return the host glibc ``(major, minor)`` on Linux, or None if unknown.
+
+        Modern llama.cpp Linux builds are produced on Ubuntu 24.04+ and require
+        GLIBC >= 2.38. On older distros those binaries fail to load with
+        ``version `GLIBC_2.38' not found``. Knowing the host glibc lets us fail
+        fast with an actionable message instead of installing a dead binary.
+        """
+        if platform.system() != "Linux":
+            return None
+        try:
+            out = subprocess.run(
+                ["ldd", "--version"],
+                capture_output=True, text=True, timeout=10,
+            )
+            text = (out.stdout or "") + (out.stderr or "")
+            import re as _re
+
+            m = _re.search(r"(\d+)\.(\d+)", text)
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            pass
+        return None
+
+    def _validate_binary_runs(self, binary: Path) -> Tuple[bool, str]:
+        """Run ``<binary> --version`` (or ``--help``) and report whether it loads.
+
+        Returns ``(ok, detail)``. A binary whose shared libraries cannot be
+        resolved (e.g. a GLIBC mismatch, missing CUDA runtime) exits non-zero
+        with a linker error on stderr; we detect that so we never promote a
+        binary that cannot start.
+        """
+        for flag in ("--version", "--help", "-h"):
+            try:
+                proc = subprocess.run(
+                    [str(binary), flag],
+                    capture_output=True, text=True, timeout=30,
+                )
+            except Exception as e:
+                return (False, f"failed to execute: {e}")
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            low = combined.lower()
+            # Loader failures: GLIBC/GLIBCXX version not found, missing .so, etc.
+            if any(
+                tok in low
+                for tok in (
+                    "glibc_",
+                    "glibcxx_",
+                    "version `",
+                    "error while loading shared libraries",
+                    "cannot open shared object file",
+                    "not found (required by",
+                )
+            ):
+                return (False, combined.strip()[:1500])
+            # A normal binary returns 0 (or 1 for --help on some builds) and
+            # prints a banner/usage. Accept anything that is not a loader error.
+            if proc.returncode in (0, 1):
+                return (True, combined.strip()[:500])
+        return (False, "binary did not respond to --version/--help")
+
     def _install_into(self, staging_dir: Path, assets: List[Dict[str, Any]]) -> None:
         """Downloads, extracts and validates the release into *staging_dir*.
 
@@ -770,6 +835,30 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         normalised = staging_dir / canonical
         if binary != normalised:
             shutil.move(str(binary), str(normalised))
+
+        # Runtime validation: refuse to stage a binary that cannot actually
+        # start on this host (e.g. a GLIBC/GLIBCXX or missing-runtime mismatch).
+        # This is what prevents an "update" from installing a dead binary over
+        # a working one.
+        ok, detail = self._validate_binary_runs(normalised)
+        if not ok:
+            glibc = self._get_host_glibc_version()
+            hint = ""
+            if glibc:
+                gv = f"{glibc[0]}.{glibc[1]}"
+                if glibc < (2, 38):
+                    hint = (
+                        f" Your system glibc is {gv}; the latest llama.cpp builds "
+                        f"require GLIBC >= 2.38. Build llama.cpp from source, use the "
+                        f"official Docker image, or upgrade the OS to a distro with "
+                        f"glibc >= 2.38."
+                    )
+                else:
+                    hint = f" (host glibc {gv})."
+            raise RuntimeError(
+                f"The downloaded '{canonical}' binary failed to start on this "
+                f"system.{hint} Loader output: {detail}"
+            )
 
     def install_llama_cpp(self, force: bool = False) -> dict:
         """Downloads and installs the latest llama.cpp server binaries.
@@ -2497,6 +2586,156 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             if progress_callback:
                 progress_callback({"status": "error", "message": err})
             return {"status": False, "error": err}
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Binary diagnostics & source build fallback
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def binary_info(self) -> dict:
+        """Diagnose the installed ``llama-server`` binary and host runtime.
+
+        Returns whether the binary exists and actually runs, the host glibc
+        version (Linux), and the loader error verbatim when it cannot start.
+        This lets users understand *why* a prebuilt update fails (e.g. the
+        modern builds require GLIBC >= 2.38) without reading server logs.
+        """
+        exe = self._get_server_executable()
+        info: Dict[str, Any] = {
+            "path": str(exe),
+            "exists": exe.exists(),
+            "host_glibc": self._get_host_glibc_version(),
+            "platform": platform.system(),
+            "machine": platform.machine(),
+            "runs": False,
+            "loader_error": None,
+        }
+        if exe.exists():
+            ok, detail = self._validate_binary_runs(exe)
+            info["runs"] = ok
+            if not ok:
+                info["loader_error"] = detail
+                glibc = info["host_glibc"]
+                if glibc and glibc < (2, 38):
+                    info["hint"] = (
+                        f"Host glibc {glibc[0]}.{glibc[1]} is too old for the "
+                        f"prebuilt binaries (need GLIBC >= 2.38). Run "
+                        f"'build_from_source' to compile llama.cpp locally, or "
+                        f"use the official Docker image / upgrade the OS."
+                    )
+        else:
+            info["hint"] = "No binary installed. Run the 'update' or 'install_sdcpp' command."
+        return info
+
+    def build_from_source(self) -> dict:
+        """Build ``llama-server`` from source (fallback for old-glibc hosts).
+
+        Clones llama.cpp, configures with CMake (using the detected backend),
+        and installs the resulting ``llama-server`` into ``bin_dir``. This is
+        the reliable remediation when prebuilt Linux binaries require a newer
+        glibc than the host provides.
+
+        Requires a C++ toolchain and CMake ≥ 3.14 (git optional — a source
+        tarball is used as fallback). Returns ``{"status", "message"}``.
+        """
+        import tempfile
+
+        if self._locate_server_binary(self.bin_dir) is not None:
+            ok, _ = self._validate_binary_runs(self._get_server_executable())
+            if ok:
+                return {"status": True, "message": "A working binary is already installed."}
+
+        # Toolchain check.
+        cmake = shutil.which("cmake")
+        if not cmake:
+            return {
+                "status": False,
+                "message": (
+                    "CMake not found. Install build tools (cmake + a C++ compiler), "
+                    "or use the official llama.cpp Docker image on this host."
+                ),
+            }
+
+        source_dir: Optional[Path] = None
+        build_root = Path(tempfile.mkdtemp(prefix="llamacpp_src_"))
+        try:
+            # Obtain sources: prefer git clone, fall back to release tarball.
+            git = shutil.which("git")
+            cloned = False
+            if git:
+                try:
+                    ASCIIColors.info("Cloning llama.cpp (shallow) …")
+                    subprocess.run(
+                        [git, "clone", "--depth", "1",
+                         "https://github.com/ggml-org/llama.cpp.git", str(build_root / "src")],
+                        check=True, capture_output=True, text=True, timeout=600,
+                    )
+                    source_dir = build_root / "src"
+                    cloned = True
+                except Exception as exc:
+                    ASCIIColors.warning(f"git clone failed ({exc}); trying tarball …")
+            if not cloned:
+                ASCIIColors.info("Downloading llama.cpp source tarball …")
+                tarball = build_root / "src.tar.gz"
+                self._download_to(
+                    "https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz",
+                    tarball,
+                )
+                extract_dir = build_root / "extract"
+                extract_dir.mkdir(parents=True, exist_ok=True)
+                self._extract_archive(tarball, extract_dir)
+                tops = [p for p in extract_dir.iterdir() if p.is_dir()]
+                if not tops:
+                    return {"status": False, "message": "Source tarball was empty."}
+                source_dir = tops[0]
+
+            build_dir = source_dir / "build"
+            build_dir.mkdir(parents=True, exist_ok=True)
+
+            # Configure: enable the server + a sensible backend.
+            cfg_args = [cmake, "-B", str(build_dir), "-S", str(source_dir),
+                        "-DLLAMA_BUILD_SERVER=ON", "-DCMAKE_BUILD_TYPE=Release"]
+            if self.detect_hardware() == "cuda":
+                cfg_args.append("-DGGML_CUDA=ON")
+            ASCIIColors.info("Configuring llama.cpp build …")
+            subprocess.run(cfg_args, check=True, capture_output=True, text=True, timeout=1200)
+
+            ASCIIColors.info("Building llama-server (this can take a while) …")
+            subprocess.run(
+                [cmake, "--build", str(build_dir), "--config", "Release",
+                 "--target", "llama-server", "-j"],
+                check=True, capture_output=True, text=True, timeout=3600,
+            )
+
+            built = self._locate_server_binary(build_dir)
+            if built is None:
+                return {"status": False, "message": "Build finished but no llama-server artifact was found."}
+
+            # Validate the freshly-built binary before promoting.
+            ok, detail = self._validate_binary_runs(built)
+            if not ok:
+                return {"status": False, "message": f"Built binary failed to run: {detail}"}
+
+            # Promote into bin_dir (co-locating runtime libs).
+            destination = self._get_server_executable()
+            shutil.copy2(built, destination)
+            for sibling in built.parent.iterdir():
+                if sibling.is_file() and sibling.name != built.name and (
+                    sibling.suffix in (".so", ".dll", ".dylib")
+                    or ".so." in sibling.name
+                ):
+                    shutil.copy2(sibling, self.bin_dir / sibling.name)
+            if platform.system() != "Windows":
+                os.chmod(destination, 0o755)
+
+            ASCIIColors.success("llama.cpp built and installed from source.")
+            return {"status": True, "message": "llama.cpp built from source and installed successfully."}
+        except subprocess.CalledProcessError as exc:
+            tail = (exc.stderr or exc.stdout or "")[-2000:]
+            return {"status": False, "message": f"Build failed: {tail}"}
+        except Exception as exc:
+            return {"status": False, "message": f"Build failed: {exc}"}
+        finally:
+            shutil.rmtree(build_root, ignore_errors=True)
 
     # ──────────────────────────────────────────────────────────────────────────
     # Cleanup

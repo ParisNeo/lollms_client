@@ -16,6 +16,8 @@ Available bindings:
     - open_router    : OpenRouter multimodal chat-completion image models.
     - openai         : OpenAI gpt-image / DALL-E family (also OpenAI-compatible
                        servers: Ollama, LM Studio, vLLM, LocalAI, …).
+    - sdcpp          : Native stable-diffusion.cpp — offline GGUF/SafeTensors
+                       diffusion (FLUX, SDXL, SD3, Qwen-Image) via sd/sd-server.
     - stability_ai   : Stability AI Stable Diffusion 3 / SDXL API.
     - vllm_omni      : vLLM-Omni image generation models.
 

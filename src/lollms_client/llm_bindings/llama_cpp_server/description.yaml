@@ -356,3 +356,23 @@ commands:
       - name: message
         type: str
         description: "Detailed status message or error description"
+
+  - name: binary_info
+    title: Diagnose llama.cpp Binary
+    description: "Reports whether the installed llama-server actually runs on this host, the host glibc version, and the exact loader error (e.g. a GLIBC mismatch) when it cannot start."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: build_from_source
+    title: Build llama.cpp From Source
+    description: "Clones and compiles llama-server with CMake and installs it into the binaries folder. Use this when prebuilt Linux binaries are incompatible with the host (e.g. require GLIBC >= 2.38). Requires cmake and a C++ toolchain."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str

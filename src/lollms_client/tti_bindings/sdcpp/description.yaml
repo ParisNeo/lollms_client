@@ -1,0 +1,167 @@
+
+title: "stable-diffusion.cpp (SDCPP)"
+author: "ParisNeo"
+version: 1.0.0
+binding_name: "sdcpp"
+description: |
+  Runs the native **stable-diffusion.cpp** executable to generate images fully
+  offline from GGUF / SafeTensors diffusion models (FLUX, SDXL, SD3, Qwen-Image…).
+
+  **Binary management:** the `sd` / `sd-server` binary is installed and updated
+  from GitHub releases with an atomic, non-destructive pipeline. Use the
+  `install_sdcpp` and `update` commands.
+
+  **Server + CLI:** generation prefers the HTTP server (`sd-server`) and falls
+  back to one-shot CLI mode (`sd -M txt2img …`) when the build ships no server.
+
+  **Models:** install GGUF diffusion models from Hugging Face with `pull_model`
+  (files are flattened into the models folder). Curated presets are available as
+  one-click templates below.
+
+global_input_parameters:
+  - name: models_path
+    type: str
+    description: "Directory containing GGUF diffusion model files."
+    mandatory: false
+    default: ""
+  - name: binaries_path
+    type: str
+    description: "Directory containing the sd/sd-server binary."
+    mandatory: false
+    default: ""
+  - name: host
+    type: str
+    description: "Interface the sd server binds to."
+    mandatory: false
+    default: "127.0.0.1"
+  - name: port
+    type: int
+    description: "Dedicated server port (0 = auto-assign)."
+    mandatory: false
+    default: 0
+  - name: auto_install
+    type: bool
+    description: "Download the sd binary automatically on first use if it is missing."
+    mandatory: false
+    default: true
+
+model_input_parameters:
+  - name: model_name
+    type: str
+    description: "GGUF diffusion model filename to load."
+    mandatory: false
+    default: ""
+  - name: steps
+    type: int
+    description: "Number of inference steps."
+    mandatory: false
+    default: 20
+  - name: guidance_scale
+    type: float
+    description: "Classifier-free guidance (cfg) scale."
+    mandatory: false
+    default: 7.0
+  - name: width
+    type: int
+    description: "Default output width."
+    mandatory: false
+    default: 512
+  - name: height
+    type: int
+    description: "Default output height."
+    mandatory: false
+    default: 512
+  - name: seed
+    type: int
+    description: "Default seed (-1 = random)."
+    mandatory: false
+    default: -1
+  - name: sampler
+    type: str
+    description: "Sampling method (euler_a, euler, heun, dpm2, dpmpp2m, …)."
+    mandatory: false
+    default: "euler_a"
+
+commands:
+  - name: install_sdcpp
+    title: "Install / Repair stable-diffusion.cpp"
+    description: "Downloads and installs the latest stable-diffusion.cpp binaries for this platform (atomic; keeps the existing binary on failure)."
+    parameters:
+      - name: force
+        type: bool
+        description: "Reinstall even if a binary is already present."
+        mandatory: false
+        default: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: update
+    title: "Update stable-diffusion.cpp"
+    description: "Stops any running sd server, then reinstalls the latest stable-diffusion.cpp binaries."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: pull_model
+    title: "Pull Diffusion Model from Hugging Face"
+    description: "Downloads a GGUF diffusion model from Hugging Face into the models folder (flattened to its basename)."
+    parameters:
+      - name: repo_id
+        type: str
+        description: "Hugging Face repository ID (e.g. city96/FLUX.1-dev-gguf)."
+        mandatory: true
+      - name: filename
+        type: str
+        description: "GGUF filename inside the repo."
+        mandatory: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+    callback:
+      - name: status
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: FLUX.1-dev Q4_0
+        description: FLUX.1-dev GGUF Q4_0 (good quality, ~7GB).
+        size: "~7 GB (Q4_0)"
+        parameters:
+          repo_id: city96/FLUX.1-dev-gguf
+          filename: flux1-dev-Q4_0.gguf
+      - name: FLUX.1-dev Q8_0
+        description: FLUX.1-dev GGUF Q8_0 (higher quality, larger).
+        size: "~12.7 GB (Q8_0)"
+        parameters:
+          repo_id: city96/FLUX.1-dev-gguf
+          filename: flux1-dev-Q8_0.gguf
+      - name: Qwen-Image Q4_K_S
+        description: Qwen-Image GGUF Q4_K_S (~7GB).
+        size: "~7 GB (Q4_K_S)"
+        parameters:
+          repo_id: city96/Qwen-Image-gguf
+          filename: qwen-image-Q4_K_S.gguf
+      - name: SDXL Base 1.0 (fp16)
+        description: SDXL base model (SafeTensors, ~6.9GB).
+        size: "~6.9 GB (fp16)"
+        parameters:
+          repo_id: stabilityai/stable-diffusion-xl-base-1.0
+          filename: sd_xl_base_1.0.safetensors
+
+  - name: unload_model
+    title: "Unload Model"
+    description: "Stops the running sd server to free VRAM/RAM."
+    parameters: []
+    output:
+      - name: status
+        type: bool

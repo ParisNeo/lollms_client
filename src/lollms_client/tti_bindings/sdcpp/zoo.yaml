@@ -1,0 +1,34 @@
+
+# Curated catalog of diffusion models known to work with stable-diffusion.cpp.
+# Each entry: repo (Hugging Face), file (GGUF/SafeTensors), size hint, family.
+models:
+  - name: FLUX.1-dev Q4_0
+    repo: city96/FLUX.1-dev-gguf
+    file: flux1-dev-Q4_0.gguf
+    family: flux
+    size: "~7 GB"
+    description: "FLUX.1-dev GGUF Q4_0 — balanced quality/size."
+  - name: FLUX.1-dev Q8_0
+    repo: city96/FLUX.1-dev-gguf
+    file: flux1-dev-Q8_0.gguf
+    family: flux
+    size: "~12.7 GB"
+    description: "FLUX.1-dev GGUF Q8_0 — higher quality."
+  - name: FLUX.1-schnell Q4_0
+    repo: city96/FLUX.1-schnell-gguf
+    file: flux1-schnell-Q4_0.gguf
+    family: flux
+    size: "~7 GB"
+    description: "FLUX.1-schnell (fast, few-step) GGUF Q4_0."
+  - name: Qwen-Image Q4_K_S
+    repo: city96/Qwen-Image-gguf
+    file: qwen-image-Q4_K_S.gguf
+    family: qwen
+    size: "~7 GB"
+    description: "Qwen-Image GGUF Q4_K_S."
+  - name: SDXL Base 1.0
+    repo: stabilityai/stable-diffusion-xl-base-1.0
+    file: sd_xl_base_1.0.safetensors
+    family: sdxl
+    size: "~6.9 GB"
+    description: "SDXL base 1.0 (fp16 SafeTensors)."
