@@ -317,16 +317,17 @@ commands:
 
   - name: bind_multimodal_model
     title: Bind Vision Projector
-    description: "Explicitly associates a GGUF model with an mmproj file."
+    description: "Explicitly associates a GGUF model with an mmproj file. Leave the fields blank to pick from the models and projectors actually present on disk — the command then asks you interactively."
+    interactive: true
     parameters:
       - name: model_name
         type: str
-        description: "GGUF model filename."
-        mandatory: true
+        description: "GGUF model filename. Leave blank to choose from the installed models."
+        mandatory: false
       - name: mmproj_name
         type: str
-        description: "mmproj GGUF filename."
-        mandatory: true
+        description: "mmproj GGUF filename. Leave blank to choose from the available projectors."
+        mandatory: false
     output:
       - name: status
         type: bool

@@ -421,7 +421,16 @@ def is_binary_file(file_path: Union[str, Path]) -> bool:
             chunk = f.read(4096)
             return b"\x00" in chunk
     except Exception:
-        return True
+        # A read error (e.g. a transient PermissionError while another writer
+        # holds the file) says NOTHING about the content being binary. Treating
+        # it as binary is catastrophic: callers substitute a "[Non-textual
+        # file ...]" placeholder for the source, and a subsequent rewrite can
+        # persist that placeholder back over the real file (silent data loss).
+        # Fall back to the extension: known-text suffixes are text; only
+        # unknown extensions still default conservatively to binary.
+        if p.suffix.lower() in _EXPLICIT_BINARY_EXTS:
+            return True
+        return False
 
 def is_binary_content(content: str) -> bool:
     """Checks whether a string contains non-textual binary markers."""

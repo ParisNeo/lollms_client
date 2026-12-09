@@ -90,3 +90,251 @@ models:
       - file: mmproj-F32.gguf
         size_gb: 1.27
         notes: clip vision projector (f32)
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # General-purpose text / instruct families
+  # ──────────────────────────────────────────────────────────────────────────
+
+  bartowski/Llama-3.2-3B-Instruct-GGUF:
+    name: Llama-3.2-3B-Instruct
+    repo: bartowski/Llama-3.2-3B-Instruct-GGUF
+    description: >-
+      Meta Llama 3.2 3B instruction-tuned model. Compact, fast, and strong at
+      everyday reasoning, summarisation, and tool use — a great default for
+      laptops and small GPUs.
+    context_size: 131072
+    tags: [meta, llama-3.2, instruct, small]
+    variants:
+      - file: Llama-3.2-3B-Instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 2.02
+        notes: recommended balance of quality/size
+      - file: Llama-3.2-3B-Instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 2.32
+      - file: Llama-3.2-3B-Instruct-Q6_K.gguf
+        quant: Q6_K
+        size_gb: 2.65
+      - file: Llama-3.2-3B-Instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 3.42
+
+  bartowski/Llama-3.3-70B-Instruct-GGUF:
+    name: Llama-3.3-70B-Instruct
+    repo: bartowski/Llama-3.3-70B-Instruct-GGUF
+    description: >-
+      Meta Llama 3.3 70B instruction model — near frontier-class quality for
+      reasoning, coding, and long-context tasks. Requires a large GPU or
+      aggressive quantisation.
+    context_size: 131072
+    tags: [meta, llama-3.3, instruct, large]
+    variants:
+      - file: Llama-3.3-70B-Instruct-Q3_K_M.gguf
+        quant: Q3_K_M
+        size_gb: 32.6
+        notes: tight-memory option (quality loss)
+      - file: Llama-3.3-70B-Instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 42.5
+        notes: recommended balance
+      - file: Llama-3.3-70B-Instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 49.9
+      - file: Llama-3.3-70B-Instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 75.0
+
+  bartowski/Mistral-Nemo-Instruct-2407-GGUF:
+    name: Mistral-Nemo-Instruct-2407
+    repo: bartowski/Mistral-Nemo-Instruct-2407-GGUF
+    description: >-
+      Mistral AI & NVIDIA 12B instruct model with a 128k context window.
+      Excellent multilingual reasoning and long-document handling at moderate
+      size.
+    context_size: 131072
+    tags: [mistral, nemo, instruct, multilingual]
+    variants:
+      - file: Mistral-Nemo-Instruct-2407-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 7.48
+        notes: recommended balance
+      - file: Mistral-Nemo-Instruct-2407-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 8.73
+      - file: Mistral-Nemo-Instruct-2407-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 13.1
+
+  bartowski/Qwen2.5-7B-Instruct-GGUF:
+    name: Qwen2.5-7B-Instruct
+    repo: bartowski/Qwen2.5-7B-Instruct-GGUF
+    description: >-
+      Alibaba Qwen2.5 7B instruct model. Strong at coding, math, structured
+      output, and multilingual tasks; a popular generalist at 7B scale.
+    context_size: 32768
+    tags: [qwen, qwen2.5, instruct, coding, math]
+    variants:
+      - file: Qwen2.5-7B-Instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 4.68
+        notes: recommended balance
+      - file: Qwen2.5-7B-Instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 5.44
+      - file: Qwen2.5-7B-Instruct-Q6_K.gguf
+        quant: Q6_K
+        size_gb: 6.25
+      - file: Qwen2.5-7B-Instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 8.10
+
+  bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:
+    name: Qwen2.5-Coder-7B-Instruct
+    repo: bartowski/Qwen2.5-Coder-7B-Instruct-GGUF
+    description: >-
+      Qwen2.5-Coder 7B instruct model, specialised for code generation,
+      completion, and repair across many languages with fill-in-the-middle.
+    context_size: 32768
+    tags: [qwen, qwen2.5-coder, coding, instruct]
+    variants:
+      - file: Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 4.68
+        notes: recommended balance
+      - file: Qwen2.5-Coder-7B-Instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 5.44
+      - file: Qwen2.5-Coder-7B-Instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 8.10
+
+  bartowski/gemma-2-9b-it-GGUF:
+    name: gemma-2-9b-it
+    repo: bartowski/gemma-2-9b-it-GGUF
+    description: >-
+      Google Gemma 2 9B instruction-tuned model. High-quality, efficient
+      reasoning with an 8k context window.
+    context_size: 8192
+    tags: [google, gemma-2, instruct]
+    variants:
+      - file: gemma-2-9b-it-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 5.77
+        notes: recommended balance
+      - file: gemma-2-9b-it-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 6.72
+      - file: gemma-2-9b-it-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 9.71
+
+  bartowski/Phi-3.5-mini-instruct-GGUF:
+    name: Phi-3.5-mini-instruct
+    repo: bartowski/Phi-3.5-mini-instruct-GGUF
+    description: >-
+      Microsoft Phi-3.5-mini 3.8B instruct model. Small yet capable at
+      reasoning and coding; runs comfortably on modest hardware.
+    context_size: 131072
+    tags: [microsoft, phi-3.5, instruct, small]
+    variants:
+      - file: Phi-3.5-mini-instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 2.39
+        notes: recommended balance
+      - file: Phi-3.5-mini-instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 2.77
+      - file: Phi-3.5-mini-instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 4.05
+
+  bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF:
+    name: DeepSeek-R1-Distill-Qwen-7B
+    repo: bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF
+    description: >-
+      DeepSeek R1 reasoning distilled into Qwen 7B. Produces explicit
+      chain-of-thought reasoning; strong at math and logic at small size.
+    context_size: 131072
+    tags: [deepseek, r1, reasoning, qwen, distill]
+    variants:
+      - file: DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 4.68
+        notes: recommended balance
+      - file: DeepSeek-R1-Distill-Qwen-7B-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 5.44
+      - file: DeepSeek-R1-Distill-Qwen-7B-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 8.10
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Vision / multimodal families (model + mmproj projector)
+  # ──────────────────────────────────────────────────────────────────────────
+
+  bartowski/Qwen2-VL-7B-Instruct-GGUF:
+    name: Qwen2-VL-7B-Instruct
+    repo: bartowski/Qwen2-VL-7B-Instruct-GGUF
+    description: >-
+      Alibaba Qwen2-VL 7B vision-language model. Reads images, charts, and
+      documents alongside text. Requires the matching mmproj projector (bound
+      automatically on install).
+    context_size: 32768
+    tags: [qwen, qwen2-vl, vision, multimodal]
+    variants:
+      - file: Qwen2-VL-7B-Instruct-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 4.68
+        notes: recommended balance
+      - file: Qwen2-VL-7B-Instruct-Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 5.44
+      - file: Qwen2-VL-7B-Instruct-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 8.10
+    mmproj_files:
+      - file: mmproj-Qwen2-VL-7B-Instruct-f16.gguf
+        size_gb: 1.36
+        notes: vision projector (f16)
+
+  bartowski/llava-v1.6-mistral-7b-hf-GGUF:
+    name: llava-v1.6-mistral-7b
+    repo: bartowski/llava-v1.6-mistral-7b-hf-GGUF
+    description: >-
+      LLaVA 1.6 (Mistral 7B backbone) vision-language model for image
+      understanding and visual question answering.
+    context_size: 4096
+    tags: [llava, vision, multimodal, mistral]
+    variants:
+      - file: llava-v1.6-mistral-7b.Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 4.74
+        notes: recommended balance
+      - file: llava-v1.6-mistral-7b.Q5_K_M.gguf
+        quant: Q5_K_M
+        size_gb: 5.50
+    mmproj_files:
+      - file: llava-v1.6-mistral-7b.mmproj-f16.gguf
+        size_gb: 0.62
+        notes: vision projector (f16)
+
+  bartowski/MiniCPM-V-2_6-GGUF:
+    name: MiniCPM-V-2.6
+    repo: bartowski/MiniCPM-V-2_6-GGUF
+    description: >-
+      OpenBMB MiniCPM-V 2.6 8B vision-language model with strong OCR and
+      document understanding; efficient for an 8B multimodal model.
+    context_size: 32768
+    tags: [minicpm, vision, multimodal, ocr]
+    variants:
+      - file: MiniCPM-V-2_6-Q4_K_M.gguf
+        quant: Q4_K_M
+        size_gb: 5.30
+        notes: recommended balance
+      - file: MiniCPM-V-2_6-Q8_0.gguf
+        quant: Q8_0
+        size_gb: 8.70
+    mmproj_files:
+      - file: mmproj-model-f16.gguf
+        size_gb: 1.03
+        notes: vision projector (f16)

@@ -566,6 +566,98 @@ class TestAtomicInstall:
         assert not list(binding.bin_dir.glob(".staging_*"))
 
 
+class TestInteractiveBind:
+    """bind_multimodal_model must offer a select form when names are omitted."""
+
+    def test_interactive_offers_model_and_mmproj_options(self, binding, monkeypatch):
+        # Fake on-disk models/projectors returned by the list helpers.
+        monkeypatch.setattr(binding, "list_models", lambda: [
+            {"model_name": "model-a.gguf"}, {"model_name": "model-b.gguf"},
+        ])
+        monkeypatch.setattr(binding, "list_mmproj_models", lambda: [
+            {"model_name": "mmproj-a.gguf"},
+        ])
+
+        captured = {}
+        def fake_request_input(spec):
+            captured["spec"] = spec
+            # Simulate the user picking from the two selects.
+            return {"model_name": "model-a.gguf", "mmproj_name": "mmproj-a.gguf"}
+
+        # The registry write + server probing are irrelevant here; stub them.
+        monkeypatch.setattr(binding, "_load_mm_registry", lambda: {})
+        monkeypatch.setattr(binding, "_save_mm_registry", lambda reg: captured.update(registry=dict(reg)))
+        monkeypatch.setattr(binding, "_get_server_info", lambda name: None)
+        monkeypatch.setattr(binding, "models_dir", __import__("pathlib").Path("."))
+        # Both target files must "exist" for the post-selection validation.
+        import pathlib
+        monkeypatch.setattr(pathlib.Path, "exists", lambda self: True)
+
+        result = binding.bind_multimodal_model(request_input=fake_request_input)
+
+        fields = {f["name"]: f for f in captured["spec"]["fields"]}
+        assert fields["model_name"]["type"] == "select"
+        assert "model-a.gguf" in fields["model_name"]["options"]
+        assert fields["mmproj_name"]["type"] == "select"
+        assert "mmproj-a.gguf" in fields["mmproj_name"]["options"]
+        assert result["status"] is True
+        assert captured["registry"]["model-a.gguf"] == "mmproj-a.gguf"
+
+    def test_interactive_cancelled_returns_error(self, binding, monkeypatch):
+        monkeypatch.setattr(binding, "list_models", lambda: [{"model_name": "m.gguf"}])
+        monkeypatch.setattr(binding, "list_mmproj_models", lambda: [{"model_name": "p.gguf"}])
+        # request_input returns None when the user cancels / times out.
+        result = binding.bind_multimodal_model(request_input=lambda spec: None)
+        assert result["status"] is False
+        assert "selection" in result["error"].lower()
+
+
+class TestZooCatalog:
+    """The flat zoo catalogue must be list-shaped and index-stable."""
+
+    def test_flat_catalog_is_list_with_stable_indices(self, binding):
+        rows = binding._build_flat_zoo_catalog()
+        assert isinstance(rows, list) and rows, "zoo must not be empty"
+        # Indices are a contiguous 0..N-1 range so the admin UI can address rows.
+        assert [r["index"] for r in rows] == list(range(len(rows)))
+        # Every row carries the fields the front-end renders.
+        for r in rows:
+            assert r["repo"] and r["filename"]
+            assert "has_mmproj" in r and "size_gb" in r
+
+    def test_list_models_zoo_matches_flat_builder(self, binding):
+        assert binding.list_models_zoo() == binding._build_flat_zoo_catalog()
+
+    def test_install_model_is_download_alias(self, binding, monkeypatch):
+        captured = {}
+
+        def fake_download(index, progress_callback=None, model_id=None):
+            captured.update(index=index, model_id=model_id, cb=progress_callback)
+            return {"status": True}
+
+        monkeypatch.setattr(binding, "download_from_zoo", fake_download)
+        sink = lambda d: None
+        result = binding.install_model(index=3, callback=sink)
+        assert result["status"] is True
+        assert captured["index"] == 3 and captured["cb"] is sink
+
+    def test_download_from_zoo_global_index_resolves_row(self, binding, monkeypatch):
+        rows = binding._build_flat_zoo_catalog()
+        target = rows[5]
+        captured = {}
+
+        def fake_pull(repo, filename, mmproj_repo_id=None, mmproj_filename=None,
+                      progress_callback=None):
+            captured.update(repo=repo, filename=filename, mmproj=mmproj_filename)
+            return {"status": True}
+
+        monkeypatch.setattr(binding, "pull_model", fake_pull)
+        result = binding.download_from_zoo(index=5)  # no model_id -> global index
+        assert result["status"] is True
+        assert captured["repo"] == target["repo"]
+        assert captured["filename"] == target["filename"]
+
+
 class TestSourceBuildFallback:
     """On Linux, a glibc-incompatible prebuilt must trigger a source build."""
 

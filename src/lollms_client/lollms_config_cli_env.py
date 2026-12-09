@@ -1873,8 +1873,16 @@ def _collect_command_params(
             raw_params[pname] = preset[pname]
             continue
         mandatory = bool(p.get("mandatory", False))
+
+        # Interactive commands: an OPTIONAL declared parameter that has no
+        # default is intentionally deferred to the command itself, which will
+        # ask for it mid-run with a richer prompt (dynamic select list, etc.).
+        # Prompting for it here too would make the user answer twice.
+        if command.get("interactive") and not mandatory and p.get("default") is None:
+            continue
+
         # Fast path: a template was chosen, the parameter isn't in it, and it's
-        # optional — do not prompt. Fall back to the declared default (if any)
+        # optional ? do not prompt. Fall back to the declared default (if any)
         # so the summary shows a concrete value instead of an empty one.
         if effective_template_mode and not mandatory:
             default = p.get("default")
@@ -1914,6 +1922,113 @@ def _collect_command_params(
                 continue
             raw_params[pname] = val
     return raw_params
+
+
+def _cli_ask_numbered(prompt: str, options: List[str]) -> Optional[str]:
+    """Numbered choice prompt that works even under redirected stdout.
+
+    Unlike :func:`_safe_select` (which drives a full-screen arrow-key Menu and
+    can corrupt state when called mid-command) this always uses a plain list +
+    numeric prompt, writing to the REAL console so a running command's captured
+    stdout never swallows the visible prompt.
+    """
+    if not options:
+        return _safe_input_or_back(prompt, "")
+    ASCIIColors.rich_print(f"\n[bold cyan]{prompt}[/bold cyan]")
+    for i, opt in enumerate(options, 1):
+        ASCIIColors.rich_print(f"  [yellow]{i}[/yellow]. {opt}")
+    raw = _safe_input_or_back("Enter number (b=back)", "1")
+    if raw is None:
+        return None
+    try:
+        idx = int(str(raw).strip())
+        if 1 <= idx <= len(options):
+            return options[idx - 1]
+    except (ValueError, TypeError):
+        pass
+    # Treat a typed value that matches an option verbatim as a direct answer.
+    if str(raw).strip() in options:
+        return str(raw).strip()
+    return options[0]
+
+
+def _prompt_input_request(spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Render an interactive command's ``request_input`` spec on the CLI.
+
+    Mirrors the web UI's interactive form: each ``spec['fields']`` entry becomes
+    a select (numbered list), a yes/no (bool), a numeric prompt, or a free-text
+    prompt. Returns a ``{field_name: value}`` dict, or ``None`` if the user backs
+    out — which the command treats as a cancelled interaction.
+    """
+    if not isinstance(spec, dict):
+        return None
+    title = spec.get("title") or "Input required"
+    message = spec.get("message")
+    fields = spec.get("fields") or []
+
+    ASCIIColors.rich_print(
+        f"\n[bold magenta]?? {title} ??[/bold magenta]"
+    )
+    if message:
+        ASCIIColors.rich_print(f"[dim]{message}[/dim]")
+
+    answers: Dict[str, Any] = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        fname = str(field.get("name") or "").strip()
+        if not fname:
+            continue
+        label = field.get("label") or fname
+        ftype = str(field.get("type") or "text").lower()
+        help_text = field.get("help")
+        required = bool(field.get("required"))
+        default = field.get("default")
+
+        if help_text:
+            ASCIIColors.rich_print(f"[dim]  {help_text}[/dim]")
+
+        if ftype == "select":
+            raw_options = field.get("options") or []
+            options: List[str] = []
+            for opt in raw_options:
+                if isinstance(opt, dict):
+                    options.append(str(opt.get("label") or opt.get("value") or ""))
+                else:
+                    options.append(str(opt))
+            options = [o for o in options if o]
+            if not options:
+                ASCIIColors.yellow(f"  ? No options available for '{label}'. Skipping.")
+                # Fall back to free text so the user can still type a value.
+                val = _safe_input_or_back(f"Enter {label}", str(default) if default is not None else "")
+                if val is None:
+                    return None
+                answers[fname] = val
+                continue
+            choice = _cli_ask_numbered(f"{label}:", options)
+            if choice is None:
+                return None
+            answers[fname] = choice
+        elif ftype == "bool":
+            answers[fname] = _safe_confirm(
+                f"{label}", bool(default) if isinstance(default, bool) else False
+            )
+        elif ftype in ("int", "number"):
+            val = _prompt_param(fname, help_text or label, "int", required, default if default is not None else "")
+            if val is _BACK_SENTINEL:
+                return None
+            answers[fname] = val
+        elif ftype == "float":
+            val = _prompt_param(fname, help_text or label, "float", required, default if default is not None else "")
+            if val is _BACK_SENTINEL:
+                return None
+            answers[fname] = val
+        else:  # text / textarea
+            val = _prompt_param(fname, help_text or label, "str", required, default if default is not None else "")
+            if val is _BACK_SENTINEL:
+                return None
+            answers[fname] = val
+    return answers
 
 
 def _run_command_capture_output(
@@ -1969,11 +2084,53 @@ def _run_command_capture_output(
             "[dim]  (download / install progress will appear below; please wait)[/dim]"
         )
         ASCIIColors.rich_print(
-            "[yellow]  ─── command output ─────────────────────────────────[/yellow]"
+            "[yellow]  ??? command output ?????????????????????????????????[/yellow]"
         )
 
+        # Introspect the method and inject interactive hooks it declares:
+        #   * ``request_input`` -> prompt the user mid-command (CLI form);
+        #   * ``callback``      -> print progress updates live to the console.
+        import inspect as _inspect
+        import sys as _sys
+
+        call_kwargs = dict(raw_params)
+        try:
+            sig = _inspect.signature(method)
+            sig_params = sig.parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+
+        if "request_input" in sig_params:
+            def _request_input(spec, timeout: float = 600.0):  # noqa: ARG001 (timeout unused on CLI)
+                # Prompts must reach the REAL console, not the captured buffer.
+                real_out = _sys.__stdout__
+                real_err = _sys.__stderr__
+                prev_out, prev_err = _sys.stdout, _sys.stderr
+                _sys.stdout, _sys.stderr = real_out, real_err
+                try:
+                    return _prompt_input_request(spec)
+                finally:
+                    _sys.stdout, _sys.stderr = prev_out, prev_err
+            call_kwargs["request_input"] = _request_input
+
+        if "callback" in sig_params:
+            def _callback(data):
+                try:
+                    if isinstance(data, dict):
+                        msg = data.get("status") or data.get("message") or ""
+                        total = data.get("total", 100) or 100
+                        completed = data.get("completed", 0) or 0
+                        if msg:
+                            ASCIIColors.rich_print(f"[dim]  ? {msg}[/dim]")
+                        if total:
+                            pct = int(completed / total * 100)
+                            ASCIIColors.rich_print(f"[dim]    {pct}%[/dim]")
+                except Exception:
+                    pass
+            call_kwargs["callback"] = _callback
+
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            result = method(**raw_params)
+            result = method(**call_kwargs)
         outcome["result"] = result
 
         # Interpret dict-typed returns (status/message/success/error).

@@ -1196,12 +1196,89 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         except Exception as e:
             ASCIIColors.error(f"Failed to save multimodal registry: {e}")
 
-    def bind_multimodal_model(self, model_name: str, mmproj_name: str) -> dict:
+    def bind_multimodal_model(
+        self,
+        model_name: str = "",
+        mmproj_name: str = "",
+        request_input: Optional[Callable[..., Optional[dict]]] = None,
+        **kwargs,
+    ) -> dict:
         """Explicitly associates a GGUF model with a vision projector (.mmproj).
 
-        If the model is currently running, the server will be automatically 
+        If the model is currently running, the server will be automatically
         restarted to apply the new projector configuration.
+
+        Interactive use
+        ---------------
+        When called from an interactive surface (the admin UI / command task),
+        the backend injects ``request_input``. If ``model_name`` or
+        ``mmproj_name`` is missing, this method then asks the user to pick from
+        the models actually present in ``models_dir`` (and the available mmproj
+        files) instead of failing with a bare error. This turns the command from
+        a "type two exact filenames" chore into a couple of dropdowns.
         """
+        want_model = not (model_name and str(model_name).strip())
+        want_mmproj = not (mmproj_name and str(mmproj_name).strip())
+
+        if (want_model or want_mmproj) and callable(request_input):
+            available_models = []
+            try:
+                available_models = [m.get("model_name") for m in self.list_models() if m.get("model_name")]
+            except Exception:
+                available_models = []
+            available_mmproj = []
+            try:
+                available_mmproj = [m.get("model_name") or m.get("name") for m in self.list_mmproj_models()]
+                available_mmproj = [x for x in available_mmproj if x]
+            except Exception:
+                available_mmproj = []
+
+            fields = []
+            if want_model:
+                fields.append(
+                    {
+                        "name": "model_name",
+                        "label": "Model to bind",
+                        "type": "select",
+                        "options": available_models,
+                        "required": True,
+                        "help": (
+                            "GGUF models found in the models folder."
+                            if available_models
+                            else f"No .gguf models found in {getattr(self, 'models_dir', 'the models folder')}."
+                        ),
+                    }
+                )
+            if want_mmproj:
+                fields.append(
+                    {
+                        "name": "mmproj_name",
+                        "label": "Vision projector (mmproj)",
+                        "type": "select",
+                        "options": available_mmproj,
+                        "required": True,
+                        "help": (
+                            "Projector files found in the models folder."
+                            if available_mmproj
+                            else "No mmproj files found. Place the .mmproj.gguf next to the model, or use pull_model with mmproj_filename."
+                        ),
+                    }
+                )
+
+            answer = request_input(
+                {
+                    "title": "Bind a vision projector",
+                    "message": "Select the model and the projector (mmproj) to associate.",
+                    "fields": fields,
+                }
+            )
+            if not answer:
+                return {"status": False, "error": "No selection was provided."}
+            if want_model:
+                model_name = answer.get("model_name", model_name)
+            if want_mmproj:
+                mmproj_name = answer.get("mmproj_name", mmproj_name)
+
         if not model_name or not str(model_name).strip():
             return {"status": False, "error": "Model name is required. Please select or specify a valid model filename."}
         if not mmproj_name or not str(mmproj_name).strip():
@@ -2454,6 +2531,69 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         """Instance-level accessor delegating to the module-level :func:`get_zoo`."""
         return get_zoo(force_reload=force_reload)
 
+    def _build_flat_zoo_catalog(self) -> List[Dict[str, Any]]:
+        """Flatten ``zoo.yaml`` into a deterministic list of installable rows.
+
+        The raw catalog groups variants under each model (``{"models": {...}}``)
+        which the admin API cannot serve directly (it returns a list, and each
+        row must be individually installable). This produces one row per
+        (model, variant) pair. Rows are ordered by the model's insertion order
+        then by variant order, so the integer ``index`` assigned here addresses
+        the same entry in :meth:`download_from_zoo` every time.
+        """
+        catalog = self.get_zoo()
+        models = catalog.get("models", {}) if isinstance(catalog, dict) else {}
+        if not isinstance(models, dict):
+            return []
+
+        rows: List[Dict[str, Any]] = []
+        flat_index = 0
+        for model_id, entry in models.items():
+            if not isinstance(entry, dict):
+                continue
+            repo = entry.get("repo") or model_id
+            mmproj_files = entry.get("mmproj_files") or []
+            mmproj_names: List[str] = []
+            if isinstance(mmproj_files, list):
+                for mp in mmproj_files:
+                    if isinstance(mp, dict) and mp.get("file"):
+                        mmproj_names.append(str(mp["file"]))
+            variants = entry.get("variants") or []
+            if not isinstance(variants, list):
+                variants = []
+            for variant in variants:
+                if not isinstance(variant, dict):
+                    continue
+                rows.append(
+                    {
+                        "index": flat_index,
+                        "model_id": model_id,
+                        "name": variant.get("file") or entry.get("name") or model_id,
+                        "model_name": entry.get("name") or model_id,
+                        "repo": repo,
+                        "filename": variant.get("file"),
+                        "quant": variant.get("quant"),
+                        "size_gb": variant.get("size_gb"),
+                        "notes": variant.get("notes"),
+                        "description": entry.get("description"),
+                        "context_size": entry.get("context_size"),
+                        "tags": entry.get("tags") or [],
+                        "mmproj_files": mmproj_names,
+                        "has_mmproj": bool(mmproj_names),
+                    }
+                )
+                flat_index += 1
+        return rows
+
+    def list_models_zoo(self) -> List[Dict[str, Any]]:
+        """Public, list-shaped zoo catalogue consumed by the admin UI.
+
+        Returns one entry per downloadable variant with a stable ``index`` so
+        the management front-end can render a flat table and install any row by
+        index (see :meth:`download_from_zoo`).
+        """
+        return self._build_flat_zoo_catalog()
+
     def download_from_zoo(
         self,
         index: int,
@@ -2476,33 +2616,34 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         Returns:
             The dict returned by :meth:`pull_model` on success, or an error dict.
         """
-        catalog = self.get_zoo()
-        models = catalog.get("models", {}) if isinstance(catalog, dict) else {}
-        if not models:
+        flat_rows = self._build_flat_zoo_catalog()
+        if not flat_rows:
             return {"status": False, "message": "Model zoo is empty or unavailable."}
 
-        if model_id is None:
-            model_id = next(iter(models))
-        model_entry = models.get(model_id)
-        if not isinstance(model_entry, dict):
-            return {"status": False, "message": f"Unknown model id '{model_id}'."}
+        # Resolve the target row. Two addressing modes share one catalogue so the
+        # admin UI (flat index) and programmatic callers (model_id + local index)
+        # always pick the same artifact:
+        #   * ``model_id`` given -> ``index`` is the variant position THAT model.
+        #   * ``model_id`` omitted -> ``index`` is the global flat position.
+        if model_id is not None:
+            model_rows = [r for r in flat_rows if r["model_id"] == model_id]
+            if not model_rows:
+                return {"status": False, "message": f"Unknown model id '{model_id}'."}
+            if not (0 <= index < len(model_rows)):
+                return {"status": False, "message": "Index out of bounds."}
+            row = model_rows[index]
+        else:
+            if not (0 <= index < len(flat_rows)):
+                return {"status": False, "message": "Index out of bounds."}
+            row = flat_rows[index]
 
-        variants = model_entry.get("variants") or []
-        if not isinstance(variants, list) or not (0 <= index < len(variants)):
-            return {"status": False, "message": "Index out of bounds."}
-
-        variant = variants[index]
-        repo = model_entry.get("repo")
-        filename = variant.get("file")
+        repo = row.get("repo")
+        filename = row.get("filename")
         if not repo or not filename:
             return {"status": False, "message": "Zoo entry missing repo or filename."}
 
-        mmproj_filename = None
-        mmproj_files = model_entry.get("mmproj_files") or []
-        if mmproj_files:
-            first = mmproj_files[0]
-            if isinstance(first, dict):
-                mmproj_filename = first.get("file")
+        mmproj_names = row.get("mmproj_files") or []
+        mmproj_filename = mmproj_names[0] if mmproj_names else None
 
         return self.pull_model(
             repo,
@@ -2511,6 +2652,15 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             mmproj_filename=mmproj_filename,
             progress_callback=progress_callback,
         )
+
+    def install_model(self, index: int, callback: Optional[Callable[[dict], None]] = None, model_id: Optional[str] = None) -> dict:
+        """Admin-UI install entry point (alias of :meth:`download_from_zoo`).
+
+        The management backend calls ``install_model(index=...)`` for any zoo
+        binding; this bridge lets llama.cpp zoo rows install through the same
+        pipeline. ``callback`` is the progress sink the backend injects.
+        """
+        return self.download_from_zoo(index=index, progress_callback=callback, model_id=model_id)
 
     def _flatten_into_models_dir(self, downloaded: Path) -> Path:
         """Move a downloaded file to ``models_dir`` root and return its new path.

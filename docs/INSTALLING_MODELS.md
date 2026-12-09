@@ -124,23 +124,77 @@ filename = "Model-Q5_K_M-00001-of-00003.gguf"   # 00002, 00003 fetched automatic
 
 ## 4. Vision models (multimodal projectors)
 
-A vision-capable GGUF needs a **projector** (`mmproj-*.gguf`). Two ways to attach it:
+A vision-capable GGUF needs a **projector** (`mmproj-*.gguf`) — it is what decodes images into the token space the language model understands. **A model installed without its projector is text-only**; it cannot "see" images until you attach one. There are two moments you can attach it:
 
-1. **At download time** — pass `mmproj_filename` to `pull_model`; it is downloaded, flattened, and auto-bound.
-2. **After the fact** — the `bind_multimodal_model` command:
+1. **At download time** — pass `mmproj_filename` to `pull_model`; it is downloaded, flattened, and auto-bound (§4.1).
+2. **After the fact** — if you already installed the model (text-only), add the projector later with the `bind_multimodal_model` command (§4.2).
 
-   | Parameter | Description |
-   |---|---|
-   | `model_name` | GGUF model basename (e.g. `Qwen4-...-00001-of-00002.gguf`) |
-   | `mmproj_name` | Projector basename (e.g. `mmproj-BF16.gguf`) |
+> **Rule of thumb**: the projector must come from the **same repository** as the model (same architecture). A projector from a different model family will load but produce garbage or fail — always grab `mmproj-*.gguf` from the model's own repo.
 
-   ```python
-   binding.bind_multimodal_model("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "mmproj-BF16.gguf")
-   ```
+### 4.1 Attach the projector at download time (one shot)
 
-   If the model is currently running, binding restarts its server so the `--mmproj` flag takes effect.
+Give `pull_model` the projector and it is downloaded, flattened next to the model, and **bound automatically** — no second command:
 
-Auto-detection also works by naming convention (`model.mmproj.gguf`, `mmproj-model.gguf`, …) when `multimodal: true` (the default). Set `multimodal: false` on text-only models to skip projector probing. Use the `list_mmproj_models` helper to enumerate available projectors.
+```python
+binding.pull_model(
+    repo_id="unsloth/Qwen4-35B-A3B-GGUF",
+    filename="UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf",   # the model file
+    mmproj_filename="mmproj-BF16.gguf",                  # same repo by default
+    # mmproj_repo_id="..."  # only if the projector lives in a different repo
+)
+```
+
+Under the hood, after the mmproj is flattened, `pull_model` calls
+`bind_multimodal_model(model_basename, mmproj_basename)` for you (see the `_flatten_into_models_dir` + bind step). The `description.yaml` also ships **one-click templates** that fill all of these fields for known vision models.
+
+### 4.2 Add an mmproj to an already-installed model (the common case)
+
+You already have `Model-Q4_K_M.gguf` installed and running, and now want to add vision. This is exactly what **`bind_multimodal_model`** is for. It only *records* the model → projector association in the vision registry and, if the server is running, restarts it with `--mmproj`. It does **not** download anything — the projector file must be present first.
+
+**Step 1 — make sure the projector file is in the models folder.**
+`bind_multimodal_model` validates that both files exist **by basename in `models_path`**, so copy the `.mmproj.gguf` there (do not leave it in a random directory):
+
+```
+data/models/llama_cpp_models/            ← models_path
+├── Model-Q4_K_M.gguf                     ← already installed
+└── mmproj-Model-BF16.gguf               ← add the projector here
+```
+
+**Step 2 — run the command** (UI *Commands* tab → **Bind Multimodal Model**, or programmatically):
+
+| Parameter | Required | Value |
+|---|---|---|
+| `model_name` | ✅ | GGUF model **basename**, e.g. `Model-Q4_K_M.gguf` |
+| `mmproj_name` | ✅ | Projector **basename**, e.g. `mmproj-Model-BF16.gguf` |
+
+```python
+binding.bind_multimodal_model("Model-Q4_K_M.gguf", "mmproj-Model-BF16.gguf")
+# -> {"status": True, "message": "Bound 'Model-Q4_K_M.gguf' ? 'mmproj-Model-BF16.gguf'"}
+```
+
+What it does, in order:
+1. Rejects empty `model_name` / `mmproj_name` with a clear error.
+2. Strips any path and uses the **basename** of each argument.
+3. Verifies `models_path/model_name` and `models_path/mmproj_name` both exist (otherwise returns `not found in <models_path>`).
+4. Writes `{ model_basename: mmproj_basename }` into the vision registry and sets `vision_enabled = True`.
+5. If that model's server is currently running, **kills it and reloads** it so the new `--mmproj <file>` flag takes effect; if it is not running, the binding simply takes effect the next time the model is loaded.
+
+**Step 3 — if you don't yet have the projector file.** Run `pull_model` (§4.1) passing the **same** `filename` you already have (the HF cache makes the re-check cheap) **plus** `mmproj_filename`; it downloads + flattens + binds in one go. Alternatively download the `.mmproj.gguf` by any means, drop it in `models_path`, and run Step 2.
+
+**Step 4 — verify.** Send an image to the model; a correctly bound, vision-capable model will describe it. A text-only model (or a mismatched projector) ignores image content.
+
+#### Gotchas for post-hoc binding
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `Projector '<name>' not found in <models_path>` | mmproj not in the models folder, or a path was passed instead of the basename | Copy the file into `models_path`; pass only the filename |
+| `Model '<name>' not found in <models_path>` | Used the display name instead of the `.gguf` basename | Use the exact `*.gguf` filename |
+| Binding succeeds but image is ignored | Model is not actually vision-capable, or projector is from a different family | Use the `mmproj-*.gguf` from the **same** repo as the model |
+| Projector set but old server still text-only | You bound it while the model was **not** running, then it's still cached | Load/chat with the model; it starts with `--mmproj`. If it was running, the command already restarted it |
+
+### 4.3 Auto-detection (naming convention)
+
+Even without an explicit binding, the binding probes for a projector by naming convention (`model.mmproj.gguf`, `mmproj-model.gguf`, …) when `multimodal: true` (the default). Set `multimodal: false` on text-only models to skip projector probing entirely. Use `binding.list_mmproj_models()` to enumerate projectors currently present in `models_path`.
 
 ---
 
