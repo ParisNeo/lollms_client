@@ -440,7 +440,7 @@ class TestUpdateCommandContract:
         exe = binding._get_server_executable()
         exe.write_text("OLD_GOOD_BINARY", encoding="utf-8")
 
-        binding.install_llama_cpp = lambda force=False: {
+        binding.install_llama_cpp = lambda force=False, **kwargs: {
             "status": False,
             "message": "no suitable asset",
         }
@@ -453,7 +453,7 @@ class TestUpdateCommandContract:
         assert exe.read_text(encoding="utf-8") == "OLD_GOOD_BINARY"
 
     def test_update_success_returns_contract(self, binding):
-        binding.install_llama_cpp = lambda force=False: {
+        binding.install_llama_cpp = lambda force=False, **kwargs: {
             "status": True,
             "message": "llama.cpp updated successfully.",
         }
@@ -466,7 +466,7 @@ class TestUpdateCommandContract:
         }
 
     def test_update_binaries_alias_matches_update(self, binding):
-        binding.install_llama_cpp = lambda force=False: {"status": True, "message": "ok"}
+        binding.install_llama_cpp = lambda force=False, **kwargs: {"status": True, "message": "ok"}
         assert binding.update_binaries() == binding.update()
 
 
@@ -701,6 +701,86 @@ class TestSourceBuildFallback:
         assert called["n"] == 1
         assert result["status"] is True
         assert "source" in result["message"].lower()
+
+    def _linux_glibc_fail(self, binding, monkeypatch):
+        """Helper: simulate a Linux host whose prebuilt cannot run."""
+        monkeypatch.setattr(lcs.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(binding, "_get_host_glibc_version", lambda: (2, 35))
+
+        def boom(_staging, _assets):
+            raise RuntimeError(
+                "The downloaded 'llama-server' binary failed to start on this "
+                "system. GLIBC_2.38 not found"
+            )
+
+        monkeypatch.setattr(binding, "_install_into", boom)
+
+        class _Resp:
+            status_code = 200
+            def json(self):
+                return {"assets": [
+                    {"name": "llama-b1-bin-ubuntu-x64.tar.gz",
+                     "browser_download_url": "http://example/dl"}
+                ]}
+            def raise_for_status(self):
+                return None
+
+        monkeypatch.setattr(lcs.requests, "get", lambda *a, **k: _Resp())
+
+    def test_interactive_user_declines_build(self, binding, monkeypatch):
+        """When the user says NO, we must NOT build and must return failure."""
+        self._linux_glibc_fail(binding, monkeypatch)
+
+        built = {"n": 0}
+        monkeypatch.setattr(binding, "build_from_source",
+                            lambda: built.__setitem__("n", built["n"] + 1) or {"status": True})
+
+        asked = {}
+        def fake_request_input(spec):
+            asked["spec"] = spec
+            return {"build_from_source": False}
+
+        result = binding.install_llama_cpp(force=True, request_input=fake_request_input)
+
+        assert built["n"] == 0, "must not build when user declines"
+        assert result["status"] is False
+        assert "declined" in result["message"].lower()
+        # The prompt must actually offer the choice.
+        fields = asked["spec"]["fields"]
+        assert fields[0]["name"] == "build_from_source"
+        assert fields[0]["type"] == "bool"
+
+    def test_interactive_user_accepts_build(self, binding, monkeypatch):
+        """When the user says YES, we build from source."""
+        self._linux_glibc_fail(binding, monkeypatch)
+
+        built = {"n": 0}
+        def fake_build():
+            built["n"] += 1
+            return {"status": True, "message": "built"}
+
+        monkeypatch.setattr(binding, "build_from_source", fake_build)
+
+        def fake_request_input(spec):
+            return {"build_from_source": True}
+
+        result = binding.install_llama_cpp(force=True, request_input=fake_request_input)
+
+        assert built["n"] == 1
+        assert result["status"] is True
+
+    def test_interactive_cancel_falls_back_to_build(self, binding, monkeypatch):
+        """A cancelled prompt (None) still auto-builds so update self-heals."""
+        self._linux_glibc_fail(binding, monkeypatch)
+
+        built = {"n": 0}
+        monkeypatch.setattr(binding, "build_from_source",
+                            lambda: built.__setitem__("n", built["n"] + 1) or {"status": True})
+
+        result = binding.install_llama_cpp(force=True, request_input=lambda spec: None)
+
+        assert built["n"] == 1
+        assert result["status"] is True
 
 
 class TestRuntimeValidation:

@@ -860,7 +860,12 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 f"system.{hint} Loader output: {detail}"
             )
 
-    def install_llama_cpp(self, force: bool = False) -> dict:
+    def install_llama_cpp(
+        self,
+        force: bool = False,
+        request_input: Optional[Callable[..., Optional[dict]]] = None,
+        **kwargs,
+    ) -> dict:
         """Downloads and installs the latest llama.cpp server binaries.
 
         The install is atomic: the release is downloaded and extracted into a
@@ -928,11 +933,61 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 )
                 if not needs_build:
                     raise
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+                # Ask the user before spending time/CPU on a source build when an
+                # interactive channel exists (web command task / CLI wizard).
+                # Non-interactive callers (no request_input) keep the safe
+                # automatic fallback so 'update' still self-heals unattended.
+                should_build = True
+                if callable(request_input):
+                    try:
+                        answer = request_input(
+                            {
+                                "title": "Rebuild llama.cpp from source?",
+                                "message": (
+                                    "The downloaded prebuilt llama-server cannot run on this "
+                                    "host (it requires a newer glibc than you have). "
+                                    f"Details: {msg[:300]}\n\n"
+                                    "Do you want me to build llama.cpp from source locally "
+                                    "instead? This needs 'cmake' and a C++ toolchain and can "
+                                    "take several minutes."
+                                ),
+                                "fields": [
+                                    {
+                                        "name": "build_from_source",
+                                        "label": "Build from source now",
+                                        "type": "bool",
+                                        "default": True,
+                                        "required": False,
+                                    }
+                                ],
+                            }
+                        )
+                    except Exception as ask_err:
+                        ASCIIColors.warning(
+                            f"Could not prompt for rebuild confirmation ({ask_err}); "
+                            "falling back to automatic source build."
+                        )
+                        answer = None
+                    if answer is not None:
+                        should_build = bool(answer.get("build_from_source", True))
+
+                if not should_build:
+                    return {
+                        "status": False,
+                        "message": (
+                            "Prebuilt llama.cpp binary is incompatible with this host "
+                            f"({msg[:200]}). The user declined the source build. "
+                            "Install cmake + a C++ toolchain and run build_from_source, "
+                            "or use the official Docker image."
+                        ),
+                    }
+
                 ASCIIColors.warning(
                     "Prebuilt llama.cpp binary is incompatible with this host "
-                    f"({msg[:200]}). Falling back to building from source …"
+                    f"({msg[:200]}). Building from source?"
                 )
-                shutil.rmtree(staging_dir, ignore_errors=True)
                 source_result = self.build_from_source()
                 if source_result.get("status"):
                     return {
@@ -1004,7 +1059,11 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             ASCIIColors.warning(f"Could not enumerate llama.cpp builds: {exc}")
         return []
 
-    def update(self) -> dict:
+    def update(
+        self,
+        request_input: Optional[Callable[..., Optional[dict]]] = None,
+        **kwargs,
+    ) -> dict:
         """Downloads and reinstalls the latest llama.cpp server binaries.
 
         Command entry point for the ``update`` command declared in
@@ -1030,7 +1089,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             time.sleep(1)
 
             ASCIIColors.info("Downloading and installing latest llama.cpp binaries...")
-            result = self.install_llama_cpp(force=True)
+            result = self.install_llama_cpp(force=True, request_input=request_input)
 
             if result.get("status", False):
                 ASCIIColors.success("llama.cpp update completed successfully.")
@@ -1050,9 +1109,13 @@ class LlamaCppServerBinding(LollmsLLMBinding):
 
     # Alias so command dispatchers that map the command name to a
     # ``<name>_binaries`` / verb-suffixed attribute still resolve it.
-    def update_binaries(self) -> dict:
+    def update_binaries(
+        self,
+        request_input: Optional[Callable[..., Optional[dict]]] = None,
+        **kwargs,
+    ) -> dict:
         """Alias of :meth:`update` for command dispatchers."""
-        return self.update()
+        return self.update(request_input=request_input)
 
     # ──────────────────────────────────────────────────────────────────────────
     # Registry helpers
