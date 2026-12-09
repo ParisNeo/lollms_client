@@ -566,6 +566,51 @@ class TestAtomicInstall:
         assert not list(binding.bin_dir.glob(".staging_*"))
 
 
+class TestSourceBuildFallback:
+    """On Linux, a glibc-incompatible prebuilt must trigger a source build."""
+
+    def test_glibc_incompatible_triggers_build(self, binding, monkeypatch):
+        import types
+
+        # Force a Linux + old-glibc environment and a prebuilt that fails to run.
+        monkeypatch.setattr(lcs.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(binding, "_get_host_glibc_version", lambda: (2, 35))
+
+        def boom(_staging, _assets):
+            raise RuntimeError(
+                "The downloaded 'llama-server' binary failed to start on this "
+                "system. GLIBC_2.38 not found"
+            )
+
+        monkeypatch.setattr(binding, "_install_into", boom)
+
+        called = {"n": 0}
+        def fake_build():
+            called["n"] += 1
+            return {"status": True, "message": "built"}
+
+        monkeypatch.setattr(binding, "build_from_source", fake_build)
+
+        # Minimal fake GitHub release response with a runtime bundle.
+        class _Resp:
+            status_code = 200
+            def json(self):
+                return {"assets": [
+                    {"name": "llama-b1-bin-ubuntu-x64.tar.gz",
+                     "browser_download_url": "http://example/dl"}
+                ]}
+            def raise_for_status(self):
+                return None
+
+        monkeypatch.setattr(lcs.requests, "get", lambda *a, **k: _Resp())
+
+        result = binding.install_llama_cpp(force=True)
+
+        assert called["n"] == 1
+        assert result["status"] is True
+        assert "source" in result["message"].lower()
+
+
 class TestRuntimeValidation:
     """The install pipeline must never promote a binary that cannot start.
 

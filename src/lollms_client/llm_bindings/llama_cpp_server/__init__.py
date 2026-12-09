@@ -911,7 +911,41 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     assets = fallback
 
             staging_dir.mkdir(parents=True, exist_ok=True)
-            self._install_into(staging_dir, assets)
+            try:
+                self._install_into(staging_dir, assets)
+            except RuntimeError as install_err:
+                # On Linux, when the prebuilt binary cannot start because the
+                # host glibc/glibc++ is older than what the official builds
+                # require (e.g. GLIBC 2.38 on Ubuntu 24.04-built archives),
+                # there is no compatible prebuilt to fall back to — every
+                # modern release is Ubuntu-24.04+. Build from source instead so
+                # 'update' works unattended on older distros.
+                msg = str(install_err)
+                glibc = self._get_host_glibc_version()
+                needs_build = platform.system() == "Linux" and (
+                    "failed to start" in msg or "GLIBC" in msg or "GLIBCXX" in msg
+                    or (glibc is not None and glibc < (2, 38))
+                )
+                if not needs_build:
+                    raise
+                ASCIIColors.warning(
+                    "Prebuilt llama.cpp binary is incompatible with this host "
+                    f"({msg[:200]}). Falling back to building from source …"
+                )
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                source_result = self.build_from_source()
+                if source_result.get("status"):
+                    return {
+                        "status": True,
+                        "message": "llama.cpp built from source and installed (prebuilt was incompatible with host glibc).",
+                    }
+                return {
+                    "status": False,
+                    "message": (
+                        f"Prebuilt binary incompatible with host ({msg[:300]}); "
+                        f"source build also failed: {source_result.get('message')}"
+                    ),
+                }
 
             # Promote the validated staging tree into bin_dir.
             for item in staging_dir.iterdir():
