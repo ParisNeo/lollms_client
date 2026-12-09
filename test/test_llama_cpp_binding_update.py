@@ -196,6 +196,64 @@ class TestLazyMountAccessor:
         assert hasattr(client.llm, "update")
 
 
+class TestCommandHelpMetadata:
+    """`get_command_help()` must expose UI-ready help for every declared command.
+
+    The lollms UI renders binding command help (title, description, parameters,
+    templates) from this normalized structure, so it must be present, stable,
+    and reflect the binding's own ``description.yaml``.
+    """
+
+    def _make_binding(self):
+        from lollms_client.llm_bindings.llama_cpp_server import LlamaCppServerBinding
+
+        b = object.__new__(LlamaCppServerBinding)
+        b.description = {
+            "commands": [
+                {
+                    "name": "pull_model",
+                    "title": "Pull Model from Hugging Face",
+                    "description": "Downloads a GGUF model.",
+                    "parameters": [
+                        {"name": "repo_id", "type": "str", "description": "Repo", "mandatory": True},
+                        {"name": "filename", "type": "str", "description": "File", "mandatory": True},
+                    ],
+                    "output": [{"name": "status", "type": "bool"}],
+                    "callback": [{"name": "completed", "type": "int"}],
+                    "templates": [{"name": "T", "parameters": {"repo_id": "a/b", "filename": "c.gguf"}}],
+                },
+                {"name": "update", "title": "Update", "description": "Update binaries.", "parameters": []},
+            ]
+        }
+        return b
+
+    def test_returns_all_commands_when_no_name(self):
+        b = self._make_binding()
+        help_list = b.get_command_help()
+        names = {c["name"] for c in help_list}
+        assert names == {"pull_model", "update"}
+
+    def test_single_command_has_full_help(self):
+        b = self._make_binding()
+        h = b.get_command_help("pull_model")
+        assert h["title"] == "Pull Model from Hugging Face"
+        assert h["description"] == "Downloads a GGUF model."
+        assert [p["name"] for p in h["parameters"]] == ["repo_id", "filename"]
+        assert h["parameters"][0]["mandatory"] is True
+        assert h["output"][0]["name"] == "status"
+        assert h["callback"][0]["name"] == "completed"
+        assert h["templates"][0]["name"] == "T"
+
+    def test_unknown_command_returns_none(self):
+        b = self._make_binding()
+        assert b.get_command_help("does_not_exist") is None
+
+    def test_invocable_flag_reflects_callability(self):
+        b = self._make_binding()
+        # pull_model/update are real methods on the binding.
+        assert b.get_command_help("update")["invocable"] is True
+
+
 class TestSubfolderGgufDownloads:
     """Repos that publish quants in subfolders (e.g. unsloth/Qwen*-GGUF) must
     still be listable, loadable and vision-bindable after download.

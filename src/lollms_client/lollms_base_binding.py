@@ -136,6 +136,73 @@ class LollmsBaseBinding(ABC):
                 ASCIIColors.error(f"Failed to load description.yaml for {self.binding_name}: {e}")
         return {}
 
+    def get_command_help(self, command_name: Optional[str] = None) -> Union[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Return UI-ready help metadata for this binding's ``description.yaml`` commands.
+
+        The ``commands`` block of a binding's ``description.yaml`` already
+        declares, per command: ``name``, ``title``, ``description``,
+        ``parameters`` (each with ``name``/``type``/``description``/``mandatory``/
+        ``default``/``options``), optional ``output`` and ``callback`` schemas,
+        and ready-made ``templates``. This method normalizes that raw YAML into a
+        stable, self-describing structure so the UI can render a command list,
+        a detail/help panel, and one-click templates **without** hard-coding any
+        binding-specific knowledge.
+
+        Args:
+            command_name: When given, return only that command's help dict (or
+                ``None`` if unknown). When omitted, return a list with every
+                command's help dict.
+
+        Returns:
+            A list of command-help dicts (or a single dict / ``None``). Each dict
+            contains:
+              - ``name``: command id (used to invoke it)
+              - ``title``: short human label (falls back to ``name``)
+              - ``description``: help text (may be empty)
+              - ``parameters``: list of parameter-help dicts, each with
+                ``name``/``type``/``description``/``mandatory``/``default``/
+                ``options``
+              - ``output``: optional list of output-field descriptions
+              - ``callback``: optional list of streaming-callback field descriptions
+              - ``templates``: optional list of ``{name, description, size, parameters}``
+              - ``invocable``: whether the binding actually exposes the command as
+                a callable method (helps the UI gray out declared-but-missing ones)
+        """
+        commands = (self.description or {}).get("commands") or []
+        if not isinstance(commands, list):
+            return None if command_name else []
+
+        def _normalize_param(param: Dict[str, Any]) -> Dict[str, Any]:
+            param = param or {}
+            return {
+                "name": param.get("name", ""),
+                "type": param.get("type", "str"),
+                "description": param.get("description", ""),
+                "mandatory": bool(param.get("mandatory", False)),
+                "default": param.get("default"),
+                "options": param.get("options"),
+            }
+
+        def _normalize_command(cmd: Dict[str, Any]) -> Dict[str, Any]:
+            cmd = cmd or {}
+            name = cmd.get("name", "")
+            return {
+                "name": name,
+                "title": cmd.get("title") or name,
+                "description": cmd.get("description", "") or "",
+                "parameters": [_normalize_param(p) for p in (cmd.get("parameters") or [])],
+                "output": [_normalize_param(p) for p in (cmd.get("output") or [])] if cmd.get("output") else None,
+                "callback": [_normalize_param(p) for p in (cmd.get("callback") or [])] if cmd.get("callback") else None,
+                "templates": cmd.get("templates") or [],
+                "invocable": bool(name) and callable(getattr(self, name, None)),
+            }
+
+        if command_name:
+            match = next((c for c in commands if (c or {}).get("name") == command_name), None)
+            return _normalize_command(match) if match is not None else None
+
+        return [_normalize_command(c) for c in commands]
+
     # ── Resource Management Contract ──────────────────────────────────────────
 
     def is_local(self) -> bool:
