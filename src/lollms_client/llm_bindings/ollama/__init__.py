@@ -48,18 +48,16 @@ class _ThinkingStreamTracker:
     transition point or at end-of-stream (flush).
     """
 
-    __slots__ = ("_opened", "in_thinking")
+    __slots__ = ("in_thinking",)
 
     def __init__(self) -> None:
         self.in_thinking = False
-        self._opened = False
 
     def open_think(self) -> str:
         """Enters thinking mode. Returns the opening delimiter (idempotent)."""
         if self.in_thinking:
             return ""
         self.in_thinking = True
-        self._opened = True
         return _THINK_OPEN
 
     def close_think(self) -> str:
@@ -74,16 +72,6 @@ class _ThinkingStreamTracker:
         emitted = self.open_think()
         if text:
             emitted += text
-        return emitted
-
-    def feed_content(self, text: str) -> str:
-        """Processes a content chunk. Returns text to emit (closer + chunk)."""
-        emitted = self.close_think()
-        if text:
-            emitted += text
-        return emitted
-
-    def flush(self) -> str:
         """Closes any dangling think block at end-of-stream. Idempotent."""
         return self.close_think()
 
@@ -385,9 +373,13 @@ class OllamaBinding(LollmsLLMBinding):
                     streaming_callback(emitted, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
 
             if chunk_content:
-                emitted = tracker.feed_content(chunk_content)
-                full_response_text += emitted
-                if streaming_callback and not streaming_callback(emitted, MSG_TYPE.MSG_TYPE_CHUNK):
+                closing = tracker.close_think()
+                if closing:
+                    full_response_text += closing
+                    if streaming_callback:
+                        streaming_callback(closing, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
+                full_response_text += chunk_content
+                if streaming_callback and not streaming_callback(chunk_content, MSG_TYPE.MSG_TYPE_CHUNK):
                     break
 
         if ollama_think:
@@ -698,7 +690,8 @@ class OllamaBinding(LollmsLLMBinding):
                         if not ollama_think:
                             if chunk_thinking:
                                 suppressed_reasoning_parts.append(chunk_thinking)
-                                continue
+                                if not chunk_content:
+                                    continue
 
                             if chunk_content:
                                 if " thinking" in chunk_content:
@@ -731,13 +724,20 @@ class OllamaBinding(LollmsLLMBinding):
                             full_response_text += emitted
                             if streaming_callback:
                                 streaming_callback(emitted, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
-                            continue
+                            # A chunk may carry the closing thought piece AND the first
+                            # content token; never drop the content that rides along.
+                            if not chunk_content:
+                                continue
 
                         if chunk_content:
-                            emitted = tracker.feed_content(chunk_content)
-                            full_response_text += emitted
+                            closing = tracker.close_think()
+                            if closing:
+                                full_response_text += closing
+                                if streaming_callback:
+                                    streaming_callback(closing, MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK)
+                            full_response_text += chunk_content
                             if streaming_callback:
-                                if not streaming_callback(emitted, MSG_TYPE.MSG_TYPE_CHUNK):
+                                if not streaming_callback(chunk_content, MSG_TYPE.MSG_TYPE_CHUNK):
                                     break
 
                     if ollama_think:

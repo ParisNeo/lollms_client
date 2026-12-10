@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-10 18:21]
+
+- fix: resolve ollama stream issues and enhance chat mixin functionality
+
 ## [2026-12-07 23:48]
 
 - chore: bump version to 1.22.23

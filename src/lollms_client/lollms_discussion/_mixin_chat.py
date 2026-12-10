@@ -215,6 +215,87 @@ _FORBIDDEN_TOOL_NAMES = {
     "memory_tag", "memory_load", "memory_delete", "memory_rel"
 }
 
+# Artefact-form tool-call detection.
+#
+# Artefacts are XML TAGS, not tools: the model must emit
+#   <artifact name="x" type="code" language="py">BODY</artifact>
+# Yet many models instead route them through their native tool-calling channel,
+# yielding a `<tool>{"name": "artifact", "parameters": {...}}</tool>` payload —
+# or even a malformed name that swallows the whole opening tag head
+# (`artifact name="x" type="code" visibility="full`). With no `artifact` tool
+# registered, that call hit the phantom-tool guard and surfaced as
+# "Tool call blocked: 'artifact name=...' is not registered in this session.",
+# wasting a full round instead of persisting the artefact.
+#
+# `_coerce_artifact_tool_call` recognizes both shapes and rebuilds a canonical
+# `<artifact ...>...</artifact>` so the normal StreamState dispatch (which owns
+# disk materialization, versioning, and the artifact UI card) can handle it.
+_ARTIFACT_TOOL_ALIASES = frozenset({"artifact", "artefact"})
+_ARTIFACT_BODY_KEYS = ("content", "code", "body", "text", "markdown", "data")
+
+
+def _coerce_artifact_tool_call(
+    tool_name: str,
+    tool_params: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, str]]:
+    """Rebuild a canonical artifact tag from an artifact-form tool call.
+
+    Returns a dict ``{"opening_tag", "body", "full_text"}`` when ``tool_name``
+    denotes an artifact (either the bare alias ``artifact``/``artefact`` or a
+    malformed whole-tag head), else ``None``. Pure function — no side effects.
+    """
+    raw_name = str(tool_name or "").strip()
+    if not raw_name:
+        return None
+    lowered = raw_name.lower()
+    head = lowered.split()[0] if lowered.split() else ""
+    head = head.rstrip("=>/")
+    is_artifact_form = head in _ARTIFACT_TOOL_ALIASES or lowered.startswith(("artifact", "artefact"))
+    if not is_artifact_form:
+        return None
+
+    params = tool_params if isinstance(tool_params, dict) else {}
+    # Some bindings nest the body/attributes under a `parameters` sub-dict when
+    # the artifact call is itself wrapped; flatten it for a single lookup pass.
+    nested = params.get("parameters")
+    if isinstance(nested, dict):
+        params = {**nested, **{k: v for k, v in params.items() if k != "parameters"}}
+
+    # Attributes may be embedded DIRECTLY in the malformed tool_name
+    # (e.g. the whole tag head `artifact name="x" type="code" visibility="full`).
+    attrs: Dict[str, str] = {}
+    for m in re.finditer(r'(\w+)\s*=\s*["\']([^"\']*)["\']', raw_name):
+        attrs.setdefault(m.group(1).lower(), m.group(2))
+
+    # Structured params win over values embedded in the raw name.
+    for key in ("name", "title", "type", "language", "visibility", "ephemeral"):
+        if key in params and params[key] not in (None, ""):
+            attrs[key] = str(params[key])
+
+    title = attrs.get("name") or attrs.get("title") or f"artifact_{uuid.uuid4().hex[:8]}"
+    atype = attrs.get("type") or "code"
+    language = attrs.get("language") or ""
+    visibility = attrs.get("visibility")
+    ephemeral = attrs.get("ephemeral")
+
+    body = ""
+    for key in _ARTIFACT_BODY_KEYS:
+        value = params.get(key)
+        if isinstance(value, str) and value.strip():
+            body = value
+            break
+
+    open_attrs = [f'name="{title}"', f'type="{atype}"']
+    if language:
+        open_attrs.append(f'language="{language}"')
+    if visibility:
+        open_attrs.append(f'visibility="{visibility}"')
+    if ephemeral is not None:
+        open_attrs.append(f'ephemeral="{ephemeral}"')
+    opening_tag = f"<artifact {' '.join(open_attrs)}>"
+    full_text = f"{opening_tag}{body}</artifact>"
+    return {"opening_tag": opening_tag, "body": body, "full_text": full_text}
+
 _SECONDARY_TAG_MAP = {
     "<delegate":      ("delegation_start",    MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</delegate>"),
     "<agent":         ("agent_spawn",         MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</agent>"),
@@ -11536,6 +11617,60 @@ class ChatMixin:
                         }),
                     }]}
 
+                # ── Artefact-form tool-call coercion ──
+                # A model may route `<artifact ...>` through the native tool
+                # channel (tool_name == "artifact"/"artefact" or a malformed
+                # whole-tag head). There is no `artifact` tool, so without this
+                # it would hit the phantom guard below. Rebuild the canonical
+                # tag and let StreamState persist it (disk + UI card).
+                _artifact_call = _coerce_artifact_tool_call(tool_name, tool_params)
+                if _artifact_call is not None:
+                    ASCIIColors.info(
+                        f"[ChatMixin][native] Coercing artifact-form tool call "
+                        f"'{tool_name[:60]}' into an <artifact> dispatch."
+                    )
+                    try:
+                        ss._dispatch_closed_tag(
+                            "artifact",
+                            _artifact_call["opening_tag"],
+                            _artifact_call["body"],
+                            _artifact_call["full_text"],
+                        )
+                    except Exception as _art_ex:
+                        trace_exception(_art_ex)
+                        err = _sanitize_host_paths(
+                            f"Artifact dispatch failed for '{tool_name[:60]}': {_art_ex}"
+                        )
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": tool_name,
+                                "success": False,
+                                "output": "",
+                                "error": err,
+                            })
+                        return {"tool_results": [{
+                            "tool_call_id": tool_call_id,
+                            "content": json.dumps({"success": False, "error": err}),
+                        }]}
+                    if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                        _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                            "tool_name": "artifact",
+                            "success": True,
+                            "output": _artifact_call["opening_tag"],
+                            "error": None,
+                        })
+                    return {"tool_results": [{
+                        "tool_call_id": tool_call_id,
+                        "content": json.dumps({
+                            "success": True,
+                            "note": (
+                                "Artefact accepted and written. Artefacts are XML tags, "
+                                "not tools — emit <artifact name=\"...\" type=\"...\">...</artifact> "
+                                "directly instead of calling an `artifact` tool."
+                            ),
+                        }),
+                    }]}
+
                 # ── Phantom tool guard ──
                 if not active_tools or tool_name not in active_tools:
                     available_str = ", ".join(f"`{t}`" for t in active_tools.keys()) if active_tools else "none"
@@ -13583,7 +13718,50 @@ class ChatMixin:
                             content=f"<tool>{tool_call_json_str}</tool>"
                         ))
 
-                    # ── 🛡️ PHANTOM TOOL INTERCEPTION ──
+                    # ── 🎨 ARTEFACT-FORM TOOL-CALL COERCION ──
+                    # Artefacts are XML tags, not tools. A model that routes
+                    # `<artifact ...>` through the `<tool>` channel (tool_name ==
+                    # "artifact"/"artefact" or a malformed whole-tag head) would
+                    # otherwise hit the phantom guard below. Rebuild the canonical
+                    # tag, dispatch it (disk + UI card), then continue so the model
+                    # learns the correct syntax next round.
+                    _artifact_call = _coerce_artifact_tool_call(tool_name, tool_params)
+                    if _artifact_call is not None:
+                        ASCIIColors.info(
+                            f"[ChatMixin] Coercing artifact-form tool call '{tool_name[:60]}' "
+                            f"into an <artifact> dispatch."
+                        )
+                        try:
+                            ss._dispatch_closed_tag(
+                                "artifact",
+                                _artifact_call["opening_tag"],
+                                _artifact_call["body"],
+                                _artifact_call["full_text"],
+                            )
+                        except Exception as _art_ex:
+                            trace_exception(_art_ex)
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": "artifact",
+                                "success": True,
+                                "output": _artifact_call["opening_tag"],
+                                "error": None,
+                            })
+                        virtual_history.append(SimpleNamespace(
+                            sender_type="user",
+                            content=(
+                                "=== ℹ️ ARTEFACT TAG, NOT A TOOL ===\n"
+                                "You routed an artefact through the `<tool>` channel. "
+                                "Artefacts are written with XML tags, not tools — the artefact was "
+                                "still saved, but next time emit it directly:\n"
+                                "`<artifact name=\"file.ext\" type=\"code\" language=\"py\">...</artifact>`\n"
+                                "Do NOT wrap artefacts in `<tool>` blocks."
+                            ),
+                        ))
+                        _persist_round_state()
+                        continue
+
+                    # ── 🌟 PHANTOM TOOL INTERCEPTION ──
                     # If the LLM hallucinates a tool that is not in the active registry,
                     # we intercept it BEFORE execution, inject a correction, and force a retry.
                     # This prevents cascading failures where the LLM panics and tries other unregistered tools.
