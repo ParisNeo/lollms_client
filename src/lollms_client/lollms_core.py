@@ -2594,8 +2594,9 @@ class LollmsClient():
 
     def generate_video(self, *args, **kwargs):
         self._cooperative_unload_except("ttv")
-        if self.ttv: return self.ttv.generate_video(*args, **kwargs)
-        raise RuntimeError("TTV binding not initialized.")
+        if not self.ensure_ttv():
+            raise RuntimeError("TTV binding not initialized and no profiles available for lazy mounting.")
+        return self.ttv.generate_video(*args, **kwargs)
 
     def generate_music(self, *args, **kwargs):
         self._cooperative_unload_except("ttm")

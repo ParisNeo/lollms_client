@@ -190,6 +190,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         num_inference_steps: Optional[int],
         guidance_scale: Optional[float],
         seed: Optional[int],
+        duration: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Collect the scalar generation fields accepted by the API (§4)."""
         fields: Dict[str, Any] = {"prompt": prompt}
@@ -199,8 +200,18 @@ class LollmsTTVBinding(LollmsTTVBinding):
 
         resolved_width = width if width is not None else self.default_width
         resolved_height = height if height is not None else self.default_height
-        resolved_frames = num_frames if num_frames is not None else self.default_num_frames
         resolved_fps = fps if fps is not None else self.default_fps
+
+        if num_frames is not None:
+            resolved_frames = num_frames
+        elif fps is not None and self.default_fps:
+            # ``default_num_frames`` pairs with ``default_fps`` to express the
+            # default *duration*. Overriding only the fps must therefore rescale
+            # the frame count, otherwise 80 frames @ 16 fps (5s) would silently
+            # become 80 frames @ 24 fps (3.3s).
+            resolved_frames = max(1, round(self.default_num_frames * fps / self.default_fps))
+        else:
+            resolved_frames = self.default_num_frames
         resolved_steps = (
             num_inference_steps
             if num_inference_steps is not None
@@ -223,7 +234,25 @@ class LollmsTTVBinding(LollmsTTVBinding):
         if resolved_guidance is not None:
             fields["guidance_scale"] = float(resolved_guidance)
         if seed is not None and seed != -1:
+            # seed=-1 is the cross-binding "pick one at random" sentinel and must
+            # be omitted, not forwarded, so the server draws a fresh seed.
             fields["seed"] = int(seed)
+
+        # §4: ``duration`` (seconds) is a first-class field that takes precedence
+        # over ``num_frames``. Forwarding it is what lets a caller ask for e.g.
+        # 8s on a binding whose frame defaults are built around a different fps;
+        # omitting it silently collapsed such requests to the frame-derived
+        # length (and then to the model's minimum).
+        if duration is not None:
+            try:
+                resolved_duration = float(duration)
+            except (TypeError, ValueError):
+                ASCIIColors.warning(
+                    f"[LollmsTTVBinding] Ignoring invalid duration={duration!r}."
+                )
+            else:
+                if resolved_duration > 0:
+                    fields["duration"] = resolved_duration
 
         if self.model:
             fields["model"] = self.model
@@ -378,6 +407,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         num_inference_steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
         seed: Optional[int] = None,
+        duration: Optional[float] = None,
         **kwargs,
     ) -> bytes:
         """Text-to-video generation (recipe A, §6)."""
@@ -391,6 +421,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
             num_inference_steps,
             guidance_scale,
             seed,
+            duration=duration,
         )
         return self._run(fields)
 

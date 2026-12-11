@@ -87,6 +87,47 @@ Bindings **ignore unknown kwargs rather than rejecting them**, so it is always s
 
 `negative_prompt`, `seed`, `fps`, `width`, `height`, `num_frames`, `num_inference_steps`, `guidance_scale`, plus `image_ext` / `audio_ext` when using raw bytes.
 
+### Duration is expressed differently per binding
+
+There is **no single duration kwarg** that every binding reads, so portable code
+sends all of them (each binding ignores the ones it doesn't know):
+
+| Binding family | Reads | Notes |
+| :--- | :--- | :--- |
+| `diffusers`, `sd.cpp` | `num_frames` + `fps` | Frame-driven; `sd.cpp` hard-codes output to 24 fps. |
+| `lollms`, `minimaxh3` | `num_frames` + `fps` (+ `duration`) | The LoLLMS `/videos*` API's native length controls are `num_frames` + `fps`; `duration` is forwarded too and takes precedence when the server accepts it. Overriding only `fps` rescales the default frame count so the default *duration* is preserved (80 frames @ 16 fps = 5s becomes 120 frames @ 24 fps). |
+| `vllm_omni` | `duration` (seconds) + `fps` | `fps` is forced to the model's fixed value (24 for MiniMax-H3). **`num_frames` is also accepted** and converted to `num_frames / effective_fps`, because this binding's native control is `duration` — passing only `num_frames` used to be silently discarded, collapsing every request to `default_duration` (4s). |
+
+Two practical rules follow:
+
+1. **Snap frame counts to the model grid.** Video models accept only `n * k + 1`
+   frames (`8k+1` satisfies CogVideoX, LTX-Video and Wan). Rounding `fps * seconds`
+   naively produces counts like `72`, which several backends reject.
+2. **Treat the requested duration as a hint, not a contract.** Models clamp to
+   their own supported lengths, so verify the produced clip (e.g. by reading the
+   `mvhd` atom of the returned mp4) instead of assuming the request was honoured.
+
+### Diagnosing "it ignored my duration"
+
+A clip that comes back **longer** than a request for *less* time is the
+unmistakable signature of a server-side hard clamp: the backend discarded the
+request and rendered its fixed length. Measured on a MiniMax-H3 deployment,
+**every** clip is exactly 4.458s (107 frames @ 24fps) whether you ask for 1.5s,
+3s or 8s. No client-side parameter can change that — the fix is a model profile
+whose supported duration covers the length you need.
+
+Before blaming the server, rule out these two *client-side* causes, both of which
+have bitten us:
+
+- **`num_frames` silently dropped.** The `vllm_omni` binding's native control is
+  `duration`; a `num_frames` value used to fall into `**kwargs` and vanish, so
+  `_resolve_duration` saw `None` and fell back to `default_duration` (4s) for
+  *every* request. It now derives `duration = num_frames / effective_fps`.
+- **`duration` never forwarded.** The `lollms` binding's `/videos` API is driven
+  by `num_frames` + `fps`, so a caller passing only `duration` had it ignored. It
+  is now forwarded, and an `fps`-only override rescales the default frame count so
+  the default *duration* is preserved rather than silently shortened.
+
 ---
 
 ## 3. Configuring TTV Profiles
@@ -180,6 +221,39 @@ with open("output/shore.mp4", "wb") as f:
 ```
 
 The returned value is always the encoded video (`mp4`) as `bytes` — write it to disk, stream it to a client, or hand it to any downstream processor.
+
+> 💡 **`client.generate_video()` lazy-mounts its binding**, exactly like
+> `generate_image` / `edit_image` / `edit_video`: when no TTV binding is mounted
+> yet it transparently switches to the default (or first) TTV model profile, so a
+> client built with `create_ttv=True` works on the first call without an explicit
+> `switch_ttv()`. It only raises
+> `RuntimeError("TTV binding not initialized and no profiles available for lazy mounting.")`
+> when **no** TTV profile is configured at all.
+>
+> To fail early with your own message (useful in CLIs, before doing other work),
+> probe `ensure_ttv()` — it returns `False` instead of raising:
+>
+> ```python
+> if not client.ensure_ttv():
+>     raise RuntimeError("No TTV binding configured — run `lollms-config`.")
+> video_bytes = client.generate_video(prompt="waves at sunset", fps=24)
+> ```
+
+### Runnable example
+
+`examples/simple/simple_ttv_generation.py` is a complete, configuration-driven CLI
+(`lollms-config` → `get_client_from_env(create_tti=True, create_ttv=True)`) that
+takes a prompt, an fps and a duration, and writes the clip plus a TTI poster frame:
+
+```bash
+python examples/simple/simple_ttv_generation.py --check
+python examples/simple/simple_ttv_generation.py --prompt "waves at sunset" --fps 24 --seconds 4
+```
+
+It also demonstrates two binding-portability rules: send **both** `num_frames`
+(frame-driven bindings: diffusers, sd.cpp) and `duration` (duration-driven
+bindings: vLLM-Omni/MiniMax-H3) since unknown kwargs are ignored, and snap the
+frame count to the `8k+1` grid that CogVideoX/LTX-Video/Wan all accept.
 
 ### Image-to-Video via First/Last Frame (when supported)
 

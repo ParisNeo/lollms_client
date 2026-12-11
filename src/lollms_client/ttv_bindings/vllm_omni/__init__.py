@@ -359,25 +359,59 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
             )
         return self.FIXED_FPS
 
-    def _resolve_duration(self, duration: Optional[Union[float, int, str]]) -> float:
+    def _resolve_duration(
+        self,
+        duration: Optional[Union[float, int, str]] = None,
+        num_frames: Optional[Union[int, float, str]] = None,
+        fps: Optional[Union[int, float, str]] = None,
+    ) -> float:
         """
-        MiniMax-H3 derives the generated clip length from the ``duration`` field
-        forwarded inside ``extra_params`` (the server multiplies it by its fixed
-        fps=24 internally). A missing or invalid value falls back to the binding
-        default duration; we never emit a bogus duration that the server would
-        silently clamp to its 4-second hard-coded minimum.
+        Resolve the clip length in seconds.
+
+        MiniMax-H3 (like most vLLM-Omni video models) is driven by ``duration``,
+        not by a frame count, so a caller that only knows the generic
+        ``num_frames``/``fps`` contract would otherwise be silently ignored and
+        every request would collapse to ``default_duration``.
+
+        Precedence:
+          1. explicit ``duration`` (seconds) — the native control.
+          2. ``num_frames`` divided by the effective ``fps`` (which is normally
+             pinned to the model's fixed value).
+          3. ``default_duration``.
         """
-        raw = self.default_duration if duration is None else duration
-        try:
-            seconds = float(raw)
-        except (TypeError, ValueError):
-            ASCIIColors.warning(
-                f"Invalid duration value {duration!r}; using default {self.default_duration}s."
-            )
-            return float(self.default_duration)
-        if seconds <= 0:
-            return float(self.default_duration)
-        return seconds
+        if duration is not None:
+            try:
+                seconds = float(duration)
+            except (TypeError, ValueError):
+                ASCIIColors.warning(
+                    f"Invalid duration value {duration!r}; falling back to "
+                    f"num_frames/fps then {self.default_duration}s."
+                )
+            else:
+                if seconds > 0:
+                    return seconds
+
+        # Derive seconds from a frame count. The divisor must be the fps the
+        # model will actually render with, not the caller's request.
+        if num_frames is not None:
+            try:
+                frames = float(num_frames)
+            except (TypeError, ValueError):
+                ASCIIColors.warning(
+                    f"Invalid num_frames value {num_frames!r}; using default "
+                    f"{self.default_duration}s."
+                )
+                return float(self.default_duration)
+            if frames > 0:
+                effective_fps = float(self._resolve_fps(fps))
+                seconds = frames / effective_fps
+                ASCIIColors.info(
+                    f"Derived duration={seconds:.2f}s from num_frames={int(frames)} "
+                    f"@ {effective_fps:g} fps."
+                )
+                return seconds
+
+        return float(self.default_duration)
 
     def _prepare_image_bytes(self, image: Union[bytes, str, Path]) -> bytes:
         if isinstance(image, (str, Path)):
@@ -394,6 +428,7 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         aspect_ratio: Optional[str] = None,
         duration: Optional[float] = None,
         fps: Optional[int] = None,
+        num_frames: Optional[int] = None,
         num_inference_steps: int = 30,
         seed: Optional[int] = None,
         task: str = "t2va",
@@ -414,8 +449,16 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         if seed is not None and seed != -1:
             data["seed"] = seed
 
-        resolved_duration = self._resolve_duration(duration)
+        # Num_frames is accepted as an alternative way of expressing length: the
+        # LoLLMS /videos API exposes num_frames+fps, while this binding's native
+        # control is duration. Without the fallback every request collapsed to
+        # default_duration (4s), whatever the caller asked for.
+        resolved_duration = self._resolve_duration(duration, num_frames, fps)
 
+        data["duration"] = resolved_duration
+
+        # The extra_params copy is retained: MiniMax-H3 reads its task/duration
+        # hints from there, and it keeps backend-specific knobs in one blob.
         extra_params = {
             "task": task,
             "duration": resolved_duration,
@@ -441,17 +484,6 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
                 detail = resp.text
             raise RuntimeError(f"MiniMax-H3 T2V generation failed [{resp.status_code}]: {detail}") from e
 
-    def generate_video_from_image(
-        self,
-        prompt: str,
-        image: Union[bytes, str, Path],
-        negative_prompt: Optional[str] = None,
-        duration: Optional[float] = None,
-        fps: Optional[int] = None,
-        num_inference_steps: int = 30,
-        seed: Optional[int] = None,
-        **kwargs,
-    ) -> bytes:
         print(
             f"[VllmOmniTTVBinding.generate_video_from_image] ENTERED "
             f"(image input type={type(image).__name__})",
@@ -476,7 +508,9 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         if seed is not None and seed != -1:
             data["seed"] = seed
 
-        resolved_duration = self._resolve_duration(duration)
+        resolved_duration = self._resolve_duration(duration, num_frames, fps)
+
+        data["duration"] = resolved_duration
 
         extra_params = {
             "task": "fl2va",
@@ -596,7 +630,11 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         if seed is not None and seed != -1:
             data["seed"] = seed
 
-        resolved_duration = self._resolve_duration(kwargs.get("duration"))
+        resolved_duration = self._resolve_duration(
+            kwargs.get("duration"), kwargs.get("num_frames"), kwargs.get("fps")
+        )
+
+        data["duration"] = resolved_duration
 
         for scalar_key in ("width", "height", "guidance_scale", "aspect_ratio"):
             if kwargs.get(scalar_key) is not None:
@@ -672,7 +710,11 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         seed = kwargs.get("seed")
         if seed is not None and seed != -1:
             data["seed"] = seed
-        resolved_duration = self._resolve_duration(kwargs.get("duration"))
+        resolved_duration = self._resolve_duration(
+            kwargs.get("duration"), kwargs.get("num_frames"), kwargs.get("fps")
+        )
+
+        data["duration"] = resolved_duration
 
         for scalar_key in ("width", "height", "guidance_scale"):
             if kwargs.get(scalar_key) is not None:

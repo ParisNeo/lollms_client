@@ -170,6 +170,9 @@ examples_perso
 data
 data_workspace
 
+# Generated media (default --output-dir of the examples)
+output/
+
 # Logging output
 logs/
 *.log
