@@ -5416,18 +5416,17 @@ class LollmsPersonality:
     # ------------------------------------------------------------------ dunder
 
     def __repr__(self) -> str:
-        parts = [f"name={self.name!r}"]
-        if bool(self._tool_binding):
-            parts.append(f"tools={self._tool_binding.binding_name!r}")
-        elif self.mcp_tool_names:
-            parts.append(f"mcp_allowlist={self.mcp_tool_names}")
-        elif self._has_explicit_allowlist:
-            parts.append("mcp_allowlist=[] (no tools)")
-        if self.has_data:
-            parts.append("has_data=True")
-        if self.script_module is not None:
-            parts.append("has_script=True")
-        return f"LollmsPersonality({', '.join(parts)})"
+        """Renders the full component inventory (handbag, skills, tools, RAG,
+        extras, workspace, runtime, capabilities).
+
+        Delegates to ``describe_personality`` so ``print(personality)`` shows
+        every wired component — including handbag-native vs caller-supplied
+        extras — without instantiating a ``Handbag`` or triggering tool
+        discovery (both would mutate state and rescan disk on every print).
+        """
+        from .personality_inspector import describe_personality
+
+        return describe_personality(self)
 
     def __bool__(self) -> bool:
         return True

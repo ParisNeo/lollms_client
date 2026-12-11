@@ -609,6 +609,45 @@ Returns a structured list of all skills registered with this personality, distin
 - **`enable_git_management`**: If `True`, dynamically mounts Git Manager Toolset if `.git` is detected.
 - **`workspace_path`**: When set, enables the artefact system and the workspace tree. See ["Workspace Tree Management"](#-4-workspace-tree-management).
 
+#### `__repr__()` / `describe_personality(p)` — Component Inventory
+`print(personality)` renders a multi-line inventory of everything wired into the agent:
+
+```text
+LollmsPersonality(name='ToolSmith', id=lollms_client_ToolSmith)
+  author       : lollms-client
+  category     : engineering
+  role         : implementer
+  description  : A focused agent that inspects, edits, and validates a single LCP toolset.
+  handbag      : editor_handbag  [found]  .../editor_handbag
+  components   : SOUL.md, tools=1, skills=2, rag docs=1
+  skills       : 2 (1 handbag, 1 external)  mode=loadable
+      - [handbag ] Tool Authoring                  loadable (rw)
+      - [external] Unit Conversion                 loadable
+  tools        : 6 (5 handbag, 1 builtin)  binding=LCP  libraries=2
+      - [handbag ] tool_convert
+  knowledge    : 1 source (1 safe_store)  origin: 1 handbag
+      - [handbag ] ltspice  (safe_store)  .../rag/ltspice/Ltspice.db
+  extras       : tool_files=1, skills_dirs=1
+      - tool_files   : .../my_extra_toolset
+  workspace    : .../workspace  (12 files)
+  runtime      : memory_manager, artefacts  turns=4
+  capabilities : enable_code_execution, enable_skill_loading
+  limits       : skills_mode=loadable, max_sub_agent_depth=3
+```
+
+Every section is **provenance-tagged**: `handbag` (native to the bundle), `builtin` (packaged LCP
+toolsets), `workspace` (project skills), `client` (`lollms_client.rag`), `in-memory` (declarative
+`data_source` callables), and `external` / `extras` (caller-supplied via `extra_tools`,
+`extra_tool_staging_paths`, `extra_skills_dirs`, `extra_knowledge_bases`).
+
+Introspection is strictly **read-only and cheap** — it never instantiates a `Handbag`, never triggers
+tool discovery, and never touches conversation/memory state, so it is safe inside a REPL, a log line,
+or a debugger.
+
+For programmatic access use `personality_inventory(personality)`, which returns the same data as a
+plain JSON-serialisable dict (`identity`, `handbag`, `skills`, `tools`, `knowledge`, `extras`,
+`workspace`, `runtime`, `capabilities`). Both are exported from `lollms_client.lollms_personality`.
+
 #### `chat(...)`
 - **`prompt`**: The user's input message or task.
 - **`lollms_client`**: The `LollmsClient` instance used for generation.
