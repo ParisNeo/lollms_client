@@ -42,9 +42,13 @@ TOOL_LIBRARY_DESC = (
     "(parenthesis/bracket/quote balance), never evaluated."
 )
 TOOL_LIBRARY_ICON = "📊"
-# Opt-in gate: the LCP loads this library only when the host enables the flag
-# (chat(..., enable_powerbi=True) writes it into host_tool_configs).
-TOOL_LIBRARY_LOAD_FLAG = "enable_powerbi"
+# Admitted by the LCP OFFICE-FAMILY SESSION GATE, exactly like word_tools /
+# excel_tools / powerpoint_tools: the stem is registered in
+# _OFFICE_LIBRARY_STEMS + _PER_SOFTWARE_GATES ("enable_powerbi") and
+# _PER_SOFTWARE_FILE_TYPES (".bim/.tmdl/.pbip" auto-admission). Deliberately NO
+# TOOL_LIBRARY_LOAD_FLAG here — that gate resolves against host_tool_configs /
+# constructor kwargs only, which the chat layer does not populate, so declaring
+# one would refuse every mount even when the session flag is live.
 TOOL_LIBRARY_FILE_TYPES = [".pbip", ".bim", ".tmdl"]
 
 _PBI_SUFFIXES = (".pbip", ".bim", ".tmdl")
@@ -1113,9 +1117,11 @@ def _edit_tmdl(
 
         if add_measures:
             default_table = ""
-            table_match = re.findall(r"^\s*table\s+('?[^'\n]+'?)", text, re.MULTILINE)
+            table_match = re.findall(
+                r"^\s*table\s+('[^'\n]+'|[^\s\n]+)", text, re.MULTILINE
+            )
             if table_match:
-                default_table = table_match[-1].strip("'")
+                default_table = _clean_tmdl_identifier(table_match[-1])
             grouped = _normalize_measures(add_measures, default_table)
             for table_name, measures in grouped.items():
                 block = _render_tmdl(
@@ -1136,16 +1142,27 @@ def _edit_tmdl(
                 ]
                 if not measure_lines:
                     raise ValueError(f"Could not render measures for table '{table_name}'.")
+                # The rendered block is matched against the TMDL spelling of the
+                # table, which is quoted ONLY when the name is not a bare word
+                # (e.g. `table 'My Dim'`). Match either spelling.
                 pattern = re.compile(
-                    r"(^\s*table\s+" + re.escape(table_name) + r"\s*$)", re.MULTILINE
+                    r"(^\s*table\s+(?:"
+                    + re.escape(_tmdl_quote(table_name))
+                    + "|"
+                    + re.escape(table_name)
+                    + r")\s*$)",
+                    re.MULTILINE,
                 )
                 if many := pattern.search(text):
                     insertion = "\n" + "\n".join(f"\t\t{l.strip()}" for l in measure_lines)
                     text = text[: many.end()] + insertion + text[many.end():]
                 else:
+                    available = ", ".join(
+                        _clean_tmdl_identifier(t) for t in table_match
+                    ) or "none"
                     raise ValueError(
                         f"Table '{table_name}' not found in '{target.name}'. "
-                        f"Available tables: {', '.join(t.strip(chr(39)) for t in table_match) or 'none'}."
+                        f"Available tables: {available}."
                     )
 
         if remove_measures:
@@ -1285,14 +1302,25 @@ def tool_powerbi_read_model(
         return {"success": False, "error": f"Unexpected failure reading the model: {unexpected_err}"}
 
 
+def _clean_tmdl_identifier(raw: str) -> str:
+    """Strips surrounding whitespace and single quotes from a TMDL identifier."""
+    return str(raw or "").strip().strip("'").strip()
+
+
 def _read_tmdl(target: Path, mode: str) -> Dict[str, Any]:
     """Builds an inventory for a textual TMDL model (regex-scanned)."""
     text = target.read_text(encoding="utf-8")
-    table_names = [name.strip("'") for name in re.findall(r"^\s*table\s+('?[^'\n]+'?)", text, re.MULTILINE)]
+    table_names = [
+        _clean_tmdl_identifier(name)
+        for name in re.findall(r"^\s*table\s+('[^'\n]+'|[^\s\n]+)", text, re.MULTILINE)
+    ]
     measure_matches = re.findall(
-        r"^\s*measure\s+('?[^'=\n]+'?)\s*=\s*(.+)$", text, re.MULTILINE
+        r"^\s*measure\s+('[^'\n]+'|[^=\n]+?)\s*=\s*(.+)$", text, re.MULTILINE
     )
-    measures = [{"name": name.strip("'"), "expression": expr.strip()} for name, expr in measure_matches]
+    measures = [
+        {"name": _clean_tmdl_identifier(name), "expression": expr.strip()}
+        for name, expr in measure_matches
+    ]
     column_count = len(re.findall(r"^\s*column\s+\S", text, re.MULTILINE))
     relationship_count = len(re.findall(r"^\s*relationship\s+\S", text, re.MULTILINE))
 

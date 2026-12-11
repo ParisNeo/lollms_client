@@ -113,6 +113,72 @@ never the process folder; NO `os.chdir` — ever.
 - **Architecture**: same office doctrine (sandbox, anchoring, transactional
   save). Deep dive: Step 3.
 
+## 3b. `powerbi_tools`
+
+- **Seam**: B — `get_tools()` spec dicts (3 tools).
+- **Gates**: `enable_powerbi` (per-software gate) + auto-admission on
+  `.bim`/`.tmdl`/`.pbip` presence (`TOOL_LIBRARY_FILE_TYPES`).
+- **File**: `default_tools/powerbi_tools/TOOLS.py` + `description.yaml`.
+
+### Tools
+
+| Tool | Purpose |
+|---|---|
+| `tool_powerbi_build_model` | Build a semantic model as `.bim` (TMSL JSON), `.tmdl`, or a `.pbip` project trio. |
+| `tool_powerbi_edit_model` | Append tables / DAX measures / relationships, remove measures, set culture, append raw TMDL. |
+| `tool_powerbi_read_model` | Structural inventory in `summary` / `measures` / `tables` / `full` modes. |
+
+### Architecture highlights
+
+- **Dependency-free**: stdlib only (`json` + hand-rendered TMDL). No COM, no
+  Power BI desktop, no pip install — the produced text IS the model.
+- **DAX-measures doctrine**: derived values are measures
+  (`SUM(Sales[Amount])`, `DIVIDE(...)`); literals only for source data. DAX
+  is validated **structurally** (balanced `()`/`[]`/quotes) and never
+  evaluated — Power BI/Tabular Editor is the evaluating engine.
+- **Spec normalization**: friendly type names map onto TMSL `dataType`, a
+  valid `summarizeBy` is derived per type, and omitted table sources become a
+  generated Power Query `M` CSV loader.
+- **Referential integrity before writing**: relationship endpoints are
+  cross-checked against declared tables/columns; measures must target a known
+  table; duplicate table/column/measure names are rejected.
+- **Transactional save**: `_WriteTransaction` snapshots every touched file (and
+  the folders it creates for `.pbip`), writes, then validates with
+  `_validate_output` (`_validate_bim_file` / `_validate_tmdl_text` /
+  `_validate_pbip_project`). Failure restores the snapshot and returns
+  `powerbi_model_failed_validation`.
+
+## 3c. `outlook_tools`
+
+- **Seam**: B — `get_tools()` spec dicts (4 tools).
+- **Gates**: `enable_outlook` (per-software gate) + auto-admission on
+  `.eml`/`.ics`/`.vcf` presence (`TOOL_LIBRARY_FILE_TYPES`).
+- **File**: `default_tools/outlook_tools/TOOLS.py` + `description.yaml`.
+
+### Tools
+
+| Tool | Purpose |
+|---|---|
+| `tool_outlook_compose_email` | Real `.eml` (RFC 5322/MIME) — plain/HTML body, Cc/Bcc, workspace attachments. |
+| `tool_outlook_create_meeting` | `.ics` VEVENT invitation — organizer, attendees, `UID`/`SEQUENCE`, `METHOD`. |
+| `tool_outlook_create_contact` | `.vcf` vCard 3.0 contact card. |
+| `tool_outlook_read_email` | Validate + read an `.eml` (headers, attachment metadata, bodies). |
+
+### Architecture highlights
+
+- **Dependency-free**: stdlib `email` (policy-aware MIME authoring + parsing)
+  plus a hand-built iCalendar/vCard emitter. No COM, no Outlook install.
+- **Real items, not previews**: the file is the deliverable and opens
+  natively in Outlook/Thunderbird/Exchange/Google Calendar.
+- **RFC compliance**: iCalendar lines use CRLF and are folded at 75 octets
+  (`_fold_ics_line`), `TEXT` values are escaped (`_ics_escape`), invitees
+  carry `CN`/`ROLE`, and HTML mail gets an automatic plain-text alternative.
+- **Workspace-only attachments**: `_resolve_workspace_file` rejects absolute
+  paths and `..` (workspace escape) and fails the call on a missing file.
+- **Transactional save**: `_WriteTransaction` snapshot → write → re-parse
+  (`_validate_eml_file` / `_validate_ics_text` / `_validate_vcf_text`) →
+  rollback with `outlook_item_failed_validation` on failure.
+
 ## 4. `office_files_builder`
 
 - **Seam**: B — `get_tools()` spec dicts (the "spec-dict builder" library).
@@ -267,6 +333,10 @@ scouting.)*
 - The office doctrine (recipe sandbox, workspace-only media anchoring,
   transactional `_save_and_verify` + `_validate_office_file`) is shared by
   `word_tools`, `excel_tools`, `powerpoint_tools`, `office_files_builder`.
+  `powerbi_tools` and `outlook_tools` share the same **transactional
+  snapshot → validate → rollback** guarantee but need no recipe sandbox: they
+  emit declarative text (TMSL/TMDL/iCalendar/vCard) rather than executing
+  LLM-authored Python, and both are dependency-free.
 - **Workspace rule**: asset references MUST use `media()`/`resolve_path()`;
   `_resolve_media_path` rejects absolute paths and `..`; no `os.chdir`.
 - `word_tools`' comment engine writes **real Word comments**

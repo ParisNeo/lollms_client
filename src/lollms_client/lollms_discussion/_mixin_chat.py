@@ -8633,6 +8633,8 @@ class ChatMixin:
         enable_excel: bool = False,
         enable_pdf: bool = False,
         enable_office_files: bool = False,
+        enable_powerbi: bool = False,
+        enable_outlook: bool = False,
         allow_computer_use: Optional[bool] = None,
         **kwargs: Any,
     ) -> Dict[str, Dict[str, Any]]:
@@ -8872,6 +8874,8 @@ class ChatMixin:
                 enable_office_files=enable_office_files,
                 enable_image_generation=_enable_image_generation,
                 enable_image_editing=_enable_image_editing,
+                enable_powerbi=enable_powerbi,
+                enable_outlook=enable_outlook,
             )
             object.__setattr__(self, "_turn_toolset_admission", _admission_plan)
 
@@ -8889,7 +8893,8 @@ class ChatMixin:
             if hasattr(lcp_binding, "set_session_flags"):
                 lcp_binding.set_session_flags(_admission_plan["session_flags"])
             elif any(
-                enable_powerpoint, enable_word, enable_excel, enable_pdf
+                enable_powerpoint, enable_word, enable_excel, enable_pdf,
+                enable_powerbi, enable_outlook,
             ):
                 ASCIIColors.warning(
                     "[ChatMixin] LCP binding lacks set_session_flags(); "
@@ -9561,6 +9566,8 @@ class ChatMixin:
         enable_word:                  bool = False,
         enable_excel:                 bool = False,
         enable_pdf:                   bool = False,
+        enable_powerbi:               bool = False,
+        enable_outlook:               bool = False,
         enable_office_files:          bool = False,
         enable_artefacts:             bool = True,
         enable_memory:                bool = False,
@@ -9674,6 +9681,19 @@ class ChatMixin:
                 PDF documents. When False the toolset still auto-admits if a
                 .pdf file is present in the workspace or in the discussion's
                 artefacts (file-type auto-detection). Default False.
+            enable_powerbi (bool): Mount the Power BI toolset — build, edit and
+                read semantic models as TEXT artifacts (.bim TMSL, .tmdl, .pbip
+                project). Computed values MUST be DAX measures (SUM/DIVIDE/
+                CALCULATE...), never hardcoded result columns. Dependency-free
+                (no COM); every write is transactional and structurally
+                validated with automatic rollback. Auto-admits when a
+                .pbip/.bim/.tmdl file is present. Default False.
+            enable_outlook (bool): Mount the Outlook toolset — compose real
+                .eml messages (plain/HTML, Cc/Bcc, workspace attachments),
+                create .ics invitations and .vcf contact cards, and read .eml
+                mail. Dependency-free (stdlib email + iCalendar), transactional
+                and re-parsed for validation. Auto-admits when an
+                .eml/.ics/.vcf file is present. Default False.
             enable_office_files (bool): Legacy umbrella flag for the office
                 document family (as_is_document_tools / document_editor). Kept
                 for backward compatibility; individual per-software flags
@@ -10335,6 +10355,8 @@ class ChatMixin:
             enable_excel=enable_excel,
             enable_pdf=enable_pdf,
             enable_office_files=enable_office_files,
+            enable_powerbi=enable_powerbi,
+            enable_outlook=enable_outlook,
             **kwargs,
         )
 
@@ -10502,6 +10524,10 @@ class ChatMixin:
             _office_mount_requests.append(("word_tools", _OFFICE_WORD_TOOL_NAMES))
         if enable_excel:
             _office_mount_requests.append(("excel_tools", _OFFICE_XLSX_TOOL_NAMES))
+        if enable_powerbi:
+            _office_mount_requests.append(("powerbi_tools", _OFFICE_POWERBI_TOOL_NAMES))
+        if enable_outlook:
+            _office_mount_requests.append(("outlook_tools", _OFFICE_OUTLOOK_TOOL_NAMES))
         # Image editing toolset: opt-in via enable_image_editing (falls back to
         # enable_image_generation when the caller left it as None). The library
         # declares no load-flag so once mounted its tool_edit_image is exposed.
@@ -10548,6 +10574,9 @@ class ChatMixin:
                             "enable_powerpoint": enable_powerpoint,
                             "enable_word": enable_word,
                             "enable_excel": enable_excel,
+                            "enable_pdf": enable_pdf,
+                            "enable_powerbi": enable_powerbi,
+                            "enable_outlook": enable_outlook,
                             "enable_image_editing": bool(_image_editing_active),
                         })
                     ASCIIColors.info(
@@ -10571,6 +10600,9 @@ class ChatMixin:
                 "enable_powerpoint": enable_powerpoint,
                 "enable_word": enable_word,
                 "enable_excel": enable_excel,
+                "enable_pdf": enable_pdf,
+                "enable_powerbi": enable_powerbi,
+                "enable_outlook": enable_outlook,
                 "enable_image_editing": bool(_image_editing_active),
             })
         if _office_mount_requests and not _lcp_available:
@@ -10628,12 +10660,18 @@ class ChatMixin:
         _pptx_mounted = bool(_office_mount_outcomes.get("powerpoint_tools"))
         _word_mounted = bool(_office_mount_outcomes.get("word_tools"))
         _xlsx_mounted = bool(_office_mount_outcomes.get("excel_tools"))
+        _powerbi_mounted = bool(_office_mount_outcomes.get("powerbi_tools"))
+        _outlook_mounted = bool(_office_mount_outcomes.get("outlook_tools"))
         if enable_powerpoint and _pptx_mounted:
             extra_instructions += self._build_powerpoint_instructions()
         if enable_word and _word_mounted:
             extra_instructions += self._build_word_instructions()
         if enable_excel and _xlsx_mounted:
             extra_instructions += self._build_excel_instructions()
+        if enable_powerbi and _powerbi_mounted:
+            extra_instructions += self._build_powerbi_instructions()
+        if enable_outlook and _outlook_mounted:
+            extra_instructions += self._build_outlook_instructions()
         _refused_office_libs = [
             lib for lib, tools in _office_mount_outcomes.items() if not tools
         ] or _refused_office_libs

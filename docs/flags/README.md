@@ -107,6 +107,8 @@ Consolidated walkthrough: [enable_media_generation.md](enable_media_generation.m
 | `enable_word` | `False` | per-format toolset | [enable_word.md](enable_word.md) |
 | `enable_excel` | `False` | per-format toolset | [enable_excel.md](enable_excel.md) |
 | `enable_pdf` | `False` | per-format toolset (auto-admitted on `.pdf` presence) | [enable_pdf.md](enable_pdf.md) |
+| `enable_powerbi` | `False` | per-format toolset (auto-admitted on `.bim`/`.tmdl`/`.pbip` presence) | [enable_powerbi.md](enable_powerbi.md) |
+| `enable_outlook` | `False` | per-format toolset (auto-admitted on `.eml`/`.ics`/`.vcf` presence) | [enable_outlook.md](enable_outlook.md) |
 | `enable_toolset_editing` | `False` | requires LCP binding | [enable_toolset_editing.md](enable_toolset_editing.md) |
 | `enable_skill_editing` | `False` | requires LCP binding | [enable_skill_editing.md](enable_skill_editing.md) |
 | `suppress_images` | `False` | negative polarity | [suppress_images.md](suppress_images.md) |
@@ -120,7 +122,7 @@ the same `chat()` call):
 
 Tool-calling wire format reference: [`../TOOLCALLING_FORMAT.md`](../TOOLCALLING_FORMAT.md) (`<tool>`, `<tool_result>`, `<done/>`, registry rules, anti-loop guards).
 
-Legacy alias (**DEPRECATED**): [`enable_office_files.md`](enable_office_files.md) — enables all four per-software office flags. Prefer `enable_powerpoint` / `enable_word` / `enable_excel` / `enable_pdf`.
+Legacy alias (**DEPRECATED**): [`enable_office_files.md`](enable_office_files.md) — enables all four per-software OOXML/PDF office flags. Prefer `enable_powerpoint` / `enable_word` / `enable_excel` / `enable_pdf`. It does **not** admit `enable_powerbi` / `enable_outlook`, which are separate opt-ins.
 
 ### RSI (Toolsmith & Skillmaker) — kwarg-only flags
 

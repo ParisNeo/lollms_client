@@ -12,7 +12,9 @@ description: >
   block/fence balance, .pbip folder trio) and rolled back on failure, so a
   broken model never reaches the workspace. DAX is validated structurally
   (bracket/quote balance), never evaluated — Power BI or Tabular Editor is the
-  evaluating engine.
+  evaluating engine. Admission is the LCP office-family session gate
+  (`enable_powerbi`), plus auto-admission when a `.bim`/`.tmdl`/`.pbip` file is
+  present in the workspace — the same contract as `word_tools`/`excel_tools`.
 tools:
   - name: tool_powerbi_build_model
     description: Creates a Power BI semantic model (.bim / .tmdl / .pbip) from a declarative table/relationship/DAX-measure spec. Default source loads '<table>.csv' via Power Query M. Transactional, validated; validate_only=true dry-runs the spec.

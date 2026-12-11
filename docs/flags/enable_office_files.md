@@ -12,12 +12,17 @@ enable_office_files: bool = False
 
 Legacy umbrella flag. Setting `enable_office_files=True`:
 
-1. Enables all four per-software office flags (`enable_powerpoint`,
+1. Enables all four per-software OOXML/PDF office flags (`enable_powerpoint`,
    `enable_word`, `enable_excel`, `enable_pdf`) — each mounts its own LCP
    library.
 2. ALSO mounts the monolithic `office_files_builder` library
    (12 tools: `tool_office_build` / `tool_office_edit` / `tool_office_read`
    plus per-format aliases).
+
+It deliberately does **NOT** cover the later Microsoft-ecosystem siblings
+`enable_powerbi` (Power BI semantic models) or `enable_outlook` (Outlook
+`.eml`/`.ics`/`.vcf` items): those are separate opt-ins with their own
+file-type auto-admission. Passing this legacy flag therefore leaves both off.
 
 A one-line deprecation notice is logged on every turn that uses the flag.
 
@@ -54,6 +59,10 @@ result = discussion.chat(
 - `enable_word` — Word (.docx / .docm) toolset.
 - `enable_excel` — Excel (.xlsx / .xlsm) toolset.
 - `enable_pdf` — PDF read/inspect/annotate toolset.
+- `enable_powerbi` — Power BI semantic models (.bim / .tmdl / .pbip) toolset
+  (**not** covered by this legacy flag).
+- `enable_outlook` — Outlook items (.eml / .ics / .vcf) toolset
+  (**not** covered by this legacy flag).
 
 ## Migration guide
 

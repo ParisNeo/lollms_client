@@ -12,8 +12,9 @@ description: >
   invitations, BEGIN/END envelope plus VERSION/FN for vCards) and rolled back
   to its pre-write bytes on failure, so a malformed item never reaches the
   workspace. Attachment references are workspace-relative only — absolute
-  paths and `..` are rejected.
-load_flag: enable_outlook
+  paths and `..` are rejected. Admission is the LCP office-family session gate
+  (`enable_outlook`), plus auto-admission when an `.eml`/`.ics`/`.vcf` file is
+  present in the workspace — the same contract as `word_tools`/`excel_tools`.
 tools:
   - name: tool_outlook_compose_email
     description: Composes a real Outlook .eml message (plain or HTML, Cc/Bcc, workspace attachments). Transactional and re-parsed for validation.

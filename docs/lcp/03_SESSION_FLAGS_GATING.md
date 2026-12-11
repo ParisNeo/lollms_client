@@ -28,9 +28,10 @@ admitted. Missing flags, null flags, and false flags all mean "no".
 The set of library-name stems belonging to the office family (the exact
 membership is defined in the binding source; office-family libraries are
 handled by `_office_library_admitted` rather than by generic rules). As of
-this writing the office family includes the Word/Excel/PowerPoint/office-file
-libraries (`word_tools`, `excel_tools`, `powerpoint_tools`,
-`office_files_builder`, `document_editor`).
+this writing the office family includes the Word/Excel/PowerPoint/PDF
+libraries (`word_tools`, `excel_tools`, `powerpoint_tools`, `pdf_tools`), the
+Microsoft-ecosystem siblings (`powerbi_tools`, `outlook_tools`), and the
+office-file/document libraries (`office_files_builder`, `document_editor`).
 
 ### 2.2 `_PER_SOFTWARE_GATES`
 
@@ -41,7 +42,15 @@ Maps office-family library stems to the flag(s) that admit them:
 | `word_tools` | `enable_word` |
 | `excel_tools` | `enable_excel` |
 | `powerpoint_tools` | `enable_powerpoint` |
+| `pdf_tools` | `enable_pdf` |
+| `powerbi_tools` | `enable_powerbi` |
+| `outlook_tools` | `enable_outlook` |
 | *(office family, no per-software gate — e.g. `document_editor`)* | admitted when **ANY** of `enable_office_files` / `enable_powerpoint` / `enable_word` / `enable_excel` is truthy |
+
+Each per-software stem also declares its own extensions in
+`_PER_SOFTWARE_FILE_TYPES`, so file presence alone can open the gate:
+`.docx/.docm`, `.xlsx/.xlsm`, `.pptx/.pptm`, `.pdf`,
+`.bim/.tmdl/.pbip` (Power BI) and `.eml/.ics/.vcf` (Outlook).
 
 ### 2.3 `_office_library_admitted(...)`
 
@@ -152,6 +161,8 @@ Each flag has a dedicated document under `docs/flags/`. The LCP-relevant set:
 | `enable_word` | `word_tools`; office-family any-flag rule | [`../flags/enable_word.md`](../flags/enable_word.md) |
 | `enable_excel` | `excel_tools`; office-family any-flag rule | [`../flags/enable_excel.md`](../flags/enable_excel.md) |
 | `enable_powerpoint` | `powerpoint_tools`; office-family any-flag rule | [`../flags/enable_powerpoint.md`](../flags/enable_powerpoint.md) |
+| `enable_powerbi` | `powerbi_tools` | [`../flags/enable_powerbi.md`](../flags/enable_powerbi.md) |
+| `enable_outlook` | `outlook_tools` | [`../flags/enable_outlook.md`](../flags/enable_outlook.md) |
 | `enable_office_files` | office-family any-flag rule (`document_editor`, `office_files_builder`, ...) | [`../flags/enable_office_files.md`](../flags/enable_office_files.md) |
 | `enable_code_execution` | code-execution libraries (`execute_python`, ...) | [`../flags/enable_code_execution.md`](../flags/enable_code_execution.md) |
 | `enable_computer_use` | `computer_use` | [`../flags/enable_computer_use.md`](../flags/enable_computer_use.md) |
@@ -184,10 +195,13 @@ indexed at [`../flags/README.md`](../flags/README.md).
 - Admission is **fail-closed**: no truthy flag ⇒ no admission. Missing, null,
   and false are all "no".
 - `_PER_SOFTWARE_GATES` maps `word_tools→("enable_word",)`,
-  `excel_tools→("enable_excel",)`, `powerpoint_tools→("enable_powerpoint",)`;
-  office-family libraries without a per-software gate (e.g. `document_editor`)
-  are admitted when ANY of `enable_office_files` / `enable_powerpoint` /
-  `enable_word` / `enable_excel` is truthy.
+  `excel_tools→("enable_excel",)`, `powerpoint_tools→("enable_powerpoint",)`,
+  `pdf_tools→("enable_pdf",)`, `powerbi_tools→("enable_powerbi",)`,
+  `outlook_tools→("enable_outlook",)`; office-family libraries without a
+  per-software gate (e.g. `document_editor`) are admitted when ANY of
+  `enable_office_files` / `enable_powerpoint` / `enable_word` / `enable_excel`
+  is truthy. A per-software stem is also admitted when a file with one of its
+  declared extensions is present in the workspace (`_PER_SOFTWARE_FILE_TYPES`).
 - `TOOL_LIBRARY_LOAD_FLAG`: a library declaring **no** load flag passes that
   gate; a library declaring one needs the flag truthy.
 - Flag values resolve through the chain discussion → session_flags → host

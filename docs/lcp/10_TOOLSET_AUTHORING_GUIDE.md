@@ -476,13 +476,23 @@ Also declare it in `description.yaml` so hosts can discover it.
 If your library stem is in `_OFFICE_LIBRARY_STEMS`
 (`as_is_document_tools`, `document_editor`, `pptx_builder`, `docx_mastery`,
 `pptx_mastery`, `xlsx_mastery`, `powerpoint_tools`, `word_tools`,
-`excel_tools`), it is additionally gated on **session flags**:
+`excel_tools`, `pdf_tools`, `powerbi_tools`, `outlook_tools`), it is
+additionally gated on **session flags**:
 
 - `powerpoint_tools` → requires `enable_powerpoint`
 - `word_tools` → requires `enable_word`
 - `excel_tools` → requires `enable_excel`
+- `pdf_tools` → requires `enable_pdf`
+- `powerbi_tools` → requires `enable_powerbi`
+- `outlook_tools` → requires `enable_outlook`
 - other office stems → admitted when **ANY** of `enable_office_files` /
   `enable_powerpoint` / `enable_word` / `enable_excel` is truthy
+
+A per-software stem is ALSO admitted when a workspace file carries one of its
+declared extensions (`_PER_SOFTWARE_FILE_TYPES`): `.docx/.docm`,
+`.xlsx/.xlsm`, `.pptx/.pptm`, `.pdf`, `.bim/.tmdl/.pbip`, `.eml/.ics/.vcf`.
+So a declaration in that map plus `TOOL_LIBRARY_FILE_TYPES` in your library
+gives you "drop a file in the workspace and the toolset appears" behaviour.
 
 Absent flags are fail-closed. If you are adding a **new** office-family
 library, add its stem to `_OFFICE_LIBRARY_STEMS` (and `_PER_SOFTWARE_GATES`
@@ -491,7 +501,11 @@ if it needs its own flag) in the binding source.
 ### 4.3 Documenting your flag
 
 Add `docs/flags/<flag>.md` and link it from
-[03_SESSION_FLAGS_GATING.md](./03_SESSION_FLAGS_GATING.md) §5.
+[03_SESSION_FLAGS_GATING.md](./03_SESSION_FLAGS_GATING.md) §5, plus a row in
+the flag index (`docs/flags/README.md`) and the master table
+(`docs/CHAT_BOOLEAN_FLAGS.md`). Follow the page template in
+`docs/flags/README.md` exactly (signature → Category → What it does → What to
+expect → Recovering generated stuff → Usage → Related flags).
 
 ---
 

@@ -98,6 +98,8 @@ the table below.
 | `enable_word` | `False` | Tools | mounts Word tools (build/edit/read) |
 | `enable_excel` | `False` | Tools | mounts Excel tools (build/edit/read, formulas doctrine) |
 | `enable_pdf` | `False` | Tools | mounts PDF tools; **auto-admitted on `.pdf` presence** |
+| `enable_powerbi` | `False` | Tools | mounts Power BI tools (build/edit/read + DAX-measure doctrine); **auto-admitted on `.bim`/`.tmdl`/`.pbip` presence** |
+| `enable_outlook` | `False` | Tools | mounts Outlook tools (.eml/.ics/.vcf compose+read); **auto-admitted on `.eml`/`.ics`/`.vcf` presence** |
 | `enable_toolset_editing` | `False` | Tools | mounts `toolset_staging`; needs LCP binding |
 | `enable_skill_editing` | `False` | Tools | mounts `skill_editor`; needs LCP binding |
 | `enable_generate_video` | `False` | Media | **TTV**-gated `<generate_video>` |
@@ -774,11 +776,61 @@ result = discussion.chat(
 | Bootstrap succeeded (flags active) | Ignored |
 | Bootstrap failed / no flags / `lcp_binding is None` | Direct-call registration; tools dispatch normally |
 
+### `enable_powerbi: bool = False`
+
+**What it does**: Mounts the `powerbi_tools` LCP library and admits only its
+tool family (build / edit / read semantic models). Per-flag isolation applies —
+no PowerPoint/Word/Excel/Outlook tools leak in.
+
+**What to expect** — **DAX MEASURES ONLY (critical doctrine)**: any derived
+value MUST be a DAX measure so the engine evaluates it at query time; never
+hardcode a computed result as a column. Literals are only for source input
+data. DAX is validated **structurally** (balanced parentheses/brackets/strings)
+and never evaluated — Power BI or Tabular Editor is the evaluating engine.
+Relationships are cross-checked against declared tables/columns before any file
+is written.
+
+Artifacts are plain text `.bim` (TMSL JSON), `.tmdl` (textual model) or
+`<name>.pbip` (Power BI Project folder trio), generated with the standard
+library only — **no COM, no Power BI install, no pip download, no slow first
+call**. Every save is transactional (snapshot → write → structural validation →
+rollback, failure code `powerbi_model_failed_validation`). Like `enable_pdf`,
+the mount is **auto-admitted** when a `.bim`/`.tmdl`/`.pbip` file is present in
+the workspace or artifacts.
+
+**Recovering generated stuff**: files land in the discussion working directory
+and are auto-registered as artifacts by `_sync_tool_artifacts` — recover via
+`discussion.artefacts.get("model.bim")` or open `workspace_file` directly. For
+`.pbip`, `workspace_file` is the pointer file and the model lives at
+`<name>.SemanticModel/model.bim`.
+
+### `enable_outlook: bool = False`
+
+**What it does**: Mounts the `outlook_tools` LCP library and admits only its
+tool family (compose email, create meeting, create contact, read email).
+Per-flag isolation applies.
+
+**What to expect** — **REAL ITEMS, NOT PREVIEWS**: the produced file IS the
+deliverable. `.eml` messages (RFC 5322/MIME, plain or HTML with an automatic
+plain-text alternative, Cc/Bcc, workspace-only attachments), `.ics`
+invitations (VEVENT with organizer, attendees, `UID`/`SEQUENCE` for updates,
+`METHOD` REQUEST/CANCEL/PUBLISH) and `.vcf` contact cards (vCard 3.0). Output
+is RFC-compliant (CRLF + 75-octet folding). Dependency-free (stdlib `email` +
+hand-built iCalendar) — no COM, no Outlook install. Every save is transactional
+(re-parse → structural validation → rollback, failure code
+`outlook_item_failed_validation`). Attachment references are workspace-relative
+only; absolute paths and `..` are rejected. Like `enable_pdf`, the mount is
+**auto-admitted** when an `.eml`/`.ics`/`.vcf` file is present.
+
+**Recovering generated stuff**: files land in the discussion working directory
+and are auto-registered as artifacts by `_sync_tool_artifacts` — recover via
+`discussion.artefacts.get("draft.eml")` / `.get("meeting.ics")`.
+
 ### `enable_pdf: bool = False`
 
 **What it does**: Mounts the `pdf_tools` LCP library and admits only its tool
 family (PDF read / inspect / annotate). Per-flag isolation applies — no
-PowerPoint/Word/Excel tools leak in.
+PowerPoint/Word/Excel/Power BI/Outlook tools leak in.
 
 **What to expect**: unlike the other office-family flags, `enable_pdf` is
 **auto-admitted** when a `.pdf` file is present in the workspace or the
@@ -868,10 +920,12 @@ result's `"artefacts"` array lists every card produced. Message anchors use
 markdown links (`[🎬 …](…mp4)` / `[🎵 …](…mp3)` / `[🗣️ …](…wav)`).
 
 ### Legacy flag — `enable_office_files` (DEPRECATED)**: passing
-`enable_office_files=True` as a kwarg enables all four per-software flags AND
-mounts the monolithic legacy `office_files_builder` library (12 tools:
-`tool_office_build/edit/read` plus nine per-format aliases). A one-line
-deprecation notice is logged. Prefer the per-software flags.
+`enable_office_files=True` as a kwarg enables the four per-software
+OOXML/PDF flags AND mounts the monolithic legacy `office_files_builder` library
+(12 tools: `tool_office_build/edit/read` plus nine per-format aliases). A
+one-line deprecation notice is logged. Prefer the per-software flags.
+`enable_office_files` does **not** admit `powerbi_tools` or `outlook_tools` —
+those are separate opt-ins (`enable_powerbi` / `enable_outlook`).
 
 ### `suppress_images: bool = False` — NEGATIVE POLARITY
 
@@ -962,12 +1016,14 @@ end-of-turn JSON context dump.
    even with the flag enabled. Office toolset instructions are injected
    unconditionally per-flag when the flag is on.
 5. **Per-flag isolation**: each office flag exposes ONLY its own tool family —
-   `enable_excel=True` alone never exposes PowerPoint or Word tools. `enable_pdf`
-   is the only office-family flag auto-admitted on file presence (a `.pdf` file
-   in the workspace/artifacts triggers a mount even with the flag off). When
-   both a per-software flag and the legacy `enable_office_files` kwarg are set,
-   per-library mounting selects the winner and the later mount wins (identical
-   tool names are deduplicated by the LCP registry).
+   `enable_excel=True` alone never exposes PowerPoint or Word tools. The
+   file-type auto-admitted office-family flags are `enable_pdf` (`.pdf`),
+   `enable_powerbi` (`.bim`/`.tmdl`/`.pbip`) and `enable_outlook`
+   (`.eml`/`.ics`/`.vcf`): a matching file in the workspace/artifacts triggers
+   the mount even with the flag off. When both a per-software flag and the
+   legacy `enable_office_files` kwarg are set, per-library mounting selects the
+   winner and the later mount wins (identical tool names are deduplicated by
+   the LCP registry).
 6. **Negative-polarity flags**: `suppress_images` is inverted — `True` *disables*
    vision hydration rather than enabling a feature.
 6. **Memory sub-flags require the master**: `enable_episodic_memory`,

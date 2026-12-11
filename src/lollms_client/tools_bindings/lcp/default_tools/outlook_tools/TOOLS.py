@@ -43,9 +43,13 @@ TOOL_LIBRARY_DESC = (
 )
 TOOL_LIBRARY_ICON = "📧"
 TOOL_LIBRARY_FILE_TYPES = [".eml", ".ics", ".vcf"]
-# Opt-in gate: the LCP loads this library only when the host enables the flag
-# (chat(..., enable_outlook=True) writes it into host_tool_configs).
-TOOL_LIBRARY_LOAD_FLAG = "enable_outlook"
+# Admitted by the LCP OFFICE-FAMILY SESSION GATE, exactly like word_tools /
+# excel_tools / powerpoint_tools: the stem is registered in
+# _OFFICE_LIBRARY_STEMS + _PER_SOFTWARE_GATES ("enable_outlook") and
+# _PER_SOFTWARE_FILE_TYPES (".eml/.ics/.vcf" auto-admission). Deliberately NO
+# TOOL_LIBRARY_LOAD_FLAG here — that gate resolves against host_tool_configs /
+# constructor kwargs only, which the chat layer does not populate, so declaring
+# one would refuse every mount even when the session flag is live.
 
 _OUTLOOK_SUFFIXES = (".eml", ".ics", ".vcf")
 _DEFAULT_EMAIL_NAME = "draft.eml"
@@ -54,7 +58,12 @@ _MAX_BACKUP_BYTES = 32 * 1024 * 1024
 _OUTLOOK_FAILURE_CODE = "outlook_item_failed_validation"
 _ICS_LINE_LIMIT = 75
 
-_EMAIL_PATTERN = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+# Deliberately permissive on the domain: single-label hosts are legitimate in
+# local/dev deployments and are the documented defaults ("no-reply@localhost").
+# What is enforced is the SHAPE that MIME headers require — exactly one '@',
+# with a non-empty local part and a non-empty host, and no characters that
+# would break a comma-separated address header.
+_EMAIL_PATTERN = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+$")
 _DATE_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%d/%m/%Y %H:%M")
 
 
@@ -362,6 +371,17 @@ def _validate_ics_text(text: str) -> Tuple[bool, str]:
     return True, "ok"
 
 
+def _read_text_raw(path: Path) -> str:
+    """Reads text WITHOUT universal-newline translation.
+
+    ``Path.read_text()`` opens in text mode with ``newline=None``, which
+    silently rewrites CRLF to LF. iCalendar requires CRLF, so any validator
+    that reads through ``read_text()`` rejects every file it just wrote.
+    Decoding the raw bytes preserves the exact line endings.
+    """
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
 def _validate_vcf_text(text: str) -> Tuple[bool, str]:
     """Structural vCard 3.0 validation."""
     if not text.strip():
@@ -382,7 +402,7 @@ def _validate_output(path: Path) -> Tuple[bool, str]:
     """Dispatches validation on the produced item's suffix."""
     suffix = path.suffix.lower()
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_text_raw(path)
     except OSError as exc:
         return False, f"cannot read file: {exc}"
     if suffix == ".eml":
@@ -648,7 +668,7 @@ def tool_outlook_create_meeting(
             transaction.rollback()
             return {"success": False, "error": f"Could not write the invitation: {write_error}"}
 
-        ok, reason = _validate_ics_text(save_path.read_text(encoding="utf-8"))
+        ok, reason = _validate_ics_text(_read_text_raw(save_path))
         if not ok:
             transaction.rollback()
             return _validation_failure(save_path, reason)
@@ -739,7 +759,7 @@ def tool_outlook_create_contact(
             transaction.rollback()
             return {"success": False, "error": f"Could not write the contact card: {write_error}"}
 
-        ok, reason = _validate_vcf_text(save_path.read_text(encoding="utf-8"))
+        ok, reason = _validate_vcf_text(_read_text_raw(save_path))
         if not ok:
             transaction.rollback()
             return _validation_failure(save_path, reason)
