@@ -37,6 +37,11 @@ _OFFICE_LIBRARY_STEMS = frozenset({
     # Registration in both this set and _PER_SOFTWARE_GATES means the mount
     # is refused unless enable_pdf is delivered via set_session_flags().
     "pdf_tools",
+    # Microsoft-ecosystem siblings beyond the OOXML trio: Power BI semantic
+    # models and Outlook items. Same per-software contract — each declares
+    # TOOL_LIBRARY_LOAD_FLAG and is additionally held closed by this
+    # office-family session gate unless its own flag is delivered.
+    "powerbi_tools", "outlook_tools",
 })
 # Per-software stems gate on their OWN flag only (fail-closed when absent).
 _PER_SOFTWARE_GATES = {
@@ -47,6 +52,12 @@ _PER_SOFTWARE_GATES = {
     # The chat layer drives enable_pdf from the explicit chat flag AND from
     # file-type auto-detection (.pdf found in workspace/artefacts).
     "pdf_tools": ("enable_pdf",),
+    # Power BI (.bim/.tmdl/.pbip semantic models) and Outlook (.eml/.ics/.vcf)
+    # toolsets — same fail-closed per-software contract as the OOXML toolsets.
+    # The chat layer drives both from the explicit chat flag AND from
+    # file-type auto-detection in the discussion workspace/artefacts.
+    "powerbi_tools": ("enable_powerbi",),
+    "outlook_tools": ("enable_outlook",),
 }
 
 # Per-software stems also auto-activate when a matching file type is present
@@ -58,6 +69,8 @@ _PER_SOFTWARE_FILE_TYPES = {
     "excel_tools": (".xlsx", ".xlsm"),
     "powerpoint_tools": (".pptx", ".pptm"),
     "pdf_tools": (".pdf",),
+    "powerbi_tools": (".pbip", ".bim", ".tmdl"),
+    "outlook_tools": (".eml", ".ics", ".vcf"),
 }
 
 # ── DOCUMENT-FAMILY LIBRARY GATE (file-type aware) ──

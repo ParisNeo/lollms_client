@@ -1,0 +1,78 @@
+
+name: powerbi_tools
+description: >
+  Dedicated Power BI toolset: build, edit and read Power BI semantic models as
+  TEXT artifacts — TMSL `.bim` JSON, textual `.tmdl` models, and `.pbip` Power
+  BI Project folders (pointer file + SemanticModel/ + Report/). DOCTRINE:
+  computed values are DAX MEASURES (SUM, DIVIDE, CALCULATE ...) — never
+  hardcoded result columns; literals only for source data. Defaults are
+  cross-platform and dependency-free (stdlib JSON/TMDL generation, no COM, no
+  pip install). Every write is transactional: pre-existing files are
+  snapshotted, structurally validated (JSON parse + required TMSL keys, TMDL
+  block/fence balance, .pbip folder trio) and rolled back on failure, so a
+  broken model never reaches the workspace. DAX is validated structurally
+  (bracket/quote balance), never evaluated — Power BI or Tabular Editor is the
+  evaluating engine.
+tools:
+  - name: tool_powerbi_build_model
+    description: Creates a Power BI semantic model (.bim / .tmdl / .pbip) from a declarative table/relationship/DAX-measure spec. Default source loads '<table>.csv' via Power Query M. Transactional, validated; validate_only=true dry-runs the spec.
+    parameters:
+      - name: file
+        type: str
+        description: "Target artifact: model.bim (default), model.tmdl, or <name>.pbip."
+        mandatory: false
+        default: "model.bim"
+      - name: model_name
+        type: str
+        description: "Semantic model display name."
+        mandatory: false
+        default: "Model"
+      - name: tables
+        type: list
+        description: "Table specs with columns (name, data_type, summarize_by, format_string) and an optional Power Query M source."
+        mandatory: true
+      - name: relationships
+        type: list
+        description: "Relationship specs (from_table, from_column, to_table, to_column, cardinality, cross_filter)."
+        mandatory: false
+      - name: measures
+        type: list
+        description: "DAX measure specs (name, expression, table, format_string). DAX only — never literal results."
+        mandatory: false
+      - name: culture
+        type: str
+        description: "Model culture."
+        mandatory: false
+        default: "en-US"
+      - name: validate_only
+        type: bool
+        description: "Validate the spec in memory; write nothing."
+        mandatory: false
+        default: false
+  - name: tool_powerbi_edit_model
+    description: Edits an existing Power BI model in place (add tables/measures/relationships, remove measures, set culture, append raw TMDL) with transactional rollback on validation failure.
+    parameters:
+      - name: file
+        type: str
+        description: "Existing .bim / .pbip / .tmdl artifact in the workspace."
+        mandatory: true
+      - name: add_tables
+        type: list
+        description: "Table specs to append."
+        mandatory: false
+      - name: add_measures
+        type: list
+        description: "DAX measure specs to append."
+        mandatory: false
+  - name: tool_powerbi_read_model
+    description: Reads a validated Power BI model and returns an inventory (tables, columns, relationships, DAX measures) with modes summary / measures / tables / full.
+    parameters:
+      - name: file
+        type: str
+        description: "Existing .bim / .pbip / .tmdl artifact in the workspace."
+        mandatory: true
+      - name: mode
+        type: str
+        description: "summary | measures | tables | full."
+        mandatory: false
+        default: "summary"

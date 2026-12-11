@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-11 03:23]
+
+- feat: add Power BI and Outlook tool support
+
 ## [2026-12-11 01:41]
 
 - feat(ttv): support `output_dir` in video generation

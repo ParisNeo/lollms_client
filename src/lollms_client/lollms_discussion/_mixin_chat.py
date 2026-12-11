@@ -73,6 +73,19 @@ _OFFICE_XLSX_TOOL_NAMES = {
     "tool_read_excel",
     "tool_excel_from_markdown",
 }
+# Power BI semantic models (.bim / .tmdl / .pbip) — exact-name admission.
+_OFFICE_POWERBI_TOOL_NAMES = {
+    "tool_powerbi_build_model",
+    "tool_powerbi_edit_model",
+    "tool_powerbi_read_model",
+}
+# Outlook items (.eml / .ics / .vcf) — exact-name admission.
+_OFFICE_OUTLOOK_TOOL_NAMES = {
+    "tool_outlook_compose_email",
+    "tool_outlook_create_meeting",
+    "tool_outlook_create_contact",
+    "tool_outlook_read_email",
+}
 # ?? Image-editing (image_editing_tools) admission ??
 # Exact-name set for the `image_editing_tools` library (auto-mounted when the
 # chat-level enable_image_editing / enable_image_generation flags are on). A
@@ -6763,6 +6776,15 @@ class ChatMixin:
         ".xlsx": ("excel_tools", "enable_excel"),
         ".xlsm": ("excel_tools", "enable_excel"),
         ".pdf": ("pdf_tools", "enable_pdf"),
+        # Power BI artifacts. A .pbip project folder is scanned by its pointer
+        # file; .bim/.tmdl are the model documents themselves.
+        ".pbip": ("powerbi_tools", "enable_powerbi"),
+        ".bim": ("powerbi_tools", "enable_powerbi"),
+        ".tmdl": ("powerbi_tools", "enable_powerbi"),
+        # Outlook items.
+        ".eml": ("outlook_tools", "enable_outlook"),
+        ".ics": ("outlook_tools", "enable_outlook"),
+        ".vcf": ("outlook_tools", "enable_outlook"),
     }
 
     # Classic text-family extensions that auto-admit the (step-2) unified
@@ -6869,6 +6891,8 @@ class ChatMixin:
         enable_office_files: bool,
         enable_image_generation: bool = False,
         enable_image_editing: bool = False,
+        enable_powerbi: bool = False,
+        enable_outlook: bool = False,
     ) -> Dict[str, Any]:
         """Merges explicit flags with file-type auto-detection into one plan.
 
@@ -6896,6 +6920,8 @@ class ChatMixin:
             "enable_office_files": bool(enable_office_files),
             "enable_image_generation": bool(enable_image_generation),
             "enable_image_editing": bool(enable_image_editing),
+            "enable_powerbi": bool(enable_powerbi),
+            "enable_outlook": bool(enable_outlook),
         }
 
         office_requests: Dict[str, str] = {}
@@ -6907,6 +6933,10 @@ class ChatMixin:
             office_requests["excel_tools"] = "enable_excel"
         if enable_pdf:
             office_requests["pdf_tools"] = "enable_pdf"
+        if enable_powerbi:
+            office_requests["powerbi_tools"] = "enable_powerbi"
+        if enable_outlook:
+            office_requests["outlook_tools"] = "enable_outlook"
         # Image editing/generation: the only multimodal image library shipped
         # under default_tools is ``image_editing_tools`` (tool_edit_image).
         # There is no separate ``image_generation_tools`` library — generation

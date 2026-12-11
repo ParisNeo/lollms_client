@@ -1,0 +1,96 @@
+
+name: outlook_tools
+description: >
+  Dedicated Outlook toolset: compose real `.eml` messages (RFC 5322/MIME,
+  plain or HTML bodies, Cc/Bcc, workspace attachments), create `.ics`
+  calendar invitations (VEVENT with organizer, attendees, METHOD and
+  SEQUENCE) and `.vcf` contact cards, and read/triage existing `.eml` files.
+  Dependency-free and cross-platform (stdlib `email` + hand-built iCalendar) —
+  no COM, no Outlook install, no pip download. Every write is transactional:
+  the produced item is re-parsed and structurally validated (message headers
+  and payload, CRLF + 75-octet folding and the VCALENDAR/VEVENT skeleton for
+  invitations, BEGIN/END envelope plus VERSION/FN for vCards) and rolled back
+  to its pre-write bytes on failure, so a malformed item never reaches the
+  workspace. Attachment references are workspace-relative only — absolute
+  paths and `..` are rejected.
+load_flag: enable_outlook
+tools:
+  - name: tool_outlook_compose_email
+    description: Composes a real Outlook .eml message (plain or HTML, Cc/Bcc, workspace attachments). Transactional and re-parsed for validation.
+    parameters:
+      - name: file
+        type: str
+        description: "Target .eml file name (default: draft.eml)."
+        mandatory: false
+        default: "draft.eml"
+      - name: to
+        type: list
+        description: "Recipient address(es) — list or comma-separated string."
+        mandatory: true
+      - name: subject
+        type: str
+        description: "Message subject."
+        mandatory: false
+        default: ""
+      - name: body
+        type: str
+        description: "Message body (plain text, or HTML when body_format='html')."
+        mandatory: false
+        default: ""
+      - name: body_format
+        type: str
+        description: "'plain' or 'html'."
+        mandatory: false
+        default: "plain"
+      - name: attachments
+        type: list
+        description: "Workspace-relative file references to attach."
+        mandatory: false
+  - name: tool_outlook_create_meeting
+    description: Creates an Outlook calendar invitation as an .ics VEVENT (organizer, attendees, location, description, METHOD, SEQUENCE). CRLF + 75-octet folding, validated before commit.
+    parameters:
+      - name: file
+        type: str
+        description: "Target .ics file name (default: meeting.ics)."
+        mandatory: false
+        default: "meeting.ics"
+      - name: subject
+        type: str
+        description: "Meeting title (SUMMARY)."
+        mandatory: true
+      - name: start
+        type: str
+        description: "Start datetime, ISO-8601 (2026-03-14T09:00:00)."
+        mandatory: true
+      - name: end
+        type: str
+        description: "End datetime; defaults to start + 1 hour."
+        mandatory: false
+      - name: attendees
+        type: list
+        description: "Attendee addresses or {'email','name','required'} dicts."
+        mandatory: false
+  - name: tool_outlook_create_contact
+    description: Creates an Outlook contact card as a vCard 3.0 .vcf file (name, email, phone, organization, title, note).
+    parameters:
+      - name: file
+        type: str
+        description: "Target .vcf file name (default: contact.vcf)."
+        mandatory: false
+        default: "contact.vcf"
+      - name: full_name
+        type: str
+        description: "Contact display name."
+        mandatory: true
+  - name: tool_outlook_read_email
+    description: Reads a validated .eml message — headers, attachment metadata, and (full mode) plain-text and HTML bodies.
+    parameters:
+      - name: file
+        type: str
+        description: "Existing .eml file in the workspace."
+        mandatory: true
+      - name: mode
+        type: str
+        description: "summary | full | attachments."
+        mandatory: false
+        default: "summary"
