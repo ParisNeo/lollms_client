@@ -4,6 +4,8 @@ title: Deep Web Searching and Information Verification
 category: web_intelligence
 tags: [websearch, duckduckgo, scraping, verification, research]
 description: Protocol for multi-source web searches, page content scraping, evidence corroboration, and factual synthesis.
+visibility: loadable
+modifiable: false
 ---
 
 # Deep Web Searching and Extraction Skill

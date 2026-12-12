@@ -5,6 +5,8 @@ author: ParisNeo
 version: 1.0.0
 category: lollms_client/memory
 created: 2026-05-24
+visibility: loadable
+modifiable: false
 ---
 
 # Lollms Cognitive Persistent Memory

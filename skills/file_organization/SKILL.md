@@ -6,6 +6,7 @@ tags: [file_organization, classes, mapping, directory_structure, sub_agents, cle
 required_tools: [tool_organize_files_from_plan]
 description: Four-phase autonomous methodology for scanning directories, building classes.md and mapping.yaml, inspecting ambiguous files with sub-agents, requesting user confirmation, and executing folder migrations.
 visibility: loadable
+modifiable: false
 ---
 
 # File and Folder Organization Skill

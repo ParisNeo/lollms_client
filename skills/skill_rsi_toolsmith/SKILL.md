@@ -16,6 +16,7 @@ tools:
   - tool_revert_skill
   - tool_discard_skill_changes
   - tool_load_skill
+modifiable: false
 ---
 
 # Skills RSI Toolsmith Workflow

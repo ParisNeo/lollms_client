@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-12 22:57]
+
+- refactor: standardize skill frontmatter and remove unused probe scripts
+
 ## [2026-12-12 18:37]
 
 - fix: enhance tool calling and DSML utilities

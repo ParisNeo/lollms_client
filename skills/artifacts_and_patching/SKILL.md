@@ -5,6 +5,8 @@ author: ParisNeo
 version: 1.0.0
 category: lollms_client/artifacts
 created: 2026-05-24
+visibility: loadable
+modifiable: false
 ---
 
 # Lollms Artifacts and Surgical Patching
@@ -78,4 +80,3 @@ If the LLM outputs a patch at column-0, or with slightly imperfect indentation, 
 When performing complex tasks, the system can write status updates to the chat bubble. Use `enable_in_message_status` to toggle this behavior:
 - `enable_in_message_status=True` (Default): Streaming chunks emit `<processing>` tags showing updates in real-time.
 - `enable_in_message_status=False`: The prose stream remains 100% clean, and updates are fired only via background structured callbacks.
-```

@@ -4,6 +4,8 @@ title: Document Analysis, Extraction and Annotation
 category: document_processing
 tags: [documents, pdf, docx, xlsx, pptx, extraction, proofreading, annotations]
 description: In-depth workflow for extracting text, tables, schemas, and applying corrections or comments to PDF, Word, Excel, and PowerPoint documents.
+visibility: loadable
+modifiable: false
 ---
 
 # Document Analysis and Extraction Skill

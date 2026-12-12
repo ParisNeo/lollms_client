@@ -4,6 +4,8 @@ description: Architecture and usage guide for the Couples Counselor Bridge Serve
 author: LoLLMS
 version: 1.0.0
 category: lollms_client/connections
+visibility: loadable
+modifiable: false
 ---
 
 # Couples Counselor Bridge Server

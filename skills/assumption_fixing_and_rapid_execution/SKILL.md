@@ -1,3 +1,10 @@
+---
+name: Assumption Fixing and Rapid Execution
+description: "This skill codifies a self-correction protocol to eliminate redundant assumptions, reduce over-verification, and accelerate task completion by trusting verified context and acting"
+visibility: loadable
+modifiable: false
+---
+
 # Assumption Fixing and Rapid Execution
 
 ## Purpose

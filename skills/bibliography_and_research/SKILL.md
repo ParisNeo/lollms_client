@@ -4,6 +4,8 @@ title: Bibliography, Academic Literature & Research Synthesis
 category: research
 tags: [bibliography, zotero, arxiv, citations, research, literature_review]
 description: Methodology for searching academic papers, extracting citations, structuring bibliographies, and synthesizing research findings.
+visibility: loadable
+modifiable: false
 ---
 
 # Bibliography and Research Skill

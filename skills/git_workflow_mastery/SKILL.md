@@ -6,6 +6,7 @@ tags: [git, branching, commits, stash, safety, workflow]
 required_tools: [tool_git_status, tool_git_diff, tool_git_commit, tool_git_checkout]
 description: Safe, professional Git workflow guidelines, branch isolation, and uncommitted change protection.
 visibility: loadable
+modifiable: false
 ---
 
 # Git Workflow Mastery Skill
