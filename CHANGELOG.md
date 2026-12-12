@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-11 20:40]
+
+- feat(lollms_personality): add component inventory introspection via describe_personality
+
 ## [2026-12-11 03:35]
 
 - feat(office): add per-format flags for Outlook and PowerBI

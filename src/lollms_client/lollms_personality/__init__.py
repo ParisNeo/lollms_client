@@ -14,6 +14,7 @@ from .lollms_personality import (
 )
 from .skill import Skill, parse_skill_md
 from .handbag import Handbag
+from .personality_inspector import describe_personality, personality_inventory
 from .doc_navigator import (
     DocIngestor,
     DocNavigator,
@@ -38,6 +39,8 @@ __all__ = [
     "Skill",
     "parse_skill_md",
     "Handbag",
+    "describe_personality",
+    "personality_inventory",
     "DocIngestor",
     "DocNavigator",
     "build_doc_tools",
