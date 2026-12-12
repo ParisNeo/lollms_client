@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import re
 from pathlib import Path
@@ -229,7 +229,7 @@ class SkillsManager:
 
     def _strip_functional_tags(self, content: str) -> str:
         functional_tags = [
-            r'<tool>.*?</tool>',
+            r'<tool\b[^>]*>.*?</tool\s*>',
             r'<art(?:ifact|efact)\b[^>]*>.*?</art(?:ifact|efact)>',
             r'<(?:unlock_file|lock_file|hide_file|pin_file|unpin_file|collapse_folder|uncollapse_folder|scratchpad_append|scratchpad_patch|scratchpad_clear|user_profile_update|user_profile_clear|mem_new|mem_update|effort|done|end|processing|tool_result|refactor_history)\b[^>]*/?>',
             r'</(?:unlock_file|lock_file|hide_file|pin_file|unpin_file|collapse_folder|uncollapse_folder|scratchpad_append|scratchpad_patch|scratchpad_clear|user_profile_update|user_profile_clear|mem_new|mem_update|effort|done|end|processing|tool_result|refactor_history)>',

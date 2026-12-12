@@ -1,4 +1,4 @@
-# lollms_discussion/_mixin_chat.py
+﻿# lollms_discussion/_mixin_chat.py
 # ─────────────────────────────────────────────────────────────────────────────
 # ChatMixin — High-performance single-agent conversational turn loop with 
 #             dynamic in-process Spinoff Sub-Agent Tools.
@@ -33,6 +33,13 @@ from lollms_client.lollms_artefact import ArtefactType, make_image_id, ArtefactV
 from lollms_client.lollms_memory import FailureMemory
 from lollms_client.lollms_chat_core import _is_tool_binding
 from lollms_client.llm_bindings._tool_loop import _MAX_TOOL_ROUNDS_CEILING
+from lollms_client.lollms_tool_call_format import (
+    build_param_types_map,
+    build_tool_call_xml,
+    parse_tool_call,
+    parse_tool_call_text,
+    split_tool_tag,
+)
 from ._context_sanitizer import scrub_processing_and_status_blocks
 
 _MAX_BRACKET_BUF = 256
@@ -1417,10 +1424,16 @@ class _StreamState:
         processed_tags: Optional[set] = None,
         event_mode: EventMode = EventMode.PROCESSING_TAG_MODE,
         remove_thinking_blocks: bool = True,
+        param_types_by_tool: Optional[Dict[str, Dict[str, str]]] = None,
     ):
         self.discussion = discussion
         self.callback = callback
         self.ai_message = ai_message
+        # ── 🧩 XML TOOL-CALL TYPE REGISTRY ──
+        # `{tool_name: {param_name: declared_type}}`. The fully-XML wire format
+        # carries every parameter as text, so declared types must be restored
+        # at parse time. Built once per round from the live tool registry.
+        self._param_types_by_tool: Dict[str, Dict[str, str]] = dict(param_types_by_tool or {})
         self.enable_artefacts = enable_artefacts
         self.enable_in_message_status = enable_in_message_status
         self.auto_activate = auto_activate_artefacts
@@ -1929,9 +1942,13 @@ class _StreamState:
                 end_len = len(close_match.group(0))
 
                 full_tool_call = self._tool_buffer + self._pending_buffer[:end_idx + end_len]
-                # Robustly extract JSON body without relying on exact lstrip/rstrip of tags
-                json_body = re.sub(r'^<tool>', '', full_tool_call, flags=re.IGNORECASE)
-                json_body = re.sub(r'</tool>\s*$', '', json_body, flags=re.IGNORECASE).strip()
+                # ── 🧩 XML OPENING TAG / BODY SPLIT ──
+                # The canonical grammar carries the tool name in the opener's
+                # `name` attribute (`<tool name="…">`), so the opener must be
+                # preserved and handed to the dispatcher verbatim. Splitting via
+                # the shared codec keeps the stream parser and the offline
+                # parsers byte-identical.
+                opening_tag, json_body = split_tool_tag(full_tool_call)
 
                 self._is_accumulating_tool = False
                 self._tool_buffer = ""
@@ -1940,7 +1957,7 @@ class _StreamState:
                 self._pending_buffer = self._pending_buffer[end_idx + end_len:]
 
                 # ── ONE-ACTION-PER-TURN: Halt generation immediately after dispatch ──
-                self._dispatch_closed_tag("tool", "", json_body, full_tool_call)
+                self._dispatch_closed_tag("tool", opening_tag, json_body, full_tool_call)
                 self._action_dispatched = True
                 return False
             else:
@@ -2405,9 +2422,15 @@ class _StreamState:
         if not is_inside_thoughts and not self._in_code_fence:
             # STRICT WHITELIST: Only match if the <tool> tag starts at the absolute beginning of a line (ignoring whitespace).
             # CRITICAL FIX: Exclude lines that start with markdown table/code characters (` or |)
-            open_tool_match = re.search(r'(?m)^\s*(?!`)(?!.*\|)<tool>', self._pending_buffer, re.IGNORECASE)
+            # Canonical opener is `<tool name="…">`; the legacy bare `<tool>` is
+            # still matched so pre-migration transcripts and any model that
+            # omits the attribute keep working.
+            open_tool_match = re.search(
+                r'(?m)^\s*(?!`)(?!.*\|)<tool\b[^>]*>', self._pending_buffer, re.IGNORECASE
+            )
             if open_tool_match:
                 tag_start_idx = open_tool_match.start()
+                matched_opener = open_tool_match.group(0)
 
                 # Forward text before the tool tag to the UI and save it
                 text_before_tag = self._pending_buffer[:tag_start_idx]
@@ -2415,13 +2438,45 @@ class _StreamState:
                     self.ai_message.content += text_before_tag
                     _cb(self.callback, text_before_tag, MSG_TYPE.MSG_TYPE_CHUNK)
 
+                # ── SELF-CLOSING CALL (`<tool name="…"/>`) ──
+                # A parameterless call has no body, so entering accumulation
+                # would park the buffer forever waiting for a `</tool>` that
+                # never arrives and swallow all subsequent prose. Dispatch it
+                # immediately with an empty body instead.
+                if matched_opener.rstrip().endswith("/>"):
+                    self._pending_buffer = self._pending_buffer[open_tool_match.end():]
+                    self._dispatch_closed_tag("tool", matched_opener, "", matched_opener)
+                    self._action_dispatched = True
+                    return False
+
                 self._is_accumulating_tool = True
                 self._tool_buffer = self._pending_buffer[tag_start_idx:]
                 self._pending_buffer = ""
 
-                # CRITICAL FIX: Do NOT emit a <processing> block here.
-                # The ChatMixin will handle the execution UI block once the tool call is parsed.
-                # Emitting it here causes a duplicate/empty processing block in the UI.
+                # ── COMPLETE-IN-ONE-CHUNK SHORT CIRCUIT ──
+                # The closing tag may already be present in the same chunk
+                # (buffered providers, non-streaming bindings, or a model that
+                # emits the whole block atomically). Without this check the call
+                # stays parked until the NEXT feed() or the end-of-stream flush,
+                # which stalls the turn and loses the dispatch entirely when no
+                # further chunk arrives.
+                close_match = re.search(r'</tool\s*>', self._tool_buffer, re.IGNORECASE)
+                if close_match:
+                    full_tool_call = self._tool_buffer[:close_match.end()]
+                    remaining = self._tool_buffer[close_match.end():]
+                    opening_tag, json_body = split_tool_tag(full_tool_call)
+
+                    self._is_accumulating_tool = False
+                    self._tool_buffer = ""
+                    self._pending_buffer = remaining
+
+                    # CRITICAL FIX: Do NOT emit a <processing> block here.
+                    # The ChatMixin will handle the execution UI block once the
+                    # tool call is parsed. Emitting it here causes a
+                    # duplicate/empty processing block in the UI.
+                    self._dispatch_closed_tag("tool", opening_tag, json_body, full_tool_call)
+                    self._action_dispatched = True
+                    return False
 
                 return True
 
@@ -3754,70 +3809,58 @@ class _StreamState:
             self.tool_trigger = True
             self._note_informational_step()
 
-            # ── ROBUST JSON PARSING & NORMALIZATION (CRITICAL FIX) ──
-            # LLMs often hallucinate flat structures: {"name": "tool", "arg": "val"}
-            # instead of nested: {"name": "tool", "parameters": {"arg": "val"}}
-            # We MUST normalize this here to prevent execution failures.
+            # ── 🧩 FULLY-XML TOOL-CALL PARSING ──
+            # The wire grammar is pure XML (see lollms_tool_call_format): the
+            # tool name rides in a `name` attribute and each parameter is a
+            # child tag whose body is verbatim text. The legacy JSON-in-XML
+            # body is still accepted here so persisted discussions created
+            # before the migration keep replaying, but it is no longer emitted.
+            #
+            # Parse once, then hand a canonical JSON envelope to the round loop
+            # (`tool_json_data`) so the rest of the pipeline — guard checks,
+            # FailureMemory signatures, native relay, UI table — consumes one
+            # stable shape regardless of which grammar the model produced.
             tool_name = ""
-
-            def _sanitize_tool_json(raw_body: str) -> str:
-                """
-                Safely extracts the first valid JSON object from a tool body.
-                Handles trailing backticks, markdown fences, stray prose, and
-                multi-line payloads (SPARQL/code) emitted with literal
-                newlines inside JSON string values.
-                """
-                stripped = raw_body.strip()
-                if stripped.startswith("```"):
-                    lines = stripped.splitlines()
-                    if len(lines) >= 2:
-                        stripped = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-                stripped = stripped.strip("`").strip()
-
-                try:
-                    decoder = json.JSONDecoder()
-                    obj, end_idx = decoder.raw_decode(stripped)
-                    return json.dumps(obj, ensure_ascii=False)
-                except (json.JSONDecodeError, ValueError):
-                    pass
-
-                repaired = _repair_llm_json(stripped)
-                try:
-                    decoder = json.JSONDecoder()
-                    obj, end_idx = decoder.raw_decode(repaired)
-                    return json.dumps(obj, ensure_ascii=False)
-                except (json.JSONDecodeError, ValueError):
-                    return repaired
-
-            sanitized_body = _sanitize_tool_json(body)
+            parsed_call: Optional[Dict[str, Any]] = None
             try:
-                raw_data = json.loads(sanitized_body)
-                if isinstance(raw_data, dict):
-                    tool_name = raw_data.get("name", "")
+                opener_text = attrs_str if attrs_str.startswith("<") else f"<tool {attrs_str}>"
+                opener_name_match = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', opener_text, re.IGNORECASE)
+                opener_tool_name = opener_name_match.group(1).strip() if opener_name_match else ""
+                parsed_call = parse_tool_call(
+                    opener_text,
+                    body,
+                    param_types=self._param_types_by_tool.get(opener_tool_name),
+                    repair_json=_repair_llm_json,
+                )
+            except Exception as parse_ex:
+                ASCIIColors.warning(f"[StreamState] XML tool parse failed: {parse_ex}")
+                parsed_call = None
 
-                    if "parameters" in raw_data and isinstance(raw_data["parameters"], dict):
-                        self.tool_json_data = sanitized_body
-                    else:
-                        params = {k: v for k, v in raw_data.items() if k != "name"}
-                        normalized_data = {"name": tool_name, "parameters": params}
-                        self.tool_json_data = json.dumps(normalized_data)
-                else:
-                    self.tool_json_data = sanitized_body
-            except json.JSONDecodeError as je:
-                self.tool_json_data = _repair_llm_json(sanitized_body)
-                ASCIIColors.warning(f"[StreamState] JSON decode failed: {je}. Applied LLM JSON repair as fallback.")
+            if parsed_call is not None:
+                tool_name = str(parsed_call.get("name") or "")
+                self.tool_json_data = json.dumps(
+                    {"name": tool_name, "parameters": parsed_call.get("parameters") or {}},
+                    ensure_ascii=False,
+                )
+            else:
+                # Unrecoverable body: keep the raw text so the round loop's
+                # malformed-call guard can report exactly what arrived.
+                self.tool_json_data = (body or "").strip()
+                ASCIIColors.warning(
+                    "[StreamState] Unparseable tool call body; forwarding raw text "
+                    "to the malformed-call guard."
+                )
 
             # ── 🛑 CRITICAL FIX: IMMEDIATE UI FEEDBACK ──
             # Emit the processing block to the UI INSTANTLY when the </tool> tag closes.
             # This guarantees the user sees "Calling tool..." while the tool executes,
             # rather than waiting for the synchronous execution to finish.
-            try:
-                parsed_for_ui = json.loads(self.tool_json_data)
-                ui_tool_name = parsed_for_ui.get("name", "unknown") if isinstance(parsed_for_ui, dict) else "unknown"
-                ui_params = parsed_for_ui.get("parameters", {}) if isinstance(parsed_for_ui, dict) else {}
-            except Exception:
-                ui_tool_name = tool_name or "unknown"
-                ui_params = {}
+            ui_tool_name = tool_name or "unknown"
+            ui_params: Dict[str, Any] = {}
+            if isinstance(parsed_call, dict):
+                candidate = parsed_call.get("parameters")
+                if isinstance(candidate, dict):
+                    ui_params = candidate
 
             if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                 escaped_params = html.escape(json.dumps(ui_params, default=str))
@@ -6347,17 +6390,17 @@ class _StreamState:
         # (e.g., it omitted the closing </tool> tag or hit a stop token), we must 
         # synthesize the closing tag and dispatch it so tool_trigger is set to True.
         if self._is_accumulating_tool:
-            # Combine buffers to capture any partial JSON that arrived in the last chunk
+            # Combine buffers to capture any partial body that arrived in the last chunk
             full_tool_call = self._tool_buffer + self._pending_buffer
-            json_body = re.sub(r'^<tool>', '', full_tool_call, flags=re.IGNORECASE)
-            json_body = re.sub(r'</tool>\s*$', '', json_body, flags=re.IGNORECASE).strip()
+            # Preserve the opener: the tool name lives in its `name` attribute.
+            opening_tag, json_body = split_tool_tag(full_tool_call)
 
             self._is_accumulating_tool = False
             self._pending_buffer = ""
             self._tool_buffer = ""
 
             # Dispatch the tool call silently. The ChatMixin will handle the UI processing block.
-            self._dispatch_closed_tag("tool", "", json_body, full_tool_call)
+            self._dispatch_closed_tag("tool", opening_tag, json_body, full_tool_call)
             return  # Exit early; the tool call has been dispatched
 
         # ── Discard incomplete XML-tag-per-tool accumulation (unclosed block) ──
@@ -11622,6 +11665,13 @@ class ChatMixin:
             # CRITICAL FIX: Track content offset to prevent re-parsing old tool calls
             current_content_length = len(ai_msg.content)
 
+            # ── 🧩 XML TOOL-CALL TYPE REGISTRY (PER ROUND) ──
+            # The fully-XML grammar delivers every parameter as text, so the
+            # declared types must be restored at parse time. Rebuilt each round
+            # because the active tool set can grow mid-turn (dynamic mounting,
+            # spinoff tools, skill editors).
+            _round_param_types: Dict[str, Dict[str, str]] = build_param_types_map(active_tools)
+
             ss = _StreamState(
                 discussion=self,
                 callback=callback,
@@ -11639,7 +11689,8 @@ class ChatMixin:
                 content_offset=current_content_length,
                 processed_tags=persistent_processed_tags,
                 event_mode=event_mode,
-                remove_thinking_blocks=remove_thinking_blocks
+                remove_thinking_blocks=remove_thinking_blocks,
+                param_types_by_tool=_round_param_types,
             )
 
             # ── 🛠️ NATIVE TOOL-CALL EXECUTION CORE ──
@@ -12090,14 +12141,18 @@ class ChatMixin:
                         _dbg(f"[TTFT] First token received in {ttft:.3f} s.")
                         object.__setattr__(self, "_ttft_logged", True)
 
-                    # ── 🛠️ NATIVE TOOL-CALL INTERCEPTION ──
+                    # ── 🧩 NATIVE TOOL-CALL INTERCEPTION ──
+                    # Bindings hand us the SAME fully-XML grammar the custom
+                    # tier uses, so one codec parses both paths.
                     tool_call_id = (meta or {}).get("tool_call_id") if isinstance(meta, dict) else None
                     if native_tools_enabled and tool_call_id:
                         stripped = chunk.strip()
-                        if stripped.startswith("<tool>") and stripped.endswith("</tool>"):
+                        if stripped.startswith("<tool") and stripped.endswith("</tool>"):
                             try:
-                                payload = json.loads(stripped[6:-7])
-                            except json.JSONDecodeError:
+                                parsed_native = parse_tool_call_text(stripped)
+                            except Exception:
+                                parsed_native = None
+                            if not parsed_native or not str(parsed_native.get("name") or "").strip():
                                 ASCIIColors.warning(
                                     f"[ChatMixin][native] Malformed tool payload from binding: {stripped[:200]!r}"
                                 )
@@ -12105,8 +12160,8 @@ class ChatMixin:
                                     "tool_call_id": tool_call_id,
                                     "content": json.dumps({"success": False, "error": "Malformed tool payload"}),
                                 }]}
-                            tool_name = str(payload.get("name", "")).strip()
-                            tool_params = payload.get("parameters") or {}
+                            tool_name = str(parsed_native.get("name") or "").strip()
+                            tool_params = parsed_native.get("parameters") or {}
                             if not isinstance(tool_params, dict):
                                 tool_params = {}
                             return _execute_native_tool_call(tool_name, tool_params, tool_call_id)
@@ -12858,7 +12913,7 @@ class ChatMixin:
                 clean_history_text = re.sub(r'</processing>', '', clean_history_text, flags=re.IGNORECASE)
                 clean_history_text = re.sub(r'<lollms_artifact[^/]*/>', '', clean_history_text, flags=re.IGNORECASE)
                 clean_history_text = re.sub(r'<artefact_image[^/]*/>', '', clean_history_text, flags=re.IGNORECASE)
-                clean_history_text = re.sub(r'<tool>.*?</tool>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
+                clean_history_text = re.sub(r'<tool\b[^>]*>.*?</tool\s*>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
                 clean_history_text = re.sub(r'<mem_[^>]*?/?>', '', clean_history_text, flags=re.IGNORECASE)
                 clean_history_text = clean_history_text.strip()
 
@@ -13636,7 +13691,7 @@ class ChatMixin:
                         full_round_text = ss.get_clean_text_so_far()
                         raw_round_text = full_round_text[current_content_length:] if current_content_length < len(full_round_text) else full_round_text
                         clean_history_text = _scrub_for_llm_context(raw_round_text)
-                        clean_history_text = re.sub(r'<tool>.*?</tool>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE).strip()
+                        clean_history_text = re.sub(r'<tool\b[^>]*>.*?</tool\s*>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE).strip()
                         if clean_history_text:
                             virtual_history.append(SimpleNamespace(
                                 sender_type="assistant",
@@ -13755,7 +13810,7 @@ class ChatMixin:
                         full_round_text = ss.get_clean_text_so_far()
                         raw_round_text = full_round_text[current_content_length:] if current_content_length < len(full_round_text) else full_round_text
                         clean_history_text = _scrub_for_llm_context(raw_round_text)
-                        clean_history_text = re.sub(r'<tool>.*?</tool>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
+                        clean_history_text = re.sub(r'<tool\b[^>]*>.*?</tool\s*>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
                         if not clean_history_text:
                             clean_history_text = f"[Attempted to call memory tag '{tool_name}' as a tool]"
 
@@ -13775,15 +13830,21 @@ class ChatMixin:
                     full_round_text = ss.get_clean_text_so_far()
                     raw_round_text = full_round_text[current_content_length:] if current_content_length < len(full_round_text) else full_round_text
                     clean_history_text = _scrub_for_llm_context(raw_round_text).strip()
+                    # ── 🧩 ECHO THE CANONICAL XML CALL BACK ──
+                    # The assistant turn replayed into virtual_history MUST show
+                    # the grammar the model is taught, otherwise the next round
+                    # copies the legacy JSON shape it sees here. `tool_json_data`
+                    # is an internal normalized envelope, so re-render it as XML.
+                    _echo_call_xml = build_tool_call_xml(tool_name, tool_params)
                     if clean_history_text:
                         virtual_history.append(SimpleNamespace(
                             sender_type="assistant",
-                            content=f"{clean_history_text}\n\n<tool>{tool_call_json_str}</tool>"
+                            content=f"{clean_history_text}\n\n{_echo_call_xml}"
                         ))
                     else:
                         virtual_history.append(SimpleNamespace(
                             sender_type="assistant",
-                            content=f"<tool>{tool_call_json_str}</tool>"
+                            content=_echo_call_xml
                         ))
 
                     # ── 🎨 ARTEFACT-FORM TOOL-CALL COERCION ──
@@ -13939,7 +14000,7 @@ class ChatMixin:
                         full_round_text = ss.get_clean_text_so_far()
                         raw_round_text = full_round_text[current_content_length:] if current_content_length < len(full_round_text) else full_round_text
                         clean_history_text = _scrub_for_llm_context(raw_round_text)
-                        clean_history_text = re.sub(r'<tool>.*?</tool>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
+                        clean_history_text = re.sub(r'<tool\b[^>]*>.*?</tool\s*>', '', clean_history_text, flags=re.DOTALL | re.IGNORECASE)
                         if not clean_history_text:
                             clean_history_text = f"[Phantom tool call to '{tool_name}' with no conversational text]"
                         virtual_history.append(SimpleNamespace(
@@ -14327,10 +14388,14 @@ class ChatMixin:
                         ))
                         continue
 
-                    # 2. Strip ONLY the raw <tool> JSON tag from the UI/DB buffer (ai_msg.content).
-                    if tool_call_json_str in ai_msg.content:
-                        ai_msg.content = ai_msg.content.replace(f"<tool>{tool_call_json_str}</tool>", "")
-                        ai_msg.content = ai_msg.content.replace(tool_call_json_str, "")
+                    # 2. Strip ONLY the raw <tool> block from the UI/DB buffer (ai_msg.content).
+                    # The stream parser normally consumes it, but a truncated or
+                    # inline emission can survive; strip by PATTERN because the
+                    # canonical XML call no longer contains the JSON envelope.
+                    ai_msg.content = re.sub(
+                        r'<tool\b[^>]*>.*?</tool\s*>', '', ai_msg.content,
+                        flags=re.DOTALL | re.IGNORECASE,
+                    )
 
                     tool_res = None
                     _lcp_executed = False
@@ -14420,13 +14485,14 @@ class ChatMixin:
                         }
                         _lcp_executed = True
 
-                    # 2. Strip ONLY the raw <tool> JSON tag from the UI/DB buffer (ai_msg.content).
-                    # 🛑 CRITICAL: Do NOT strip <processing> blocks here. They are part of the 
-                    # execution log and must remain in the final saved message. The export() 
+                    # 2. Strip ONLY the raw <tool> block from the UI/DB buffer (ai_msg.content).
+                    # ⚠️ CRITICAL: Do NOT strip <processing> blocks here. They are part of the
+                    # execution log and must remain in the final saved message. The export()
                     # method will sanitize them when building context for the LLM.
-                    if tool_call_json_str in ai_msg.content:
-                        ai_msg.content = ai_msg.content.replace(f"<tool>{tool_call_json_str}</tool>", "")
-                        ai_msg.content = ai_msg.content.replace(tool_call_json_str, "")
+                    ai_msg.content = re.sub(
+                        r'<tool\b[^>]*>.*?</tool\s*>', '', ai_msg.content,
+                        flags=re.DOTALL | re.IGNORECASE,
+                    )
 
                     # ── 🛑 CRITICAL FIX: PREVENT DUPLICATE UI BLOCKS ──
                     # The _StreamState parser ALREADY emitted the <processing> block and

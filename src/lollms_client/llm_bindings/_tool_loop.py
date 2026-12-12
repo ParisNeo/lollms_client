@@ -34,6 +34,8 @@ import contextvars
 import json
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from lollms_client.lollms_tool_call_format import build_tool_call_xml
+
 # Default maximum number of consecutive tool-call rounds a single generate_*
 # call may spawn. Prevents runaway models from looping on tool executions
 # indefinitely. This is only the DEFAULT — callers can raise it per-call via
@@ -295,7 +297,7 @@ def build_tool_call_callback_payloads(
             params = json.loads(raw_args) if raw_args else {}
         except (json.JSONDecodeError, TypeError):
             params = {"raw": raw_args}
-        xml = f"<tool>{json.dumps({'name': name, 'parameters': params})}</tool>"
+        xml = build_tool_call_xml(name, params)
         payloads.append((tc_id, name, xml))
     return payloads
 

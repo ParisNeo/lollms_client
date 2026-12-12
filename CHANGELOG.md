@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-12 18:37]
+
+- fix: enhance tool calling and DSML utilities
+
 ## [2026-12-11 20:40]
 
 - feat(lollms_personality): add component inventory introspection via describe_personality

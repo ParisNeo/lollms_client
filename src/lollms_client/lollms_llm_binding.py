@@ -16,6 +16,7 @@ from lollms_client.lollms_discussion import LollmsDiscussion
 from lollms_client.lollms_utilities import ImageTokenizer, robust_json_parser
 from lollms_client.lollms_base_binding import LollmsBaseBinding
 from lollms_client.lollms_text_processing import LollmsTextProcessor
+from lollms_client.lollms_tool_call_format import build_tool_call_xml
 from functools import lru_cache
 import re
 import yaml
@@ -1056,7 +1057,13 @@ class LollmsLLMBinding(LollmsBaseBinding):
 
     @staticmethod
     def tool_calls_to_lollms_xml(tool_calls: List[Any]) -> str:
-        """Convert OpenAI-native ``tool_calls`` objects to Lollms ``<tool>`` XML."""
+        """Convert OpenAI-native ``tool_calls`` objects to the lollms XML grammar.
+
+        The emitted block is the canonical fully-XML tool call
+        (``<tool name="…"><param>value</param></tool>``) so a host that consumes
+        the streaming callback receives exactly the same grammar the model is
+        taught in the custom tier — one parser handles both.
+        """
         if not tool_calls:
             return ""
         parts: List[str] = []
@@ -1077,12 +1084,12 @@ class LollmsLLMBinding(LollmsBaseBinding):
                 tool_args = json.loads(raw_args) if raw_args else {}
             except (json.JSONDecodeError, TypeError):
                 tool_args = {"raw": raw_args}
-            parts.append(f"<tool>{json.dumps({'name': name, 'parameters': tool_args})}</tool>")
+            parts.append(build_tool_call_xml(name, tool_args))
         return "\n".join(parts)
 
     @staticmethod
     def accumulated_tool_calls_to_lollms_xml(accumulated: Dict[int, Dict]) -> str:
-        """Convert accumulated streamed tool-call deltas to Lollms ``<tool>`` XML."""
+        """Convert accumulated streamed tool-call deltas to the lollms XML grammar."""
         if not accumulated:
             return ""
         parts: List[str] = []
@@ -1096,7 +1103,7 @@ class LollmsLLMBinding(LollmsBaseBinding):
                 tool_args = json.loads(raw_args) if raw_args else {}
             except (json.JSONDecodeError, TypeError):
                 tool_args = {"raw": raw_args}
-            parts.append(f"<tool>{json.dumps({'name': name, 'parameters': tool_args})}</tool>")
+            parts.append(build_tool_call_xml(name, tool_args))
         return "\n".join(parts)
 
     @staticmethod

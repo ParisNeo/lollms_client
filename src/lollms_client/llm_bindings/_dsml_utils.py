@@ -28,6 +28,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List
 
+from lollms_client.lollms_tool_call_format import build_tool_call_xml
+
 
 def _format_tool_calls_to_lollms_xml(tool_calls: List[Any]) -> str:
     """Convert an OpenAI-native ``tool_calls`` list to Lollms ``<tool>`` XML.
@@ -58,9 +60,7 @@ def _format_tool_calls_to_lollms_xml(tool_calls: List[Any]) -> str:
                 params = json.loads(raw_args) if raw_args else {}
             except (json.JSONDecodeError, TypeError):
                 params = {"raw": raw_args}
-            xml_parts.append(
-                f"<tool>{json.dumps({'name': name, 'parameters': params})}</tool>"
-            )
+            xml_parts.append(build_tool_call_xml(name, params))
         except Exception:
             continue
 

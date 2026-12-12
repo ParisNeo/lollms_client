@@ -2973,7 +2973,7 @@ class LollmsBinding(LollmsLLMBinding):
                                         tool_args = json.loads(raw_args) if raw_args else {}
                                     except (json.JSONDecodeError, TypeError):
                                         tool_args = {"raw": raw_args}
-                                    xml = f"<tool>{json.dumps({'name': name, 'parameters': tool_args})}</tool>"
+                                    xml = build_tool_call_xml(name, tool_args)
                                     native_payloads.append((tc_id, name, xml))
 
                                 collected: List[Dict[str, str]] = []
@@ -3316,7 +3316,7 @@ class LollmsBinding(LollmsLLMBinding):
                             tool_args = json.loads(raw_args) if raw_args else {}
                         except (json.JSONDecodeError, TypeError):
                             tool_args = {"raw": raw_args}
-                        xml = f"<tool>{json.dumps({'name': name, 'parameters': tool_args})}</tool>"
+                        xml = build_tool_call_xml(name, tool_args)
                         native_payloads.append((tc_id, name, xml))
 
                     collected: List[Dict[str, str]] = []

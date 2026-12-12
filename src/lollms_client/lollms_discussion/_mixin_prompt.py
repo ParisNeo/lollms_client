@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple, Any, Sequence, TYPE_CHECKING
 
 from ascii_colors import ASCIIColors, trace_exception
 from lollms_client.lollms_artefact import ArtefactType
+from lollms_client.lollms_tool_call_format import render_tool_call_syntax_example
 from lollms_client.lollms_discussion._context_compressor import (
     ContextCompressor,
     HistoryMessage,
@@ -1212,18 +1213,34 @@ RULES:
             return tools_prompt
 
         tools_prompt = "\n=== TOOLS AVAILABLE ===\n"
-        tools_prompt += "To use a tool, you MUST emit a single <tool> tag on a new line with the tool parameters as a JSON object, and then stop generating. Do NOT write prose before or after the tag.\n"
+        tools_prompt += (
+            "To use a tool, emit ONE `<tool>` block on its own line, then stop generating.\n"
+            "The tool name goes in the `name` attribute. Each parameter is its OWN child tag whose\n"
+            "body is the RAW value — no quotes, no braces, no escaping:\n"
+            f"{render_tool_call_syntax_example('tool_add', [('a', '7'), ('b', '5')])}\n"
+        )
         tools_prompt += (
             "\n=== TOOL CALLING DISCIPLINE (CRITICAL — READ BEFORE CALLING TOOLS) ===\n"
-            "1. **EXACT CLOSING TAG**: The closing tag is  `</tool>` . You MUST NOT write  `` `` ``  or any other variation.\n"
-            "2. **NEW LINE ONLY**: The <tool> tag MUST start on a brand new line. It MUST NEVER be placed inline inside conversational prose.\n"
-            "3. **NO PROSE AROUND IT**: Do NOT write introductory text (e.g., 'Let me try...') before the tag, and do NOT write text after it on the same line.\n\n"
-            "❌ WRONG (inline + wrong closing tag):\n"
-            "Sure! Let's test the tool: <tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n\n"
-            "❌ WRONG (wrong closing tag):\n"
-            "<tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n\n"
-            "✅ CORRECT (new line + exact closing tag ``)`):\n"
-            "<tool>{\"name\": \"tool_add\", \"parameters\": {\"a\": 7, \"b\": 5}}</tool>\n"
+            "1. **NAME GOES IN THE ATTRIBUTE**: `<tool name=\"tool_xyz\">`, never `<tool>{\"name\": ...}`.\n"
+            "2. **ONE CHILD TAG PER PARAMETER**: the tag name IS the parameter name. Add `<a>7</a>`, not `\"a\": 7`.\n"
+            "3. **RAW BODIES — NEVER ESCAPE**: write code, SQL, JSON, markdown and paths VERBATIM. "
+            "Real newlines and real quotes are correct. Do NOT wrap values in quotes and do NOT "
+            "turn them into JSON.\n"
+            "4. **EXACT CLOSING TAG**: the block ends with `</tool>`. A call with no parameters may be "
+            "written `<tool name=\"tool_xyz\"/>`.\n"
+            "5. **NEW LINE ONLY**: the `<tool>` block MUST start on a brand new line, never inline in prose.\n"
+            "6. **NO PROSE AROUND IT**: no text before or after the block on the same line.\n\n"
+            "❌ WRONG (JSON body — the old format, no longer accepted for new calls):\n"
+            "<tool>{\"name\": \"tool_execute_python_code\", \"parameters\": {\"code\": \"print(2+2)\"}}</tool>\n\n"
+            "❌ WRONG (inline in prose):\n"
+            "Sure! Let me run it: <tool name=\"tool_add\"><a>7</a><b>5</b></tool>\n\n"
+            "✅ CORRECT (multi-line code passed verbatim, no escaping):\n"
+            "<tool name=\"tool_execute_python_code\">\n"
+            "<code>\n"
+            "import math\n"
+            "print(math.factorial(10))\n"
+            "</code>\n"
+            "</tool>\n"
             "=== END TOOL CALLING DISCIPLINE ===\n"
         )
         tools_prompt += (
@@ -1235,7 +1252,10 @@ RULES:
             "4. **NEVER LOOP**: If you have already written your final answer, do NOT emit another `<tool>` tag. Emitting a tool call after your answer is a CRITICAL ERROR that ruins the completed task. Terminate with `<done/>`.\n"
             "=== END TASK COMPLETION PROTOCOL ===\n"
         )
-        tools_prompt += "\nExact syntax (copy this pattern exactly):\n<tool>{\"name\": \"tool_name\", \"parameters\": {\"param1\": \"value1\"}}</tool>\n\n"
+        tools_prompt += (
+            "\nExact syntax (copy this shape exactly):\n"
+            f"{render_tool_call_syntax_example('tool_name', [('param1', 'value1')])}\n\n"
+        )
         tools_prompt += "Available tools:\n"
         for t_name, t_spec in visible_tools.items():
             desc = t_spec.get("description", "")

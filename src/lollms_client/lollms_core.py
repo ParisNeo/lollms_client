@@ -24,6 +24,11 @@ warnings.filterwarnings("ignore", message="Unverified HTTPS request is being mad
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 from lollms_client.lollms_types import MSG_TYPE, ELF_COMPLETION_FORMAT
 from lollms_client.lollms_utilities import robust_json_parser, build_image_dicts, dict_to_markdown
+from lollms_client.lollms_text_processing import repair_llm_json
+from lollms_client.lollms_tool_call_format import (
+    parse_tool_call_text,
+    render_tool_call_syntax_example,
+)
 from lollms_client.lollms_llm_binding import LollmsLLMBinding, LollmsLLMBindingManager
 from lollms_client.lollms_tts_binding import LollmsTTSBinding, LollmsTTSBindingManager
 from lollms_client.lollms_tti_binding import LollmsTTIBinding, LollmsTTIBindingManager
@@ -1808,18 +1813,20 @@ class LollmsClient():
             tool_descriptions.append(tool_entry)
 
         tool_header = (
-            "=== TOOL USE — MANDATORY FORMAT ===\n"
+            "=== TOOL USE - MANDATORY FORMAT ===\n"
             "You have external tools. To use one you MUST use EXACTLY this format:\n"
-            "<tool>{\"name\": \"tool_name\", \"parameters\": {\"key\": \"value\"}}</tool>\n\n"
+            f"{render_tool_call_syntax_example('tool_name', [('key', 'value')])}\n\n"
             "CRITICAL RULES:\n"
-            "1. The ENTIRE tool call must be wrapped in <tool> tags.\n"
-            "2. NO markdown code fences (no ```json).\n"
-            "3. NO raw JSON without the XML wrapper.\n"
-            "4. NO explanations before or after the tool call.\n"
-            "5. ONLY output the <tool> line when calling a tool.\n"
-            "6. One tool call per response turn.\n"
-            "7. After calling ALL needed tools, write your final answer.\n"
-            "8. If the user explicitly asks you to use a tool, USE IT.\n"
+            "1. The tool name goes in the `name` attribute of the <tool> tag.\n"
+            "2. Each parameter is its OWN child tag; the tag name IS the parameter name.\n"
+            "3. Write parameter bodies RAW and VERBATIM - no quotes, no braces, no "
+            "escaping. Real newlines inside a code/SQL body are correct.\n"
+            "4. NO markdown code fences (no ```json).\n"
+            "5. NO explanations before or after the tool call.\n"
+            "6. ONLY output the <tool> block when calling a tool.\n"
+            "7. One tool call per response turn.\n"
+            "8. After calling ALL needed tools, write your final answer.\n"
+            "9. If the user explicitly asks you to use a tool, USE IT.\n"
             "=== END TOOL USE RULES ===\n\n"
             "### Available Tools:\n\n"
         )
@@ -1873,37 +1880,22 @@ class LollmsClient():
             if not isinstance(raw_response, str):
                 raw_response = str(raw_response) if raw_response is not None else ""
 
-            # ── 5. Parse tool calls ─────────────────────────────────────────
+            # ── 5. Parse tool calls (fully-XML grammar) ──────────────────────
             tool_call_pattern = re.compile(
-                r'<tool>(.*?)</tool>',
+                r'<tool\b[^>]*>.*?</tool\s*>',
                 re.DOTALL | re.IGNORECASE,
             )
             matches = list(tool_call_pattern.finditer(raw_response))
 
-            tool_json_str = None
+            raw_tool_block = None
             visible_response = raw_response.strip()
 
             if matches:
                 match = matches[0]
-                tool_json_str = match.group(1).strip()
+                raw_tool_block = match.group(0)
                 visible_response = raw_response[:match.start()].strip()
-            else:
-                json_obj_pattern = re.compile(
-                    r'\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"parameters"\s*:\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\s*\}',
-                    re.DOTALL,
-                )
 
-                json_match = json_obj_pattern.search(raw_response)
-                if json_match:
-                    tool_json_str = json_match.group(0).strip()
-                    json_start = json_match.start()
-                    visible_response = raw_response[:json_start].strip()
-                    ASCIIColors.warning(
-                        f"Model emitted raw JSON tool call (missing <tool> tags). "
-                        f"Tool: {json_match.group(1)}"
-                    )
-
-            if not tool_json_str:
+            if not raw_tool_block:
                 cleaned = tool_call_pattern.sub('', raw_response).strip()
                 return {
                     "response": cleaned,
@@ -1912,15 +1904,19 @@ class LollmsClient():
                     "rounds": rounds,
                 }
 
-            conversation.append({"role": "assistant", "content": visible_response})
+            conversation.append({"role": "assistant", "content": raw_tool_block})
 
-            try:
-                call_data = json.loads(tool_json_str)
-            except json.JSONDecodeError as e:
-                ASCIIColors.warning(f"Failed to parse tool call JSON: {e}")
+            call_data = parse_tool_call_text(raw_tool_block, repair_json=repair_llm_json)
+            if not call_data or not str(call_data.get("name") or "").strip():
+                ASCIIColors.warning(
+                    f"Failed to parse tool call: {raw_tool_block[:200]!r}"
+                )
                 conversation.append({
                     "role": "user",
-                    "content": f"Error: Invalid tool call JSON. {e}",
+                    "content": (
+                        "Error: unparseable tool call. Expected:\n"
+                        + render_tool_call_syntax_example("tool_name", [("param", "value")])
+                    ),
                 })
                 continue
 
@@ -1931,7 +1927,7 @@ class LollmsClient():
                 "round": rounds,
                 "name": tool_name,
                 "parameters": tool_params,
-                "raw": tool_json_str,
+                "raw": raw_tool_block,
             }
             all_tool_calls.append(call_record)
 

@@ -1,6 +1,7 @@
+
 # 🛠️ Tool Calling Format in LoLLMS
 
-This document is the authoritative reference for **how an LLM calls tools inside a LoLLMS discussion**. It covers the wire format (the XML tags the model emits), the JSON parameter schema, the result envelope the runtime feeds back, the termination protocol, the tool registry rules, and the anti-loop guards that keep the agentic loop honest.
+This document is the authoritative reference for **how an LLM calls tools inside a LoLLMS discussion**. It covers the wire format (the XML tags the model emits), the parameter schema, the result envelope the runtime feeds back, the termination protocol, the tool registry rules, and the anti-loop guards that keep the agentic loop honest.
 
 > **Scope**: This describes the *Worker-tier* tool grammar. The *Orchestrator-tier* persona never sees tool syntax — it only delegates (see [Orchestrator Mode](#-orchestrator-mode-no-tool-grammar)).
 
@@ -8,59 +9,121 @@ This document is the authoritative reference for **how an LLM calls tools inside
 
 ## 1. The `<tool>` Tag
 
-A tool call is a single XML block emitted by the model:
+A tool call is a single **fully-XML** block emitted by the model:
 
 ```xml
+<tool name="tool_execute_python_code">
+<code>print(2+2)</code>
+```
+
+### Why XML and not JSON-inside-XML
+
+Earlier versions wrapped a JSON object inside the XML tag:
+
+```xml
+<!-- ❌ OBSOLETE — still parsed for backward compatibility, never emitted -->
 <tool>{"name": "tool_execute_python_code", "parameters": {"code": "print(2+2)"}}</tool>
 ```
+
+That shape forced the model to escape every newline, quote and backslash inside
+any multi-line payload (code, SQL, SPARQL, YAML, markdown, HTML, Windows paths).
+Small and quantized models routinely produced invalid JSON as a result, which was
+the single largest source of malformed and phantom tool calls.
+
+The current grammar makes **tags law**:
+
+| Advantage | How XML delivers it |
+| :--- | :--- |
+| **No escaping** | A parameter body is verbatim text. Newlines, quotes, backslashes, `<`, `&` and `%` pass through untouched. |
+| **Schema-shaped** | The child tag name *is* the parameter name, so the model copies the signature it was shown instead of inventing a JSON tree. |
+| **Terminated by tags** | Each parameter closes itself; a missing `}` can no longer corrupt the whole call. |
+| **Stream-friendly** | The parser needs only the first `</tool>`. |
+
+The single-source-of-truth implementation is
+[`src/lollms_client/lollms_tool_call_format.py`](../src/lollms_client/lollms_tool_call_format.py).
 
 ### Rules
 
 | Rule | Detail |
 | :--- | :--- |
+| **Tool name is an attribute** | `<tool name="tool_xyz">`. Never `<tool>{"name": ...}`. |
 | **One action per turn** | The stream parser (`_StreamState`) halts generation the instant a functional tag is dispatched. The executor takes the next round. |
-| **Closed tag required** | The block must be closed with `</tool>`. Unclosed tags are force-flushed at end-of-stream (`flush_remaining_buffer`) and dispatched if the JSON is valid. |
-| **JSON body** | The body is a JSON object with exactly two keys: `name` (string) and `parameters` (object). |
-| **No prose inside** | The tag body must be pure JSON. Prose before/after the tag is allowed and is preserved as the assistant's conversational text. |
-| **Verbatim preservation** | The raw `<tool>` block is appended to `virtual_history` exactly as emitted — this preserves KV-cache alignment across rounds. |
+| **One child tag per parameter** | `<query>…</query>` — the tag name is the parameter name. |
+| **Raw bodies** | Parameter bodies are written verbatim. Never JSON-encode them, never wrap them in quotes. |
+| **Closed tag required** | The block ends with `</tool>`. A parameterless call may be `<tool name="tool_xyz"/>`. Unclosed blocks are force-flushed at end-of-stream (`flush_remaining_buffer`) and dispatched if a name can be recovered. |
+| **No prose inside** | Prose before/after the block is allowed and is preserved as the assistant's conversational text. |
+| **Verbatim preservation** | The call is re-rendered as canonical XML when replayed into `virtual_history` — this keeps KV-cache alignment and prevents the model from copying an obsolete shape. |
 
-### Minimal example
+### Minimal examples
 
 ```xml
 I'll compute that now.
-<tool>{"name": "tool_execute_python_code", "parameters": {"code": "import math; print(math.factorial(10))"}}</tool>
+<tool name="tool_execute_python_code">
+<code>
+import math
+print(math.factorial(10))
+```
+
+A parameterless call:
+
+```xml
+<tool name="tool_show_workspace_tree"/>
+```
+
+`name`/`title`/`type` attributes are also accepted on the opener and are preserved for tools that need them:
+
+```xml
+<tool name="tool_build_powerpoint" type="document">
+<topic>Q3 review</topic>
 ```
 
 ---
 
 ## 2. Parameter Schema
 
-The `parameters` object is a flat JSON map. Each key must match a parameter declared in the tool's schema (discovered via AST introspection for LCP tools, or the explicit spec dict for callables).
+Each parameter is a child tag. The parser reads only the **outermost** level, so a
+payload that itself contains markup keeps that markup verbatim.
 
-```json
-{
-  "name": "tool_query_database_sql",
-  "parameters": {
-    "query": "SELECT id, name FROM users LIMIT 5",
-    "database": "app.db"
-  }
-}
+```xml
+<tool name="tool_query_database_sql">
+<query>SELECT id, name FROM users LIMIT 5</query>
+<database>app.db</database>
 ```
 
-### Type mapping
+### Reserved / host-only keys
 
-| Schema type | JSON value |
-| :--- | :--- |
-| `str` | string |
-| `int` | number (integer) |
-| `float` | number |
-| `bool` | `true` / `false` |
-| `list` | array |
-| `dict` | object |
+The runtime **strips** any `tool_context` parameter the model emits before execution. `tool_context` is a host-only injection channel (used for live progress streaming and cooperative cancellation) and is never part of the LLM-visible schema.
 
-### Reserved / stripped keys
+### Parameter name encoding
 
-The runtime **strips** any `tool_context` key the model emits inside `parameters` before execution. `tool_context` is a host-only injection channel (used for live progress streaming and cooperative cancellation) and is never part of the LLM-visible schema.
+A parameter name that is a legal XML element name is emitted naturally as
+`<name>value</name>`. Names that are not (spaces, leading digits, or the reserved
+word `param`) fall back to the attribute form:
+
+```xml
+<tool name="tool_example">
+<param name="my param">value</param>
+```
+
+### Type restoration
+
+XML carries text only. The runtime consults the tool's declared schema and coerces
+each body back to its declared type (`int`, `float`, `bool`, `list`, `dict`,
+`json`). A failed conversion returns the raw text rather than raising, so the
+tool's own validation produces the message the model can act on.
+
+```xml
+<tool name="tool_run">
+<count>42</count>      <!-- declared int   → 42      -->
+<flag>true</flag>      <!-- declared bool  → True    -->
+<items>["a","b"]</items> <!-- declared list → ["a","b"] -->
+<text>42</text>        <!-- declared str   → "42"    -->
+```
+
+### Known limitation
+
+A parameter value that literally contains `</tool>` would terminate the call
+early. Tools that must transport such text should accept a file path instead.
 
 ---
 
@@ -71,7 +134,6 @@ After execution, the runtime feeds the result back to the model inside a `<tool_
 ```xml
 <tool_result name="tool_execute_python_code" status="SUCCESS">
 4
-</tool_result>
 
 ⚠️ The JSON above is a RESULT, not a new tool call. Do not re-emit it.
 ```
@@ -92,7 +154,6 @@ On failure, the body carries the actual error message (never masked as success):
 ```xml
 <tool_result name="tool_execute_python_code" status="FAILURE">
 Error: NameError: name 'foo' is not defined
-</tool_result>
 
 ⚠️ **Tool Execution Failed.**
 The tool 'tool_execute_python_code' encountered an error. Diagnose the cause,
@@ -301,9 +362,11 @@ A per-turn `FailureMemory` tracks call signatures:
 
 If the model calls a tool **not in the active registry**, the runtime injects a correction listing the exact available tool names and forces a continuation round. Repeated phantom calls (same signature 2+ times) hard-break the loop.
 
-### 7.5 Malformed JSON guard
+### 7.5 Malformed call guard
 
-Malformed JSON or a missing `name` triggers a format-error correction. Repeated malformed signatures hard-break the loop.
+A call with no recoverable `name` (bare `<tool>`, unparseable body, or an empty
+opener) triggers a format-error correction that shows the canonical XML syntax.
+Repeated malformed signatures hard-break the loop.
 
 ### 7.6 Environment epoch gating
 
@@ -340,7 +403,10 @@ Long-running tools can stream intermediate output via `ToolContext.emit_progress
 ### Example A — Python execution
 
 ```xml
-<tool>{"name": "tool_execute_python_code", "parameters": {"code": "import math; print(math.factorial(10))"}}</tool>
+<tool name="tool_execute_python_code">
+<code>
+import math
+print(math.factorial(10))
 ```
 
 Result:
@@ -348,32 +414,39 @@ Result:
 ```xml
 <tool_result name="tool_execute_python_code" status="SUCCESS">
 3628800
-</tool_result>
 ```
 
 ### Example B — SQL query
 
 ```xml
-<tool>{"name": "tool_query_database_sql", "parameters": {"query": "SELECT COUNT(*) FROM orders", "database": "shop.db"}}</tool>
+<tool name="tool_query_database_sql">
+<query>SELECT COUNT(*) FROM orders</query>
+<database>shop.db</database>
 ```
 
 ### Example C — Web search
 
 ```xml
-<tool>{"name": "tool_web_search", "parameters": {"query": "latest AI news 2026"}}</tool>
+<tool name="tool_web_search">
+<query>latest AI news 2026</query>
 ```
 
 ### Example D — Multi-step chain
 
 ```xml
 I'll fetch the data, then analyze it.
-<tool>{"name": "tool_web_fetch", "parameters": {"url": "https://example.com/data.json"}}</tool>
+<tool name="tool_web_fetch">
+<url>https://example.com/data.json</url>
 ```
 
 *(next round, after result)*
 
 ```xml
-<tool>{"name": "tool_execute_python_code", "parameters": {"code": "import json; d=json.load(open('data.json')); print(len(d))"}}</tool>
+<tool name="tool_execute_python_code">
+<code>
+import json
+d = json.load(open('data.json'))
+print(len(d))
 ```
 
 *(next round)*
@@ -422,12 +495,9 @@ When `orchestrator_mode=True`, the persona is **structurally forbidden** from em
 <delegate>
 <task>
 Precise, self-contained instructions for the specialist.
-</task>
 <context_files>
 data.csv
 analysis.py
-</context_files>
-</delegate>
 ```
 
 The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar. Its report returns as a single `[WORKER REPORT]` envelope containing **no executable grammar** — closing the report-injection mimicry vector.
@@ -439,7 +509,12 @@ The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │  TOOL CALL                                                   │
-│  <tool>{"name": "...", "parameters": {...}}</tool>          │
+│  <tool name="tool_x">                                        │
+│  <param_a>raw value, no escaping</param_a>                   │
+│  <param_b>                                                │
+│  multi-line payload is fine                              │
+│  </param_b>                                               │
+│  </tool>                                                     │
 ├─────────────────────────────────────────────────────────────┤
 │  TOOL RESULT                                                 │
 │  <tool_result name="..." status="SUCCESS|FAILURE">          │
@@ -457,12 +532,40 @@ The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar
 ### Invariants
 
 1. **One action per turn** — the parser halts on the first functional tag.
-2. **Verbatim preservation** — raw tags go into `virtual_history` unchanged.
-3. **Sovereign termination** — `<done/>` is never rejected.
-4. **Plain text = answer** — no forced continuation.
-5. **Failure is data** — errors are always visible to the model.
-6. **Environment epoch gating** — identical retries require a workspace change.
-7. **Structural immunity** — the Orchestrator never sees tool syntax.
+2. **Tags are law** — parameter bodies are verbatim; nothing is escaped.
+3. **Verbatim preservation** — calls are replayed into `virtual_history` as canonical XML.
+4. **Sovereign termination** — `<done/>` is never rejected.
+5. **Plain text = answer** — no forced continuation.
+6. **Failure is data** — errors are always visible to the model.
+7. **Environment epoch gating** — identical retries require a workspace change.
+8. **Structural immunity** — the Orchestrator never sees tool syntax.
+
+---
+
+## 13. Migrating from the JSON-in-XML Format
+
+| Aspect | Old (JSON-in-XML) | New (fully XML) |
+| :--- | :--- | :--- |
+| Tool name | `{"name": "tool_x"}` | `<tool name="tool_x">` |
+| Parameter | `"code": "print(1)"` | `<code>print(1)</code>` |
+| Newline in payload | `\n` escaped | real newline |
+| Quote in payload | `\"` escaped | real `"` |
+| Backslash in payload | `\\` escaped | real `\` |
+| Parameterless call | `{"name":"x","parameters":{}}` | `<tool name="x"/>` |
+
+**Backward compatibility**: the parser still accepts the legacy JSON body, so
+discussions persisted before the migration keep replaying. New emissions always
+use the XML grammar.
+
+**Emitters** that were migrated (all delegate to
+`lollms_tool_call_format.build_tool_call_xml`):
+
+- `LollmsLLMBinding.tool_calls_to_lollms_xml`
+- `LollmsLLMBinding.accumulated_tool_calls_to_lollms_xml`
+- `llm_bindings/_tool_loop.build_tool_call_callback_payloads`
+- `llm_bindings/_dsml_utils._format_tool_calls_to_lollms_xml`
+- the native-payload synthesis in the `lollms` and `openai` bindings
+- the tool-doctrine prompts (`_mixin_prompt._build_tool_prompt`, `LollmsClient.generate_with_tools`)
 
 ---
 
@@ -471,3 +574,5 @@ The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar
 - [`lollms_discussion/README.md`](../src/lollms_client/lollms_discussion/README.md) — the full agentic loop, virtual history, and context compression pipeline.
 - [`docs/flags/README.md`](flags/README.md) — per-flag documentation for `chat()`.
 - [`docs/lcp/`](lcp/) — LCP binding deep dives and toolset authoring guide.
+
+See the codec for the authoritative implementation.

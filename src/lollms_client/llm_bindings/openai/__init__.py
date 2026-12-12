@@ -30,6 +30,7 @@ import tiktoken
 from ascii_colors import ASCIIColors, trace_exception
 
 from lollms_client.lollms_llm_binding import LollmsLLMBinding
+from lollms_client.lollms_tool_call_format import build_tool_call_xml
 from lollms_client.lollms_types import ELF_COMPLETION_FORMAT, MSG_TYPE
 from lollms_client.llm_bindings._tool_loop import (
     MAX_TOOL_ROUNDS,
@@ -2977,7 +2978,7 @@ class OpenAIBinding(LollmsLLMBinding):
                                     tool_args = json.loads(raw_args) if raw_args else {}
                                 except (json.JSONDecodeError, TypeError):
                                     tool_args = {"raw": raw_args}
-                                xml = f"<tool>{json.dumps({'name': name, 'parameters': tool_args})}</tool>"
+                                xml = build_tool_call_xml(name, tool_args)
                                 native_payloads.append((tc_id, name, xml))
 
                             collected: List[Dict[str, str]] = []
