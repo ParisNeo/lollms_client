@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-13 02:25]
+
+- fix: bind image generation flags in system prompt and add media doctrine
+
 ## [2026-12-12 22:57]
 
 - refactor: standardize skill frontmatter and remove unused probe scripts

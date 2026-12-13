@@ -8678,11 +8678,20 @@ class ChatMixin:
         enable_office_files: bool = False,
         enable_powerbi: bool = False,
         enable_outlook: bool = False,
+        enable_image_generation: bool = False,
+        enable_image_editing: Optional[bool] = None,
         allow_computer_use: Optional[bool] = None,
         **kwargs: Any,
     ) -> Dict[str, Dict[str, Any]]:
         if confirm_handler is None and "confirm_handler" in kwargs:
             confirm_handler = kwargs.get("confirm_handler")
+        # Backward-compatible kwargs fallback: earlier callers (and the
+        # AgenticRunner) may pass the image flags through **kwargs rather
+        # than binding them to this signature.
+        if not enable_image_generation:
+            enable_image_generation = bool(kwargs.get("enable_image_generation", False))
+        if enable_image_editing is None:
+            enable_image_editing = kwargs.get("enable_image_editing")
         """
         Single source of truth for tool-registry resolution (Sovereign Opt-In
         Doctrine). Used by chat() and by the AgenticRunner so the orchestrator
@@ -8906,8 +8915,16 @@ class ChatMixin:
             # extensions. The resulting session_flags dict is delivered to the
             # LCP binding so its fail-closed gate admits every library we plan
             # to mount later this turn.
-            _enable_image_generation = bool(kwargs.get("enable_image_generation", False))
-            _enable_image_editing = bool(kwargs.get("enable_image_editing", False))
+            # Read the REAL named parameters — not **kwargs alone. `enable_image_generation`
+            # and `enable_image_editing` are now declared on this signature (with a
+            # **kwargs fallback above for legacy callers), so a caller passing them
+            # binds to the parameters instead of silently being dropped as a
+            # fail-closed image admission request.
+            _enable_image_generation = bool(enable_image_generation)
+            _enable_image_editing = bool(
+                enable_image_editing if enable_image_editing is not None
+                else enable_image_generation
+            )
             _admission_plan = self._resolve_toolset_admission(
                 workspace_dir=workspace_dir,
                 enable_powerpoint=enable_powerpoint,
@@ -10174,8 +10191,43 @@ class ChatMixin:
                 "=== END VISION CAPABILITY PROTOCOL ===\n"
             )
 
+        # ── 🖼️ MEDIA GENERATION DOCTRINE (IMAGE / MUSIC / SPEECH / VIDEO) ──
+        # `<generate_image>` / `<edit_image>` are TAG capabilities, NOT tools.
+        # This block is the ONLY place the model learns that grammar. Without it
+        # the prompt advertises no image capability at all, so the model invents
+        # a phantom tool call (`generate_image`, `tool_generate_image`, ...) which
+        # the dispatcher rejects — the exact "I activated image generation but the
+        # model sees no tool for it" symptom.
+        #
+        # `_build_media_generation_instructions()` is the single media-doctrine
+        # seam: it appends the image block plus the music/speech/video tails, and
+        # EVERY block self-gates on its own capability probe (`tti`/`ttm`/`tts`/
+        # `ttv`), so a host with no media binding receives nothing at all.
+        # `enable_image_editing` defaults to None and means "follow generation".
+        _image_capability_active = bool(enable_image_generation) or bool(
+            enable_image_editing if enable_image_editing is not None
+            else enable_image_generation
+        )
+        if not orchestrator_persona:
+            if _image_capability_active:
+                extra_instructions += self._build_media_generation_instructions()
+            else:
+                # Image flags are off, but music/speech/video are INDEPENDENT
+                # capabilities: keep advertising them when their bindings exist.
+                extra_instructions += (
+                    self._build_music_generation_instructions()
+                    + self._build_speech_generation_instructions()
+                    + self._build_video_generation_instructions()
+                )
+
         # Combine core sections (feature rules will be added later after active_tools is built)
         full_system_prompt = sys_prompt + "\n" + core_rules + "\n" + extra_instructions
+        # Everything appended to `extra_instructions` AFTER this point (office /
+        # toolset-editing / skill-editing doctrine, which needs the mount
+        # outcomes) is spliced in again just before the prompt is finalised —
+        # see the delta merge below. Without it those blocks were written to a
+        # string that had already been consumed by `full_system_prompt`.
+        _extra_instructions_spliced_len = len(extra_instructions)
 
         # ── 4. RAG & Web Search Pre-Hydration ──
         collected_sources: List[Dict[str, Any]] = []
@@ -10400,6 +10452,8 @@ class ChatMixin:
             enable_office_files=enable_office_files,
             enable_powerbi=enable_powerbi,
             enable_outlook=enable_outlook,
+            enable_image_generation=enable_image_generation,
+            enable_image_editing=enable_image_editing,
             **kwargs,
         )
 
@@ -10959,6 +11013,32 @@ class ChatMixin:
                 "3. **DRILL DOWN INCREMENTALLY**: Explore the root first, then pass a `folder` to "
                 "descend only into the directories relevant to the current task.\n"
                 "=== END WORKSPACE TREE COMPACTED ===\n"
+            )
+
+        # ── LATE DOCTRINE SPLICE (mount-dependent instructions) ──
+        # Office / toolset-editing / skill-editing doctrine can only be produced
+        # AFTER the LCP mounts have run, but `full_system_prompt` was frozen
+        # earlier. Append the delta so flags the caller activated this turn
+        # actually teach the model the corresponding tools.
+        _late_extra = extra_instructions[_extra_instructions_spliced_len:]
+        if _late_extra:
+            full_system_prompt += _late_extra
+
+        # ── 🖼️ REGISTERED IMAGE-EDIT TOOL (SANCTIONED FALLBACK) ──
+        # `image_editing_tools` mounts `tool_edit_image` when an image flag is
+        # active. The tag doctrine above states that image work goes through
+        # `<edit_image>`, so without this note the strict registry-enforcement
+        # block would show a tool that the doctrine appears to forbid. Name it
+        # explicitly as the PROGRAMMATIC fallback: tags are still preferred,
+        # the tool is legitimate.
+        if "tool_edit_image" in active_tools and not orchestrator_persona:
+            full_system_prompt += (
+                "\n=== IMAGE EDITING TOOL (FALLBACK) ===\n"
+                "`tool_edit_image` IS registered this session and is legitimate. Prefer the "
+                "`<edit_image>` TAG for image work (it handles artefact persistence and pixel "
+                "attachment). Call `tool_edit_image` only when you need a scripted file-to-file "
+                "edit and the tag path is unsuitable.\n"
+                "=== END IMAGE EDITING TOOL ===\n"
             )
 
         # Inject feature rules into the full system prompt
