@@ -1,0 +1,101 @@
+
+title: 'Mozart AI TTM'
+author: 'ParisNeo'
+version: 1.0.0
+binding_name: 'mozart_ai'
+description: |
+  A binding for the Mozart AI cloud text-to-music API (https://mozartai.com).
+  Turns a text prompt into a finished, playable song (Mozart AI typically
+  produces two variants per request) in about 2-3 minutes. Handles the whole
+  asynchronous workflow transparently:
+
+      POST /songs               -> job id (idempotency-key protected)
+      POST /jobs/wait           -> long-poll until `all_settled`
+      POST /songs/{id}/download -> signed URL -> audio bytes
+
+  Two advanced Mozart AI endpoints are exposed as extra methods:
+    - inpaint_song(): rewrite a 3-60s passage inside an existing song while
+      preserving the music on both sides.
+    - create_stem(): generate a bar-aligned solo loop (8/16/32/64 bars) for a
+      given instrument, tempo and key.
+
+  Requires an API key created on the Mozart AI Developer page. Provide it via
+  the `api_key` input parameter or through the MOZART_API_KEY environment
+  variable.
+
+
+input_parameters:
+  - name: "api_key"
+    type: "str"
+    default: ""
+    description: "Your Mozart AI API key. Can also be supplied via the MOZART_API_KEY environment variable."
+    is_secret: true
+
+  - name: "api_key_env_var"
+    type: "str"
+    default: "MOZART_API_KEY"
+    description: "Name of the environment variable holding your Mozart AI API key (default: MOZART_API_KEY)."
+
+  - name: "base_url"
+    type: "str"
+    default: "https://api.mozartai.com/v1"
+    description: "Base URL of the Mozart AI REST API."
+
+  - name: "output_dir"
+    type: "str"
+    default: "mozart_generations"
+    description: "Directory where generated audio files are written when save_all=True."
+
+  - name: "request_timeout"
+    type: "int"
+    default: 60
+    description: "Timeout in seconds for individual HTTP requests (excluding job polling)."
+
+  - name: "wait_seconds"
+    type: "int"
+    default: 25
+    description: "Long-poll duration (max 25s) used by each /jobs/wait request."
+
+  - name: "max_poll_retries"
+    type: "int"
+    default: 20
+    description: "Maximum number of /jobs/wait polls before raising a TimeoutError."
+
+  - name: "default_format"
+    type: "str"
+    default: "mp3"
+    description: "Default audio format requested from the download endpoint."
+    options: ["mp3", "wav", "flac", "m4a"]
+
+
+generate_music_parameters:
+  - name: "prompt"
+    type: "str"
+    description: "Description of the song to generate (style, mood, subject, ...)."
+
+  - name: "format"
+    type: "str"
+    default: "mp3"
+    description: "Audio container format of the returned file."
+    options: ["mp3", "wav", "flac", "m4a"]
+
+  - name: "until"
+    type: "str"
+    default: "playable"
+    description: "Job settle criterion. Both 'playable' and 'complete' currently settle at the same moment — when final files are ready."
+    options: ["playable", "complete"]
+
+  - name: "save_path"
+    type: "str"
+    default: ""
+    description: "Optional path where the primary song should be stored. Parent directories are created automatically."
+
+  - name: "save_all"
+    type: "bool"
+    default: False
+    description: "Also download every generated variant to output_dir (Mozart AI returns two songs per request)."
+
+  - name: "file_prefix"
+    type: "str"
+    default: "mozart_song"
+    description: "Prefix for filenames written when save_all=True."

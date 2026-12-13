@@ -12,6 +12,7 @@ Available bindings:
                      Music 3, Stable Audio Open, AudioLDM 2, MusicGen) served
                      through a shared singleton FastAPI daemon.
     - lollms       : Remote LoLLMS server TTM endpoint (placeholder).
+    - mozart_ai    : Mozart AI cloud text-to-music API (songs, inpaints, stems).
     - replicate    : Replicate-hosted music models (MusicGen, Bark, etc.).
     - stability_ai : Stability AI Stable Audio API.
     - suno_ttm     : Suno AI browser-session cookie binding.

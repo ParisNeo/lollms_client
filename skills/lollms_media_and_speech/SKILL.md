@@ -120,8 +120,9 @@ song2 = client.generate_song_from_lyrics("[verse]\n…")
 video = client.generate_video("a paper boat drifting down a stream", duration=5)
 ```
 
-TTM bindings: `audiocraft`, `beatoven_ai`, `diffusers`, `lollms`, `replicate`,
-`stability_ai`, `suno_ttm`, `topmediai`.
+TTM bindings: `audiocraft`, `beatoven_ai`, `diffusers`, `lollms`, `mozart_ai`,
+`replicate`, `stability_ai`, `suno_ttm`, `topmediai`.
+(Mozart AI also offers inpaint + stem endpoints — see `skills/mozart_ai_ttm`.)
 TTV bindings: `diffusers`, `lollms`, `novita_ai_ttv`, `sd.cpp`, `vllm_omni`.
 
 Turn flags `enable_generate_video`, `enable_edit_video`,

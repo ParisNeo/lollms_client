@@ -261,7 +261,7 @@ text = transcribing_client.transcribe_audio("meeting.wav")
 
 ### Music (`ttm_bindings/`)
 
-`audiocraft`, `beatoven_ai`, `diffusers`, `lollms`, `replicate`,
+`audiocraft`, `beatoven_ai`, `diffusers`, `lollms`, `mozart_ai`, `replicate`,
 `stability_ai`, `suno_ttm`, `topmediai`
 
 ### Video (`ttv_bindings/`)

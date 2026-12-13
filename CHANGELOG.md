@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-13 23:46]
+
+- Fixes missing "Mozart AI" category in TTM bindings and updates list to include the new entry.
+
 ## [2026-12-13 02:25]
 
 - fix: bind image generation flags in system prompt and add media doctrine
