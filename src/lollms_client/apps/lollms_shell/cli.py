@@ -2726,7 +2726,6 @@ def run_interactive(
                 event_mode=EventMode.FULL_CALLBACK_MODE,
                 enforce_end_tag=True,
                 shell_autonomy_level=config.shell_autonomy_level,
-                auto_approve_python=False,
                 confirm_handler=confirm_handler,
                 debug=config.debug,
                 debug_export=False,

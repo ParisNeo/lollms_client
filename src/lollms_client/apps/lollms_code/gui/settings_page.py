@@ -674,18 +674,26 @@ def _render_agent_section(prefs: GuiPrefs) -> None:
                 value=prefs.shell_autonomy_level,
                 label="Execution Autonomy & Security Boundary"
             ).classes("w-full").props("outlined dense")
-            autonomy_select.on_value_change(lambda e: setattr(prefs, "shell_autonomy_level", e.value))
-
-            auto_py_switch = ui.switch(
-                "Auto-Approve All Python Executions (Skip confirmation dialogs completely)",
-                value=getattr(prefs, "auto_approve_python", False)
-            ).props("dense")
-            auto_py_switch.on_value_change(lambda e: setattr(prefs, "auto_approve_python", e.value))
+            def _on_autonomy_change(e):
+                setattr(prefs, "shell_autonomy_level", e.value)
+                # Persist immediately so a FRESH GuiPrefs instance (e.g. the one
+                # captured by the agent thread's confirm handler, or one reloaded
+                # from disk) observes the operator's choice. Without this the
+                # autonomy lived only in THIS instance's memory, so an agent turn
+                # holding a different instance kept seeing "safe" and re-raised
+                # the authorization modal even in Full Access.
+                try:
+                    prefs.save()
+                except Exception:
+                    pass
+            autonomy_select.on_value_change(_on_autonomy_change)
 
             ui.label(
                 "In Safe Mode, standard scripts, calculations, data science (pandas/numpy), document creation (pptx/pdf/docx), "
                 "and plotting (matplotlib/seaborn) run autonomously. The system prompts you ONLY when risky operations "
-                "(spawning processes via subprocess, os.system, shell scripting escapes) are detected."
+                "(spawning processes via subprocess, os.system, shell scripting escapes) are detected. "
+                "Per-family python authorizations are configurable programmatically via "
+                "`python_family_permissions` on the chat call (filesystem/network/process/env/delete)."
             ).classes("text-[11px] text-slate-500 dark:text-slate-400 pl-1")
 
     # Card 3: Sub-Agents & Model Switching

@@ -28,8 +28,10 @@ Nothing is global: the same discussion can run a safe turn and then a
 code-executing turn.
 
 Defaults are conservative. In particular `enable_code_execution`,
-`allow_dynamic_tools`, `auto_approve_python`, `enable_computer_use` and all four
-memory flags default to **`False`**.
+`allow_dynamic_tools`, `enable_computer_use` and all four
+memory flags default to **`False`**. (The old `auto_approve_python` boolean was
+**removed** — silence Python prompts via an all-`True` `python_family_permissions`
+dict, or drop the sandbox with `python_autonomy_level="full_access"`.)
 
 ```python
 result = discussion.chat(
@@ -123,7 +125,6 @@ the discussion's own manager if one exists.
 |---|---|---|
 | `enable_data_tools` | `True` | contextual scan |
 | `enable_code_execution` | `False` | **arbitrary code execution** |
-| `auto_approve_python` | `False` | **code execution** |
 | `allow_dynamic_tools` | `False` | **code execution** (tools from artefacts) |
 | `enable_vlm_query` | `False` | vision fallback only |
 | `enable_computer_use` | `False` | **desktop control**, vision-gated |

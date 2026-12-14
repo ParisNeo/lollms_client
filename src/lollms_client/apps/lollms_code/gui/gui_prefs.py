@@ -41,7 +41,6 @@ class GuiPrefs:
     enable_shell_execution: bool = True
     allow_computer_use: bool = False
     shell_autonomy_level: str = "safe"
-    auto_approve_python: bool = False
     enable_sub_agents: bool = True
     max_sub_agent_depth: int = 2
     max_sub_agents_per_turn: int = 3
@@ -83,8 +82,6 @@ class GuiPrefs:
                 data = json.loads(GUI_PREFS_FILE.read_text(encoding="utf-8"))
                 known = {f.name for f in dataclasses.fields(cls)}
                 inst = cls(**{k: v for k, v in data.items() if k in known})
-                # Ephemeral session permissions always start False on fresh app start
-                inst.auto_approve_python = False
                 inst.start_fullscreen = False
                 if not hasattr(inst, "start_maximized"):
                     inst.start_maximized = True
@@ -93,7 +90,6 @@ class GuiPrefs:
             except Exception:
                 pass
         inst = cls()
-        inst.auto_approve_python = False
         inst._ensure_workspaces_seeded()
         return inst
 

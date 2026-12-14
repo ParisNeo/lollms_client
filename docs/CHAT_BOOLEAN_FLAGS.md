@@ -89,8 +89,7 @@ the table below.
 | `web_search` / `internet_search` | `False` | Knowledge | max 5 hits prehydrated |
 | `enable_data_tools` | `True` | Tools | contextual workspace scan |
 | `compact_workspace_tree` | `False` | Tools | inline tree → on-demand `tool_show_workspace_tree` |
-| `enable_code_execution` | `False` | Tools | security-sensitive |
-| `auto_approve_python` | `False` | Tools | security-sensitive |
+| `enable_code_execution` | `False` | Tools | security-sensitive; pair with `python_autonomy_level` + `python_family_permissions` |
 | `allow_dynamic_tools` | `False` | Tools | security-sensitive |
 | `enable_vlm_query` | `False` | Tools | vision fallback only |
 | `enable_computer_use` | `False` | Tools | **vision-gated** |
@@ -115,12 +114,13 @@ the table below.
 | `verbose` | `False` | Diagnostics | per-round telemetry (independent of `debug`) |
 
 > Non-boolean parameters (`max_nb_rounds`, `tolerance_level`, `shell_autonomy_level`,
-> `python_autonomy_level`, `context_compaction_threshold`, `event_mode`, `think`,
-> `reasoning_effort`, `reasoning_summary`, `confirm_handler`, `allow_computer_use`
-> — an `Optional[bool]` capability override — `toolset_editing_paths`,
+> `python_autonomy_level`, `python_family_permissions`, `context_compaction_threshold`,
+> `event_mode`, `think`, `reasoning_effort`, `reasoning_summary`, `confirm_handler`,
+> `allow_computer_use` — an `Optional[bool]` capability override — `toolset_editing_paths`,
 > `skill_editing_paths`, `builtin_tools_activation_list`, `fast_artefact_replicas`)
 > are out of scope here. Kwarg-only RSI flags `enable_toolsmith` / `enable_skillmaker`
-> are documented in their own section below.
+> are documented in their own section below. `auto_approve_python` is **removed**
+> (see "Python execution authorizations" below).
 
 ---
 
@@ -548,20 +548,149 @@ workspace script), plus file-reading helpers (`tool_read_lines`,
 `tool_read_chars`, `tool_grep_file`). **Security-sensitive — off by default.**
 
 **What to expect**: pair with `python_autonomy_level` (default `"safe"`),
-`auto_approve_python`, and a `confirm_handler` to control execution approval.
-Execution runs with the discussion workspace as CWD.
+`python_family_permissions`, and a `confirm_handler` to control execution approval.
+Execution runs with the discussion workspace as CWD. See "Python execution
+authorizations" below for the two-axis model, the ladder of power, and the
+explicit per-operation allow/deny dict.
 
 **Recovering generated stuff**: scripts run with the working directory as CWD;
 any files they write are auto-registered as artifacts by the workspace snapshot
 diffing (`_sync_tool_artifacts`) — recovered via `discussion.artefacts` like any
 artifact.
 
-### `auto_approve_python: bool = False`
+### Python execution authorizations (`python_autonomy_level` + `python_family_permissions`)
 
-**What it does**: Python execution runs **without confirmation prompts**.
+Python execution approval is governed by **two orthogonal axes**. Understanding
+which axis does what is the whole model — neither axis is a replacement for the
+other.
 
-**What to expect**: use only in trusted, sandboxed environments. When `False`,
-the `confirm_handler` (if provided) is consulted before dangerous executions.
+| Axis | Parameter | Controls |
+|------|-----------|----------|
+| **Sandbox / decision** | `python_autonomy_level` | *Whether the sandbox runs at all, and how it decides to ask.* (`"strict"` / `"safe"` / `"full_access"`) |
+| **Per-family prompt policy** | `python_family_permissions` | *For each operation family: silently allow, hard-block, or ask.* |
+
+> ⚠️ `auto_approve_python` has been **removed** (breaking). It was only ever
+> shorthand for "set every family to `True`". Use the all-`True` dict below, or
+> `python_autonomy_level="full_access"`, instead. Passing it now raises/is
+> ignored — migrate as shown.
+
+### The ladder of power (from most-locked to most-free)
+
+The decision is evaluated as a strict precedence ladder **before** the AST/static
+sandbox validation. Read top-to-bottom as *increasing* freedom:
+
+1. **`"strict"` (hardest refusal).** Refuses *every* risky operation outright —
+   `python_family_permissions` may only **deny** families here; it can never
+   silence a prompt. Nothing runs silently under `"strict"`.
+2. **`"safe"` (default — consults the family dict).** Delegates to
+   `python_family_permissions`:
+   - dict is `None`/empty → **ask** on any risky/deletion/env operation;
+   - partial dict → **ask** only for families you did *not* declare; declared
+     families honor their `True`/`False`;
+   - full dict → `True` families run silently, `False` families hard-block,
+     nothing else prompts.
+   - Deletion and environment mutation are detected independently and **force a
+     prompt** unless explicitly declared. A discussion-wide "always" grant (the
+     session's `"always"` list) overrides an *undeclared* family entry — but it
+     **never** covers `delete`.
+3. **`"full_access"` (strongest grant, least safe).** Deactivates the sandbox
+   entirely: the AST validator and runtime guards are skipped and the family
+   dict is ignored — everything runs, silently. Reserved for a trusted,
+   disposable environment.
+
+So the ordering of "amount of freedom granted" is
+`strict < safe(+family dict) < full_access`: **`full_access` overrides everything
+(family dict included); `strict` overrides nothing (it refuses all risky ops); and
+`safe` is where `python_family_permissions` becomes the fine-grained dial.**
+
+### `python_autonomy_level: str = "safe"`
+
+**What it does**: Selects the Python sandbox tier.
+
+- `"strict"` — prompt / refuse on **every** risky operation; the family dict can
+  only *deny*, never auto-approve.
+- `"safe"` (default) — auto-approve benign code; risky operations (process
+  spawn, network, out-of-workspace filesystem, env mutation, deletion) prompt
+  unless explicitly authorized by `python_family_permissions`.
+- `"full_access"` — **sandbox fully deactivated**; unrestricted access, no
+  prompts, family dict ignored.
+
+**What to expect**: in `"safe"` the prompt is replaced by the deterministic
+`python_family_permissions` policy; `"full_access"` bypasses validation
+entirely.
+
+### `python_family_permissions: dict | None = None`
+
+**What it does**: The per-operation authorization dict — the **prompt axis**.
+Maps a restriction **family** to `True` (allow) or `False` (forbid):
+
+| Family | Covers |
+|--------|--------|
+| `network` | sockets / `requests` / `urllib` / outbound HTTP |
+| `process` | `subprocess` / `os.system` / `Popen` / child processes |
+| `filesystem` | reading / writing files inside the workspace |
+| `env` | reading or mutating environment variables |
+| `delete` | deleting files / directories / destructive FS ops |
+
+Semantics, when supplied under `"safe"`:
+
+- `True` → that family runs **silently** (no prompt).
+- `False` → that family is **hard-blocked** immediately (no prompt).
+- An **omitted** family keeps the default interactive ask.
+- `None` / empty dict → revert to default prompting.
+- **Typos are safe**: an unknown family name is ignored (it can never *loosen*
+  security — it just falls through to the default ask).
+- Under `"strict"` only `False` (deny) is honored; `True` cannot silence prompts.
+- Under `"full_access"` the dict is **ignored entirely** (everything runs).
+
+**How to set it** — it is a `chat()` parameter on both the client-level discussion
+and the personality wrapper:
+
+```python
+# Client-level discussion
+result = client.chat(
+    prompt="Profile every file in ./data and summarize any TODOs.",
+    enable_code_execution=True,
+    python_autonomy_level="safe",
+    python_family_permissions={
+        "filesystem": True,   # allow read/write silently
+        "network":    True,   # allow outbound HTTP silently
+        "process":    False,  # BLOCK subprocess spawning outright
+        "delete":     False,  # BLOCK deletions outright
+        # "env" omitted -> default ask
+    },
+)
+
+# Personality wrapper — identical keyword arguments
+result = personality.chat(
+    prompt="Profile every file in ./data and summarize any TODOs.",
+    enable_code_execution=True,
+    python_autonomy_level="safe",
+    python_family_permissions={"filesystem": True, "delete": False},
+)
+```
+
+**Deactivate all authorizations** (go back to asking on everything):
+
+```python
+client.chat(..., python_family_permissions=None)          # revert to default prompts
+client.chat(..., python_autonomy_level="strict")          # refuse everything risky
+```
+
+**Pre-approve everything without prompts** (the old `auto_approve_python=True`):
+
+```python
+# Option A — explicit all-True dict (stays inside the sandbox):
+client.chat(
+    ...,
+    python_family_permissions={
+        "network": True, "process": True, "filesystem": True,
+        "env": True, "delete": True,
+    },
+)
+# Option B — disable the sandbox itself (trusted, disposable host only):
+client.chat(..., python_autonomy_level="full_access")
+```
 
 ### `allow_dynamic_tools: bool = False`
 

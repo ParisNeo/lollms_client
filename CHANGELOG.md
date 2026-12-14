@@ -291,6 +291,18 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-14 14:33]
+
+- chore: bump version to 1.23.3
+
+## [2026-12-14 14:32]
+
+- feat: introduce auto_approve_python flag to automate code execution
+
+## [2026-12-14 08:47]
+
+- fix: enhance agent bridge, settings, and chat mixin
+
 ## [2026-12-14 14:34]
 
 - `Fix client version string to update from v1.23.2 to v1.23.4`

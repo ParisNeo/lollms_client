@@ -1,7 +1,8 @@
+
 binding_name: execute_python
 title: Execute Python
 author: ParisNeo & Lollms
-version: 2.3.0
+version: 2.4.0
 description: >
   Sandboxed Python execution toolset with three tools, all defined in the single
   library file execute_python.py:
@@ -20,14 +21,56 @@ description: >
   anything substantial — it writes and runs in a single call. Use
   tool_execute_python_file only to re-run an already-created file. Use
   tool_execute_python_code only for short, punctual, disposable one-liners.
+
+  AUTONOMY LEVELS (host_tool_configs["execute_python"]["autonomy_level"]):
+  PRECEDENCE LADDER (highest effect first):
+  - "strict": HIGHEST effect. ANY risky operation family (network / process /
+    filesystem / env / delete) is REFUSED OUTRIGHT — the snippet is blocked,
+    not prompted. family_permissions and auto_approve are IGNORED entirely
+    under strict. Benign code still prompts the operator (consent per run).
+  - "full_access": the sandbox is DEACTIVATED entirely. AST validation is
+    skipped and the sandbox kernel installs no restrictions, so os, subprocess,
+    socket, eval, and file mutation are unrestricted. No prompts. Intended for
+    trusted, fully-autonomous hosts only.
+  - "safe" (default): consults family_permissions (see below). With no dict,
+    every risky family prompts; with a dict, allowed families run silently,
+    denied families hard-block, and undeclared families prompt.
+
+  PER-FAMILY PERMISSIONS (host_tool_configs["execute_python"]["family_permissions"]):
+  An optional dict mapping a risky-operation family name to a boolean:
+  - true  → the family is AUTO-APPROVED: matching code runs silently, never
+            prompting the operator.
+  - false → the family is HARD-BLOCKED: matching code is refused outright with
+            no prompt and no execution.
+  - omitted → in "safe" mode the family prompts (unless an earlier
+            discussion-wide "always" grant already covers it), and in
+            "full_access" it is unrestricted. Under "strict" this dict is
+            IGNORED (strict refuses all risky code).
+  Recognized families: "network", "process", "filesystem", "env", "delete".
+  The dict is consulted ONLY in "safe" mode. A discussion-wide grant (an
+  earlier "always" answer) OVERRIDES an omitted (undeclared) family, but does
+  NOT override an explicit `false`. Deletions always re-prompt unless the
+  "delete" family is explicitly true. When no dict is supplied, "safe" reverts
+  to prompting the operator per risky family.
+
+  ORTHOGONAL AXES (do not confuse them):
+  - autonomy_level controls the SANDBOX ("full_access" disables it entirely).
+  - family_permissions controls PROMPTS per operation family (sandbox stays on).
+
+  DEPRECATED: `auto_approve_python=true` is a legacy alias for "approve every
+  family". The chat layers translate it into family_permissions={all families:
+  true} — it does NOT disable the sandbox (that is autonomy_level="full_access")
+  and it does NOT run without AST validation. New code should pass
+  family_permissions (or python_family_permissions from the chat API) directly.
+
   PACKAGE INSTALLATION: a pip install in your code is operator-GATED, not
-  blocked. In safe/strict/full_access modes the host asks the operator to
-  approve installing the requested package specs; on approval the host runs
-  the install outside the sandbox and re-runs your code. If the operator
-  declines (or the host sets pip_install_policy='blocked'), the call returns
-  a clean refusal. Prefer the toolset's own dependency helpers
-  (`install_missing_dependencies([...])` / pipmaster) where available; use a
-  raw `pip install` only when that path is unavailable.
+  blocked. In safe/strict modes the host asks the operator to approve installing
+  the requested package specs; on approval the host runs the install outside the
+  sandbox and re-runs your code. If the operator declines (or the host sets
+  pip_install_policy='blocked'), the call returns a clean refusal. Prefer the
+  toolset's own dependency helpers (`install_missing_dependencies([...])` /
+  pipmaster) where available; use a raw `pip install` only when that path is
+  unavailable.
 input_parameters:
   - name: code
     type: str

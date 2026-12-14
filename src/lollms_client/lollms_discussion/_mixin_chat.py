@@ -20,7 +20,7 @@ import time
 import traceback
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Callable, TYPE_CHECKING
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Callable, TYPE_CHECKING
 from types import SimpleNamespace
 
 if TYPE_CHECKING:
@@ -854,6 +854,66 @@ _PY_TO_JSON_SCHEMA_TYPE = {
     "object": "object",
     "any": "string",
 }
+
+
+def _missing_required_tool_params(
+    tool_spec: Any,
+    tool_params: Mapping[str, Any],
+) -> List[str]:
+    """Return the REQUIRED parameter names absent from ``tool_params``.
+
+    The native tool-calling path can receive an EMPTY or unusable ``arguments``
+    payload (small/quantized models frequently emit ``arguments: ""`` or
+    malformed JSON). Dispatching such a call hands the tool an empty mapping,
+    which surfaces as a dead-end "the 'x' parameter is empty" error the model
+    cannot recover from within the tool itself.
+
+    This helper lets the harness detect the condition BEFORE dispatch and feed
+    a schema-derived correction back to the model instead. A parameter is
+    required when its flat spec entry is neither ``optional`` nor defaulted —
+    mirroring the OpenAI ``required`` computation in
+    ``_tools_specs_to_openai_schema`` so both stay in lock-step.
+
+    Only *missing or blank* values count: an explicitly supplied value (even
+    an empty list/dict) is the caller's choice and is left untouched. Returns
+    an empty list when the spec is unusable, so the caller never blocks on a
+    registry it cannot understand.
+    """
+    if not isinstance(tool_spec, Mapping):
+        return []
+    raw_params = tool_spec.get("parameters")
+
+    required_names: List[str] = []
+    if isinstance(raw_params, (list, tuple)):
+        for entry in raw_params:
+            if not isinstance(entry, Mapping):
+                continue
+            param_name = entry.get("name")
+            if not isinstance(param_name, str) or not param_name:
+                continue
+            if bool(entry.get("optional", False)) or ("default" in entry):
+                continue
+            required_names.append(param_name)
+    elif isinstance(raw_params, Mapping):
+        # JSON Schema object form: the ``required`` array is authoritative.
+        declared_required = raw_params.get("required")
+        if isinstance(declared_required, (list, tuple)):
+            required_names = [
+                name for name in declared_required
+                if isinstance(name, str) and name
+            ]
+    else:
+        return []
+
+    missing: List[str] = []
+    for name in required_names:
+        if name not in tool_params:
+            missing.append(name)
+            continue
+        value = tool_params[name]
+        if isinstance(value, str) and not value.strip():
+            missing.append(name)
+    return missing
 
 
 def _tools_specs_to_openai_schema(active_tools: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -8668,7 +8728,7 @@ class ChatMixin:
         orchestrator_persona: bool = False,
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
-        auto_approve_python: bool = False,
+        python_family_permissions: Optional[Dict[str, bool]] = None,
         confirm_handler: Optional[Callable] = None,
         enable_computer_use: bool = False,
         enable_powerpoint: bool = False,
@@ -8896,12 +8956,21 @@ class ChatMixin:
 
             if shell_autonomy_level:
                 lcp_binding.host_tool_configs.setdefault("system_shell", {})["autonomy_level"] = shell_autonomy_level
-            if python_autonomy_level or auto_approve_python is not None:
+            if python_autonomy_level or python_family_permissions is not None:
                 py_cfg = lcp_binding.host_tool_configs.setdefault("execute_python", {})
                 if python_autonomy_level:
                     py_cfg["autonomy_level"] = python_autonomy_level
-                if auto_approve_python is not None:
-                    py_cfg["auto_approve"] = auto_approve_python
+
+                # Explicit per-operation permission dict (family -> bool). When
+                # present in safe/strict mode it replaces the interactive ask:
+                # True allows a family silently, False hard-blocks it. This is
+                # the modern replacement for the removed `auto_approve_python`
+                # shortcut: to approve every family, pass all operation families
+                # ("network", "process", "filesystem", "env", "delete") as True
+                # (or set python_autonomy_level="full_access" to bypass the
+                # sandbox entirely - the two axes are orthogonal).
+                if python_family_permissions is not None:
+                    py_cfg["family_permissions"] = dict(python_family_permissions)
 
             enable_workspace_tools = kwargs.get("enable_workspace_tools", False)
             if enable_workspace_tools:
@@ -9613,6 +9682,7 @@ class ChatMixin:
         
         shell_autonomy_level:         Optional[str] = "safe",
         python_autonomy_level:        Optional[str] = "safe",
+        python_family_permissions:    Optional[Dict[str, bool]] = None,
         confirm_handler:              Optional[Callable] = None,
 
         enable_inline_widgets:        bool = False,
@@ -9652,7 +9722,6 @@ class ChatMixin:
         allow_computer_use:           bool = False,
         
         enable_code_execution:        bool = False,
-        auto_approve_python:          bool = False,
         dynamic_effort:               bool = False,
         enforce_end_tag:              bool = False,
         builtin_tools_activation_list: Optional[List[str]] = None,
@@ -9765,6 +9834,59 @@ class ChatMixin:
             reasoning_effort (Optional[str]): Level of reasoning effort for reasoning/thinking models ('low', 'medium', 'high', 'max'). Overrides `think`. Default None.
             reasoning_summary (Optional[str]): Format of reasoning summary for thinking models ('auto', 'concise', 'detailed'). Default None.
             enable_code_execution (bool): Enable arbitrary Python code execution tool. Default False.
+            python_autonomy_level (Optional[str]): Coarse sandbox autonomy for the Python
+                execution toolset — the PROMPT axis. One of:
+                  * "strict": the operator is asked before EVERY risky operation; a
+                    supplied `python_family_permissions` may only hard-deny families, it
+                    cannot silence prompts for risky/deletion/env work.
+                  * "safe" (default): risky operation families are prompted, unless a
+                    `python_family_permissions` entry explicitly authorizes/denies them.
+                  * "full_access": the sandbox is deactivated entirely — no AST validation,
+                    no restrictions, execution runs silently. Reserve for fully-trusted
+                    hosts. This is the ONLY value that bypasses the device's sandbox; it
+                    does not, by itself, silence per-family prompts (see below).
+                Default "safe".
+            python_family_permissions (Optional[Dict[str, bool]]): Fine-grained per-family
+                AUTHORIZATION for the Python execution toolset — the PROMPT axis, orthogonal
+                to `python_autonomy_level`. Supported keys (the canonical operation families):
+                  * "network"    — sockets / requests / urllib / outbound HTTP.
+                  * "process"    — subprocess / os.system / Popen and child processes.
+                  * "filesystem" — reading/writing files inside the workspace.
+                  * "env"        — reading or mutating environment variables.
+                  * "delete"     — deleting files / directories / destructive FS ops.
+                Values are booleans:
+                  * True  → that family is pre-approved: matching ops run silently
+                            (no prompt), even under "safe" autonomy.
+                  * False → that family is hard-blocked: matching ops are refused
+                            immediately with no prompt.
+                Any family you OMIT falls back to the `python_autonomy_level` default
+                (prompt under "strict"/"safe"). Passing an empty/None dict reverts to
+                default prompting. Default None.
+
+                Activate / deactivate example:
+                    client.chat(
+                        ...,
+                        enable_code_execution=True,
+                        python_autonomy_level="safe",
+                        python_family_permissions={
+                            "filesystem": True,   # allow reading/writing silently
+                            "network": True,      # allow outbound HTTP silently
+                            "process": False,     # BLOCK subprocess spawning outright
+                            "delete": False,      # BLOCK deletions outright
+                            # "env" omitted -> falls back to "safe" (prompt)
+                        },
+                    )
+                To pre-approve everything (no prompts at all), set every family True:
+                    python_family_permissions={
+                        "network": True, "process": True, "filesystem": True,
+                        "env": True, "delete": True,
+                    }
+                To disable the sandbox itself (trusted host, run anything):
+                    python_autonomy_level="full_access"
+
+                NOTE: the former `auto_approve_python` boolean has been REMOVED — it was
+                only shorthand for "set every family to True". Use the all-True dict above
+                or python_autonomy_level="full_access" instead.
             enable_toolset_editing (bool): Mount the `toolset_staging` toolset and admit its
                 `tool_stage_*` tools (list/read/patch/rewrite/test/stage/unstage/status).
                 This is the CALLABLE editing surface: the agent can inspect and modify
@@ -10442,7 +10564,7 @@ class ChatMixin:
             orchestrator_persona=orchestrator_persona,
             shell_autonomy_level=shell_autonomy_level,
             python_autonomy_level=python_autonomy_level,
-            auto_approve_python=auto_approve_python,
+            python_family_permissions=python_family_permissions,
             confirm_handler=confirm_handler,
             enable_computer_use=enable_computer_use,
             enable_powerpoint=enable_powerpoint,
@@ -11993,6 +12115,82 @@ class ChatMixin:
                                 ),
                             }),
                         }]}
+
+                # ── ⊘ EMPTY-ARGUMENTS SELF-HEAL GUARD ──
+                # The native wire can deliver an EMPTY or unusable `arguments`
+                # payload (small/quantized models routinely emit `arguments: ""`
+                # or malformed JSON, and `_generate_one_round` folds that into
+                # `{}` or `{"raw": "<junk>"}`). Dispatching such a call hands the
+                # tool an empty mapping and dead-ends on its own "the 'x'
+                # parameter is empty" error — a failure the tool cannot recover
+                # from, so the whole turn stalls.
+                #
+                # When the tool's schema declares REQUIRED parameters that are
+                # missing/blank, do NOT dispatch: return a structured correction
+                # naming every required parameter so the model retries with real
+                # values. This is schema-driven, so it heals EVERY tool — not
+                # just the Python executors. It is placed AFTER the repeat
+                # breakers (an empty call is never "repeatable progress") and
+                # BEFORE any UI emission, so no misleading start event fires.
+                _missing_required = _missing_required_tool_params(
+                    active_tools.get(tool_name), tool_params
+                )
+                if _missing_required:
+                    _schema_params = (active_tools.get(tool_name) or {}).get("parameters") or []
+                    _param_hints: List[str] = []
+                    for _entry in _schema_params:
+                        if not isinstance(_entry, Mapping):
+                            continue
+                        _pname = _entry.get("name")
+                        if _pname in _missing_required:
+                            _ptype = str(_entry.get("type", "string") or "string")
+                            _pdesc = str(_entry.get("description", "") or "").strip()
+                            _hint = f"`{_pname}` ({_ptype})"
+                            if _pdesc:
+                                _hint += f": {_pdesc}"
+                            _param_hints.append(_hint)
+                    _hint_text = (
+                        "; ".join(_param_hints)
+                        if _param_hints
+                        else ", ".join(f"`{n}`" for n in _missing_required)
+                    )
+                    _err = (
+                        f"EMPTY ARGUMENTS BLOCKED: a call to '{tool_name}' arrived "
+                        f"without its required parameter(s): "
+                        f"{', '.join('`' + n + '`' for n in _missing_required)}. "
+                        f"The tool was NOT executed. Re-issue the call supplying "
+                        f"all required parameters — {_hint_text}."
+                    )
+                    ASCIIColors.warning(
+                        f"[ChatMixin][native] Empty-arguments call to '{tool_name}' "
+                        f"blocked; missing required: {_missing_required}."
+                    )
+                    if _is_tag_mode:
+                        _empty_block = (
+                            f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                            f"### 🔧 Tool Call: `{tool_name}`\n"
+                            f"* ⛔ Not executed: required parameter(s) missing — "
+                            f"{', '.join(_missing_required)}.\n"
+                            f"<!-- status:failure -->\n</processing>\n\n"
+                        )
+                        ai_msg.content += _empty_block
+                        _cb(callback, _empty_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        self._flush_pending_artifact_card_tags(ai_msg)
+                    if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                        _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_START, {
+                            "tool_name": tool_name,
+                            "parameters": tool_params,
+                        })
+                        _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                            "tool_name": tool_name,
+                            "success": False,
+                            "output": "",
+                            "error": _err,
+                        })
+                    return {"tool_results": [{
+                        "tool_call_id": tool_call_id,
+                        "content": json.dumps({"success": False, "error": _err}),
+                    }]}
 
                 # ── Emit UI start events (tag mode writes the block, callback mode emits structured) ──
                 if _is_tag_mode:
