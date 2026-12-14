@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-14 02:18]
+
+- Fix API and documentation environment for TTM bindings with improved `api_key` handling and configuration updates
+
 ## [2026-12-13 23:46]
 
 - Fixes missing "Mozart AI" category in TTM bindings and updates list to include the new entry.

@@ -74,7 +74,7 @@ times (`20` by default) before raising `TimeoutError`.
 | `api_key` | `""` | Secret; falls back to `MOZART_API_KEY`. |
 | `api_key_env_var` | `"MOZART_API_KEY"` | Env var name for the fallback. |
 | `base_url` | `"https://api.mozartai.com/v1"` | REST base. |
-| `output_dir` | `"mozart_generations"` | Where variants land with `save_all=True`. |
+| `output_dir` | `""` → `<data>/outputs/ttm/mozart_ai` | Where variants/saves land; default `~/.lollms/data/outputs/ttm/mozart_ai`. Auto-created (custom paths too). |
 | `request_timeout` | `60` | Per-request HTTP timeout (s). |
 | `wait_seconds` | `25` | Long-poll duration (capped at 25). |
 | `max_poll_retries` | `20` | Poll attempts before `TimeoutError`. |
@@ -96,9 +96,12 @@ times (`20` by default) before raising `TimeoutError`.
 
 ```python
 client.generate_music("A driving rock anthem", save_all=True, file_prefix="rock")
-# mozart_generations/rock_0.mp3
-# mozart_generations/rock_1.mp3
+# ~/.lollms/data/outputs/ttm/mozart_ai/rock_0.mp3
+# ~/.lollms/data/outputs/ttm/mozart_ai/rock_1.mp3
 ```
+
+Override the destination with `output_dir=` on the binding; the binding creates
+any missing directory (default or custom) on instantiation.
 
 ---
 
@@ -144,6 +147,7 @@ client.ttm.get_me()
 
 ## Deep References
 - `docs/MOZART_AI_TTM_BINDING.md` — full narrative guide.
-- `examples_perso/mozart_ai_music_demo.py` — runnable example.
+- `examples_perso/mozart_ai_music_demo.py` — runnable example (explicit client setup).
+- `examples_perso/mozart_ai_global_env_demo.py` — interactive example loaded from the global lollms config.
 - `src/lollms_client/ttm_bindings/mozart_ai/description.yaml` — metadata.
 - `skills/lollms_media_and_speech/SKILL.md` — the broader modality map.

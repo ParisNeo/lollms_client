@@ -100,7 +100,7 @@ settle at the same moment) and stops as soon as the job is settled or raises a
 | `api_key` | str | `""` | Mozart AI bearer key. Falls back to the env var. **Secret.** |
 | `api_key_env_var` | str | `"MOZART_API_KEY"` | Env var name used as fallback. |
 | `base_url` | str | `"https://api.mozartai.com/v1"` | REST API base URL. |
-| `output_dir` | str | `"mozart_generations"` | Where variants are written when `save_all=True`. |
+| `output_dir` | str | `""` → `<data>/outputs/ttm/mozart_ai` | Where variants and single-save files are written. Both the default (`~/.lollms/data/outputs/ttm/mozart_ai`) and any custom path are created automatically. |
 | `request_timeout` | int | `60` | Timeout (s) for individual HTTP requests. |
 | `wait_seconds` | int | `25` | Long-poll duration per `/jobs/wait` call (capped at 25). |
 | `max_poll_retries` | int | `20` | Poll attempts before raising `TimeoutError`. |
@@ -135,9 +135,12 @@ audio = client.generate_music(
     save_all=True,
     file_prefix="rock_anthem",
 )
-# -> mozart_generations/rock_anthem_0.mp3
-#    mozart_generations/rock_anthem_1.mp3
+# -> ~/.lollms/data/outputs/ttm/mozart_ai/rock_anthem_0.mp3
+#    ~/.lollms/data/outputs/ttm/mozart_ai/rock_anthem_1.mp3
 ```
+
+Pass `output_dir=` on the binding to override the destination; any missing
+directories along the path (including custom ones) are created automatically.
 
 ---
 
@@ -207,6 +210,7 @@ print(profile)   # 200 + account payload == key works
 ## 10. See also
 
 - `skills/mozart_ai_ttm/SKILL.md` — compact agent-facing reference.
-- `examples_perso/mozart_ai_music_demo.py` — runnable end-to-end example.
+- `examples_perso/mozart_ai_music_demo.py` — runnable end-to-end example (explicit client setup).
+- `examples_perso/mozart_ai_global_env_demo.py` — loads the client from the global lollms config, prompts you for a song, and saves it.
 - `src/lollms_client/ttm_bindings/mozart_ai/description.yaml` — machine-readable metadata.
 - `docs/phenix_docs/TTM_MUSIC_AND_SONGS.md` — local Diffusers TTM bindings.

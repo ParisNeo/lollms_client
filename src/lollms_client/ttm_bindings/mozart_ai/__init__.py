@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -9,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 import requests
 from ascii_colors import trace_exception
 from lollms_client.lollms_ttm_binding import LollmsTTMBinding
+from lollms_client.lollms_paths import get_data_folder
 
 BindingName = "MozartAITTMBinding"
 
@@ -48,17 +50,78 @@ class MozartAITTMBinding(LollmsTTMBinding):
         self.api_key = api_key or os.environ.get(api_key_env_var, "")
         self.api_key_env_var = api_key_env_var
         self.api_base_url = base_url.rstrip("/")
-        self.output_dir = Path(output_dir or Path.cwd() / "mozart_generations")
-        self.request_timeout = request_timeout
+        self.output_dir = self._resolve_output_dir(output_dir)
+        self.request_timeout = self._coerce_timeout(request_timeout, "request_timeout")
         self.wait_seconds = min(int(wait_seconds), 25)
-        self.max_poll_retries = max_poll_retries
+        self.max_poll_retries = int(max_poll_retries)
         self.default_format = self._validate_format(default_format)
         self.session = requests.Session()
+        self._trace_enabled = os.environ.get("MOZART_TRACE", "").lower() in (
+            "1", "true", "yes", "on"
+        )
+        self._trace(
+            "init",
+            f"base_url={self.api_base_url} timeout={self.request_timeout} "
+            f"wait_seconds={self.wait_seconds} max_poll_retries={self.max_poll_retries}",
+        )
+
+    # ── Configuration coercion ──────────────────────────────────────────────
+    @staticmethod
+    def _coerce_timeout(value: Any, name: str) -> float:
+        """Normalize a numeric timeout to a plain ``float``.
+
+        ``urllib3`` (used by ``requests``) only accepts ``int``, ``float`` or
+        ``None`` for the ``timeout=`` argument. Config loaders and NumPy
+        scalars can inject int-like values (e.g. ``numpy.int64``) that are
+        *not* ``int`` instances, which yields the misleading runtime error
+        ``Timeout value connect was 60, but it must be an int, float or None.``
+        Coercing here keeps every session call safe.
+        """
+        try:
+            timeout = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{name} must be an int or float (got {value!r})."
+            ) from None
+        if timeout <= 0:
+            raise ValueError(f"{name} must be strictly positive (got {timeout}).")
+        return timeout
+
+    # ── Output directory resolution ─────────────────────────────────────────
+    @staticmethod
+    def _resolve_output_dir(output_dir: Optional[str]) -> Path:
+        """Resolve and create the output directory.
+
+        Defaults to ``<lollms data folder>/outputs/ttm/mozart_ai`` (i.e.
+        ``~/.lollms/data/outputs/ttm/mozart_ai``) unless an explicit path is
+        supplied. Both the default and any custom path are materialized on
+        disk so callers can write into them immediately.
+        """
+        if output_dir:
+            target = Path(output_dir).expanduser()
+        else:
+            target = get_data_folder() / "outputs" / "ttm" / "mozart_ai"
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
     # ── Internal helpers ────────────────────────────────────────────────────
     def _debug(self, message: str) -> None:
         if getattr(self, "debug", False):
             print(f"[MozartAITTMBinding] {message}")
+
+    def _trace(self, stage: str, detail: str = "") -> None:
+        """Conditional stderr trace for diagnosing silent failures.
+
+        Activated only when ``MOZART_TRACE`` is set to 1/true/yes/on. Writes to
+        ``sys.stderr`` with an explicit flush so the line survives even when
+        the interpreter is killed by a signal or a detached debugger. When
+        the flag is OFF (default) this is a guaranteed no-op — zero overhead
+        in production runs.
+        """
+        if not getattr(self, "_trace_enabled", False):
+            return
+        suffix = f" :: {detail}" if detail else ""
+        print(f"[LOLLMS_DEBUG] mozart_ai.{stage}{suffix}", file=sys.stderr, flush=True)
 
     @staticmethod
     def _validate_format(fmt: str) -> str:
@@ -98,6 +161,10 @@ class MozartAITTMBinding(LollmsTTMBinding):
     def _wait_for_job(self, job_id: str, until: str = "playable") -> Dict[str, Any]:
         """Long-poll /jobs/wait until `all_settled` is true, then return the job."""
         for attempt in range(self.max_poll_retries):
+            self._trace(
+                "wait_for_job",
+                f"job_id={job_id} attempt={attempt + 1}/{self.max_poll_retries}",
+            )
             response = self.session.post(
                 f"{self.api_base_url}/jobs/wait",
                 headers=self._auth_headers(),
@@ -111,6 +178,10 @@ class MozartAITTMBinding(LollmsTTMBinding):
             response.raise_for_status()
             payload = response.json()
             jobs = payload.get("jobs") or []
+            self._trace(
+                "wait_for_job",
+                f"all_settled={payload.get('all_settled')} jobs={len(jobs)}",
+            )
 
             if payload.get("all_settled") and jobs:
                 return jobs[0]
@@ -141,12 +212,18 @@ class MozartAITTMBinding(LollmsTTMBinding):
             if value is not None:
                 payload[optional_key] = value
 
+        self._trace(
+            "create_song.post",
+            f"url={self.api_base_url}/songs timeout={self.request_timeout} "
+            f"payload_keys={list(payload.keys())}",
+        )
         response = self.session.post(
             f"{self.api_base_url}/songs",
             headers=self._auth_headers(idempotency_key=str(uuid.uuid4())),
             json=payload,
             timeout=self.request_timeout,
         )
+        self._trace("create_song.post", f"http_status={response.status_code}")
         job_id = self._extract_job_id(response, "create-song")
         self._debug(f"song job created: {job_id}")
         return job_id
@@ -164,6 +241,7 @@ class MozartAITTMBinding(LollmsTTMBinding):
     def _download_song(self, song_id: str, audio_format: str = "mp3") -> bytes:
         """Resolve a signed URL for `song_id` and fetch the audio bytes."""
         audio_format = self._validate_format(audio_format)
+        self._trace("download_song.resolve", f"song_id={song_id} format={audio_format}")
         response = self.session.post(
             f"{self.api_base_url}/songs/{song_id}/download",
             headers=self._auth_headers(),
@@ -178,9 +256,12 @@ class MozartAITTMBinding(LollmsTTMBinding):
                 f"Mozart AI download response did not contain a url: {payload}"
             )
 
+        self._trace("download_song.get", "fetching signed url")
         audio_response = self.session.get(url, timeout=self.request_timeout)
         audio_response.raise_for_status()
-        return audio_response.content
+        data = audio_response.content
+        self._trace("download_song.get", f"bytes={len(data)}")
+        return data
 
     def _save_variants(
         self,
@@ -238,9 +319,12 @@ class MozartAITTMBinding(LollmsTTMBinding):
             save_all    : also persist every variant in output_dir
             file_prefix : filename prefix when save_all=True
         """
+        self._trace("generate_music", f"prompt={prompt!r} kwargs={kwargs}")
         song_ids = self._generate_song_ids(prompt, **kwargs)
+        self._trace("generate_music", f"song_ids={song_ids}")
         audio_format = self._validate_format(kwargs.get("format", self.default_format))
         audio_bytes = self._download_song(song_ids[0], audio_format=audio_format)
+        self._trace("generate_music", f"audio_bytes={len(audio_bytes)}")
         self._maybe_save(song_ids, audio_bytes, audio_format, **kwargs)
         return audio_bytes
 

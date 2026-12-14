@@ -1434,8 +1434,12 @@ def _normalize_legacy_input_parameters(entries: Any) -> List[Dict[str, Any]]:
     for entry in entries:
         if isinstance(entry, dict) and entry.get("name"):
             item = dict(entry)
+            # Preserve the legacy `default` key AND expose it under
+            # `default_value` so both the modern prompt reader (which reads
+            # `default`) and any `default_value`-based consumers keep working.
+            # Dropping `default` here silently lost every binding's defaults.
             if "default" in item and "default_value" not in item:
-                item["default_value"] = item.pop("default")
+                item["default_value"] = item["default"]
             normalized.append(item)
     return normalized
 

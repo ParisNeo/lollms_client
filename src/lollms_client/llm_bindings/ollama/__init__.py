@@ -72,6 +72,9 @@ class _ThinkingStreamTracker:
         emitted = self.open_think()
         if text:
             emitted += text
+        return emitted
+
+    def flush(self) -> str:
         """Closes any dangling think block at end-of-stream. Idempotent."""
         return self.close_think()
 

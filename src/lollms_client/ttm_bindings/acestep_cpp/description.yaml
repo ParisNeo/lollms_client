@@ -1,0 +1,417 @@
+
+title: 'ACE-Step.cpp (local) TTM'
+author: 'ParisNeo'
+version: 1.0.0
+binding_name: 'acestep_cpp'
+description: |
+  Local text-to-music via acestep.cpp (ACE-Step 1.5 GGML). No API key, no
+  network — runs the `ace-lm` and `ace-synth` binaries from
+  ServeurpersoCom/acestep.cpp as subprocesses on GGUF weights. Portable
+  C++17: works on CPU, CUDA, or Vulkan.
+
+  Two-stage pipeline (mirrors how ATK drives the engine):
+      ace-lm    --models <folder> --request <in.json>
+      ace-synth --models <folder> --request <stem>0.json
+
+  Outputs WAV24 / WAV16 / MP3 / FLAC byte-for-byte, either returned in
+  memory or saved to disk. Handles text2music / cover / repaint / lego /
+  extract / complete tasks.
+
+  Weights and binaries are discovered automatically if installed under
+  `<lollms data>/models/music/acestep_cpp`; pass `engine_dir` and
+  `models_dir` to point at any other location (e.g. where acestep.cpp was
+  built).
+
+  Every install/download step is exposed as a callable command and via a
+  ready-to-use CLI:
+
+      python -m lollms_client.ttm_bindings.acestep_cpp check
+      python -m lollms_client.ttm_bindings.acestep_cpp install-deps
+      python -m lollms_client.ttm_bindings.acestep_cpp download-weights --variant turbo
+      python -m lollms_client.ttm_bindings.acestep_cpp install-engine --binary-url <zip URL>
+      python -m lollms_client.ttm_bindings.acestep_cpp setup --variant turbo
+      python -m lollms_client.ttm_bindings.acestep_cpp list-variants
+
+  Callable equivalents on the binding instance: `check_installation()`,
+  `install_python_dependencies()`, `download_weights(variant)`,
+  `install_engine(binary_url=...)`, `setup(variant)`, `get_zoo()`,
+  `install_model(variant)`, `download_from_zoo(index)`, and `commands()` for
+  auto-discovery.
+
+
+global_input_parameters:
+  - name: "engine_dir"
+    type: "str"
+    default: ""
+    description: "Folder containing the ace-lm and ace-synth binaries. Empty auto-probes <lollms data>/models/music/acestep_cpp/bin and sibling folders."
+
+  - name: "models_dir"
+    type: "str"
+    default: ""
+    description: "Folder containing the acestep-v15-*.gguf weights. Empty means <lollms data>/models/music/acestep_cpp."
+
+  - name: "device"
+    type: "str"
+    default: ""
+    description: "Execution device string (CUDA0, Vulkan0, CPU, ...). Empty lets the engine choose."
+    options: ["", "CUDA0", "Vulkan0", "CPU"]
+
+  - name: "synth_model"
+    type: "str"
+    default: ""
+    description: "Filename of the DiT (synth) GGUF. Empty picks 'turbo' if present, then 'sft', then 'base'."
+
+  - name: "lm_model"
+    type: "str"
+    default: ""
+    description: "Filename of the LM GGUF. Empty picks the largest available in models_dir."
+
+  - name: "timeout_s"
+    type: "int"
+    default: 1800
+    description: "Per-stage subprocess timeout in seconds (default 30 minutes; a full song takes 2-5 minutes on a modern card)."
+
+  - name: "output_dir"
+    type: "str"
+    default: ""
+    description: "Directory to keep generated files in. Empty means <lollms data>/outputs/ttm/acestep_cpp (created automatically)."
+
+  - name: "default_format"
+    type: "str"
+    default: "wav24"
+    description: "Default output audio container."
+    options: ["wav24", "wav16", "mp3", "flac"]
+
+  - name: "extra_args"
+    type: "str"
+    default: ""
+    description: "Extra flags appended to both stages (e.g. '--adapter path --adapter-scale 0.7')."
+
+
+generate_music_parameters:
+  - name: "prompt"
+    type: "str"
+    description: "Style / caption for the song (e.g. 'reggae about love, male vocals'). Required for every task except 'extract'."
+
+  - name: "lyrics"
+    type: "str"
+    default: ""
+    description: "Explicit lyrics. Empty lets the LM write them. The literal '[Instrumental]' suppresses vocals."
+
+  - name: "instrumental"
+    type: "bool"
+    default: False
+    description: "If true, forces the [Instrumental] literal (no vocals)."
+
+  - name: "seconds"
+    type: "int"
+    default: 0
+    description: "Target duration in seconds (10-600). 0 lets the model decide."
+
+  - name: "seed"
+    type: "int"
+    default: 0
+    description: "Pins both lm_seed and diff seed for reproducibility. 0 = random per run."
+
+  - name: "takes"
+    type: "int"
+    default: 1
+    description: "Number of takes to generate in one LM pass (1-9). Only the first is returned unless save_all=True."
+
+  - name: "format"
+    type: "str"
+    default: "wav24"
+    description: "Output container (overrides default_format)."
+    options: ["wav24", "wav16", "mp3", "flac"]
+
+  - name: "task"
+    type: "str"
+    default: "text2music"
+    description: "Generation task."
+    options: ["text2music", "cover", "repaint", "lego", "extract", "complete"]
+
+  - name: "src_audio"
+    type: "str"
+    default: ""
+    description: "Source audio path. Required for cover/repaint/lego/extract/complete."
+
+  - name: "refine_caption"
+    type: "bool"
+    default: False
+    description: "Let the LM rewrite the style caption (use_cot_caption). Off by default so the operator's style is honoured."
+
+  - name: "save_path"
+    type: "str"
+    default: ""
+    description: "Optional path to copy the primary song to."
+
+  - name: "save_all"
+    type: "bool"
+    default: False
+    description: "Keep every generated take under output_dir/<timestamp>/."
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Install / download commands.
+#
+# The wizard (and any auto-generated UI) reads this block, renders one
+# button per entry, collects the declared `parameters`, then calls the
+# same-named method on the binding instance — `_execute_binding_command` in
+# `lollms_config_cli_env.py` does `getattr(binding, name)(**params)` and
+# expects an `{status, message, ...}` dict back. Every command below is
+# idempotent and never raises: a failure is reported as `status: false`
+# with an explanatory `message`.
+# ─────────────────────────────────────────────────────────────────────────────
+commands:
+  # ── Read-only readiness report ────────────────────────────────────────────
+  - name: check_installation
+    title: Check What Is Installed
+    description: >-
+      Reports on the engine binaries (ace-lm + ace-synth), the four GGUF
+      weights acestep.cpp needs (DiT, LM, text encoder, VAE), and whether
+      huggingface_hub is available. Pure introspection; safe to run offline.
+    parameters: []
+    output:
+      - name: ready
+        type: bool
+        description: "True when every binary and every weight role is present."
+      - name: engine
+        type: dict
+        description: "Engine state: ok, dir, ace_lm, ace_synth."
+      - name: models
+        type: dict
+        description: "Model state: dit_files, lm_files, text_encoder_files, vae_files."
+      - name: python_deps
+        type: dict
+        description: "Presence of requests and huggingface_hub."
+      - name: missing
+        type: list
+        description: "Human-readable list of anything still absent."
+
+  # ── Python dependency bootstrap ───────────────────────────────────────────
+  - name: install_python_dependencies
+    title: Install Python Dependencies
+    description: >-
+      Ensures `requests` and `huggingface_hub` are importable. Prefers
+      pipmaster (already a lollms_client dependency), falls back to pip.
+      Idempotent; safe to run repeatedly.
+    parameters: []
+    output:
+      - name: status
+        type: bool
+        description: "True if every required module is now importable."
+      - name: message
+        type: str
+        description: "How the install was performed, or what failed."
+      - name: installed
+        type: list
+        description: "Package names that were actually installed (empty when all were present)."
+
+  # ── Model weights download ────────────────────────────────────────────────
+  - name: download_weights
+    title: Download Model Weights
+    description: >-
+      Downloads the four GGUFs acestep.cpp needs (DiT for the chosen variant,
+      plus the language model, text encoder and VAE) from
+      Serveurperso/ACE-Step-1.5-GGUF. Already-downloaded files are reused
+      unless `force` is set. Downloads resume across runs.
+    parameters:
+      - name: variant
+        type: str
+        description: "Which DiT to fetch. `turbo` (8 steps, fastest) is the default."
+        mandatory: false
+        default: "turbo"
+        options: ["turbo", "sft", "base", "turbo-continuous", "turbo-shift1", "turbo-shift3", "sftturbo50", "xl-turbo", "xl-sft", "xl-base", "xl-sftturbo50"]
+      - name: force
+        type: bool
+        description: "Re-download even if a file is already on disk."
+        mandatory: false
+        default: false
+    output:
+      - name: status
+        type: bool
+        description: "True when all four roles resolved and every file is local."
+      - name: message
+        type: str
+      - name: chosen
+        type: dict
+        description: "Role -> filename actually selected on the HF repository."
+      - name: downloaded
+        type: list
+        description: "Absolute paths of newly-fetched files."
+      - name: missing_roles
+        type: list
+        description: "Roles for which the repo no longer publishes any file."
+    callback:
+      - name: stage
+        type: str
+        description: "'install-deps' or 'download-weights'."
+      - name: message
+        type: str
+        description: "Current file being fetched, or a status line."
+      - name: downloaded
+        type: int
+        description: "Bytes downloaded so far (when available)."
+      - name: total
+        type: int
+        description: "Total bytes to download (when announced)."
+    templates:
+      - name: Turbo (8 steps — fastest)
+        description: "Fast preview quality; good default for interactive use."
+        parameters:
+          variant: "turbo"
+      - name: SFT (50 steps — high quality)
+        description: "Higher fidelity, roughly 4x slower. Use when you are not previewing."
+        parameters:
+          variant: "sft"
+      - name: Base (50 steps — stems)
+        description: "Required for extract / lego / complete tasks."
+        parameters:
+          variant: "base"
+      - name: XL Turbo (8 steps, best quality-per-second)
+        description: "Larger XL turbo DiT; the sweet spot on a strong GPU."
+        parameters:
+          variant: "xl-turbo"
+      - name: XL SFT (50 steps, reference quality)
+        description: "Slower but highest quality for finished tracks."
+        parameters:
+          variant: "xl-sft"
+
+  # ── Engine binaries install ────────────────────────────────────────────────
+  - name: install_engine
+    title: Install Engine Binaries
+    description: >-
+      Downloads ace-lm.exe, ace-synth.exe and every accompanying ggml DLL
+      from the author's prebuilt directory listing, or extracts a caller-
+      supplied zip. Windows prebuilts only — on Linux/macOS this returns
+      the cmake build recipe instead of pretending a Windows exe will run.
+    parameters:
+      - name: binary_url
+        type: str
+        description: "Optional direct URL to a .zip archive containing ace-lm / ace-synth at the top level. Leave empty to use the author's default listing."
+        mandatory: false
+        default: ""
+      - name: force
+        type: bool
+        description: "Re-install even if the binaries are already present."
+        mandatory: false
+        default: false
+    output:
+      - name: status
+        type: bool
+        description: "True when ace-lm and ace-synth are present in engine_dir afterwards."
+      - name: message
+        type: str
+      - name: engine_dir
+        type: str
+      - name: failures
+        type: list
+        description: "Filenames that failed to download (the engine may still be usable)."
+      - name: build_hint
+        type: str
+        description: "cmake recipe, present only when the prebuilt source could not be reached."
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+      - name: downloaded
+        type: int
+      - name: total
+        type: int
+
+  # ── One-shot setup ────────────────────────────────────────────────────────
+  - name: setup
+    title: One-Shot Setup (deps + engine + weights)
+    description: >-
+      Runs the three install steps in order: Python dependencies, then the
+      engine binaries, then the weights for the chosen variant. Prints the
+      exact blocker if any step fails, so the user is never left with a
+      half-installed binding.
+    parameters:
+      - name: variant
+        type: str
+        description: "Which DiT to fetch with the weights step."
+        mandatory: false
+        default: "turbo"
+        options: ["turbo", "sft", "base", "xl-turbo", "xl-sft", "xl-base"]
+      - name: binary_url
+        type: str
+        description: "Optional direct URL to a prebuilt engine zip. Leave empty for the default source."
+        mandatory: false
+        default: ""
+    output:
+      - name: status
+        type: bool
+        description: "True when every component is ready after all three steps."
+      - name: message
+        type: str
+      - name: steps
+        type: dict
+        description: "Per-step result dicts: dependencies, engine, weights."
+      - name: ready
+        type: dict
+        description: "The final check_installation() report."
+    callback:
+      - name: stage
+        type: str
+        description: "'setup', 'install-deps', 'install-engine' or 'download-weights'."
+      - name: message
+        type: str
+      - name: downloaded
+        type: int
+      - name: total
+        type: int
+
+  # ── Zoo / installation discovery (base-class contracts) ───────────────────
+  - name: get_zoo
+    title: List Downloadable Weights
+    description: >-
+      Returns the catalogue of DiT variants this binding can install, with
+      a short note per variant and a link to the HF repository. Purely
+      informational; makes no network call.
+    parameters: []
+    output:
+      - name: zoo
+        type: list
+        description: "One {name, description, size, type, link} per variant."
+
+  - name: install_model
+    title: Install Model Variant
+    description: >-
+      Base-class alias for download_weights — installs a named variant.
+      Equivalent to pressing "Download Model Weights" with that variant.
+    parameters:
+      - name: model_name
+        type: str
+        description: "The variant to install (e.g. 'turbo', 'sft')."
+        mandatory: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: download_from_zoo
+    title: Download Zoo Entry
+    description: >-
+      Downloads the zoo entry at the given index (see `get_zoo`). Provided
+      for UIs that list the zoo and let the user click a single row.
+    parameters:
+      - name: index
+        type: int
+        description: "Zero-based index into the list returned by get_zoo()."
+        mandatory: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+      - name: downloaded
+        type: int
+      - name: total
+        type: int

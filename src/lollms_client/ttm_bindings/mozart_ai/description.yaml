@@ -24,7 +24,7 @@ description: |
   variable.
 
 
-input_parameters:
+global_input_parameters:
   - name: "api_key"
     type: "str"
     default: ""
@@ -43,8 +43,8 @@ input_parameters:
 
   - name: "output_dir"
     type: "str"
-    default: "mozart_generations"
-    description: "Directory where generated audio files are written when save_all=True."
+    default: ""
+    description: "Directory where generated audio files are written. Empty means the default <lollms data folder>/outputs/ttm/mozart_ai (created automatically; custom paths are created too)."
 
   - name: "request_timeout"
     type: "int"
