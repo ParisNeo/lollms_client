@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-14 14:33]
+
+- chore: bump version to 1.23.3
+
 ## [2026-12-14 14:32]
 
 - feat: introduce auto_approve_python flag to automate code execution
