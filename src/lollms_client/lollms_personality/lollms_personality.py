@@ -7404,7 +7404,7 @@ JSON:"""
         allow_computer_use: Optional[bool] = None,
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
-        auto_approve_python: bool = False,
+        python_family_permissions: Optional[Dict[str, bool]] = None,
         confirm_handler: Optional[Callable] = None,
         *args, **kwargs
     ) -> Dict[str, Dict[str, Any]]:
@@ -7497,12 +7497,17 @@ JSON:"""
 
             if shell_autonomy_level:
                 lcp_binding.host_tool_configs.setdefault("system_shell", {})["autonomy_level"] = shell_autonomy_level
-            if python_autonomy_level or auto_approve_python is not None:
+            if python_autonomy_level or python_family_permissions is not None:
                 py_cfg = lcp_binding.host_tool_configs.setdefault("execute_python", {})
                 if python_autonomy_level:
                     py_cfg["autonomy_level"] = python_autonomy_level
-                if auto_approve_python is not None:
-                    py_cfg["auto_approve"] = auto_approve_python
+
+                # To auto-approve every python execution family, pass
+                # `python_family_permissions={network,process,filesystem,env,delete: True}`.
+                # To run without the sandbox at all, pass
+                # `python_autonomy_level="full_access"` (the two axes are orthogonal).
+                if python_family_permissions is not None:
+                    py_cfg["family_permissions"] = dict(python_family_permissions)
 
             _libraries_to_mount: List[str] = []
 
@@ -9476,12 +9481,81 @@ JSON:"""
         reasoning_summary: Optional[str] = None,
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
-        auto_approve_python: bool = False,
+        python_family_permissions: Optional[Dict[str, bool]] = None,
         confirm_handler: Optional[Callable] = None,
         dynamic_effort: bool = False,
         builtin_tools_activation_list: Optional[List[str]] = None,
         **kwargs
     ) -> Dict[str, Any]:
+        """Run one agentic chat turn for this personality.
+
+        This is the high-level entry point: it mounts the requested toolsets, loops the
+        model through tool calls, and returns the final assembled result. Tool-discovery
+        defaults are resolved from ``self.capabilities`` when the corresponding
+        ``enable_*`` flag is left as ``None``; pass an explicit bool to override.
+
+        Python execution authorizations
+        -------------------------------
+        Python execution is controlled by two orthogonal axes:
+
+        * ``python_autonomy_level`` — the SANDBOX / decision axis (prompt policy):
+            - ``"strict"``      : ask before every risky operation; ``python_family_permissions``
+                                  may only *deny* families, never silence prompts.
+            - ``"safe"`` (default): prompt risky families unless explicitly authorized/denied
+                                  via ``python_family_permissions``.
+            - ``"full_access"`` : deactivate the sandbox entirely (no AST validation, no
+                                  restrictions, runs silently). Trusted hosts only.
+        * ``python_family_permissions`` — the per-family AUTHORIZATION axis: a
+          ``Dict[str, bool]`` whose supported keys are the canonical operation families:
+
+            - ``"network"``    : sockets / requests / urllib / outbound HTTP.
+            - ``"process"``    : subprocess / os.system / Popen and child processes.
+            - ``"filesystem"`` : reading / writing files inside the workspace.
+            - ``"env"``        : reading or mutating environment variables.
+            - ``"delete"``     : deleting files / directories / destructive FS ops.
+
+            Value ``True``  -> that family is pre-approved (runs silently, no prompt).
+            Value ``False`` -> that family is hard-blocked (refused immediately, no prompt).
+            An OMITTED family falls back to the ``python_autonomy_level`` default
+            (prompt under ``"strict"``/``"safe"``). ``None``/empty reverts to default prompting.
+
+        Activate / deactivate authorizations (example)::
+
+            personality.chat(
+                prompt="Compute the checksum of every file under ./data and fetch the latest "
+                       "release notes from the web.",
+                enable_python_exec=True,
+                python_autonomy_level="safe",
+                python_family_permissions={
+                    "filesystem": True,   # allow reading/writing silently
+                    "network": True,      # allow outbound HTTP silently
+                    "process": False,     # BLOCK subprocess spawning outright
+                    "delete": False,      # BLOCK deletions outright
+                    # "env" omitted -> falls back to "safe" (prompt)
+                },
+            )
+
+        To pre-approve everything (no prompts at all), set every family ``True``::
+
+            python_family_permissions={
+                "network": True, "process": True, "filesystem": True,
+                "env": True, "delete": True,
+            }
+
+        To disable the sandbox itself (trusted host, run anything)::
+
+            python_autonomy_level="full_access"
+
+        .. note::
+            The former ``auto_approve_python`` boolean has been REMOVED — it was only
+            shorthand for "set every family to True". Use the all-``True`` dict above or
+            ``python_autonomy_level="full_access"`` instead. The same semantics apply to
+            ``shell_autonomy_level`` for the shell toolset.
+
+        Returns:
+            Dict[str, Any]: The assembled turn result (final response text, history,
+            error/status fields, and telemetry).
+        """
         if confirm_handler is None and "confirm_handler" in kwargs:
             confirm_handler = kwargs.get("confirm_handler")
         resolved_max_rounds = max_nb_rounds if max_nb_rounds is not None else max_reasoning_steps
@@ -9664,7 +9738,7 @@ JSON:"""
             allow_computer_use=resolved_computer_use,
             shell_autonomy_level=shell_autonomy_level,
             python_autonomy_level=python_autonomy_level,
-            auto_approve_python=auto_approve_python,
+            python_family_permissions=python_family_permissions,
             confirm_handler=confirm_handler
         )
 

@@ -291,6 +291,14 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-14 14:32]
+
+- feat: introduce auto_approve_python flag to automate code execution
+
+## [2026-12-14 08:47]
+
+- fix: enhance agent bridge, settings, and chat mixin
+
 ## [2026-12-14 02:18]
 
 - Fix API and documentation environment for TTM bindings with improved `api_key` handling and configuration updates

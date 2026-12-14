@@ -1252,6 +1252,9 @@ def validate_source(source: str, profile: str) -> Optional[SandboxViolation]:
                       winreg, os.system/exec* remain blocked). Selected ONLY
                       after the user explicitly authorizes a risky operation.
     """
+    # "full_access" = sandbox deactivated by the operator: no static validation.
+    if profile == "full_access":
+        return None
     if profile not in ("data_query", "standard", "authorized"):
         raise ValueError(f"Unknown sandbox profile: {profile!r}")
     try:
@@ -2628,6 +2631,18 @@ class SandboxContext:
         return _caller_is_user_code(self.user_frame_label)
 
     def _install(self) -> None:
+        # ── FULL_ACCESS: sandbox fully deactivated ──
+        # When the operator selects autonomy_level='full_access', the toolset
+        # passes profile='full_access' expecting UNRESTRICTED execution. Without
+        # this short-circuit the profile would fall through to the "standard"
+        # denylist behaviour (is_authorized/is_strict both False) and still
+        # block imports, subprocess, sockets, path escapes and eval — defeating
+        # the operator's explicit choice. Returning before any patch installs
+        # NOTHING: user code runs with genuine builtins, real os/shutil/open,
+        # unrestricted filesystem/network/process access. `_snapshot`/`_restore`
+        # remain harmless (there are no patches to restore).
+        if self.profile == "full_access":
+            return
         root = self.workspace_root.resolve()
         is_strict = (self.profile == "data_query")
         # "authorized" = user explicitly consented to risky operations

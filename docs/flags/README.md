@@ -99,7 +99,7 @@ Consolidated walkthrough: [enable_media_generation.md](enable_media_generation.m
 |---|---|---|---|
 | `enable_data_tools` | `True` | contextual scan | [enable_data_tools.md](enable_data_tools.md) |
 | `enable_code_execution` | `False` | **code execution** | [enable_code_execution.md](enable_code_execution.md) |
-| `auto_approve_python` | `False` | **code execution** | [auto_approve_python.md](auto_approve_python.md) |
+| ~~`auto_approve_python`~~ | — | **removed** → use `python_family_permissions` / `python_autonomy_level` | [migration](auto_approve_python.md) |
 | `allow_dynamic_tools` | `False` | **code execution** | [allow_dynamic_tools.md](allow_dynamic_tools.md) |
 | `enable_vlm_query` | `False` | vision fallback only | [enable_vlm_query.md](enable_vlm_query.md) |
 | `enable_computer_use` | `False` | **desktop control**, vision-gated | [enable_computer_use.md](enable_computer_use.md) |

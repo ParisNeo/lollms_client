@@ -41,7 +41,7 @@ import base64
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from ascii_colors import ASCIIColors
 
 # Shared defense-in-depth sandbox kernel (AST + runtime layers).
@@ -655,6 +655,80 @@ def _denied_families(risky_reason: Optional[str], source: Optional[str] = None) 
     return frozenset(denied)
 
 
+def _allowed_families(risky_reason: Optional[str], source: Optional[str] = None) -> frozenset:
+    """Families explicitly set to ``"allow"`` that are present in the snippet.
+
+    Symmetric with `_denied_families`: when the operator supplies an explicit
+    per-family permission dict (``family_permissions``), a family mapped to
+    ``True`` becomes ``"allow"`` in `_DISCUSSION_RESTRICTION_DEFAULTS`, so
+    snippets exercising only that family run WITHOUT prompting.
+
+    Returns the intersection of the snippet's present families with those the
+    operator pre-authorized, so a snippet spanning ``network`` (allowed) AND
+    ``process`` (unset/ask) reports only ``{"network"}`` and still triggers a
+    prompt for the unset family.
+    """
+    if not _DISCUSSION_RESTRICTION_DEFAULTS:
+        return frozenset()
+    present = _classify_risk_categories(risky_reason)
+    if source:
+        present = present | _categories_for(source)
+    allowed = {f for f in present if _DISCUSSION_RESTRICTION_DEFAULTS.get(f) == "allow"}
+    return frozenset(allowed)
+
+
+def _has_family_policy() -> bool:
+    """True when an explicit per-family permission policy is active.
+
+    A policy (``family_permissions``) is considered active as soon as ANY
+    family has been assigned a non-legacy status (``"allow"`` or ``"deny"``).
+    When active, prompting is replaced by deterministic resolution: allowed
+    families run silently, denied families are blocked, and unmentioned
+    families fall back to the legacy "ask" behaviour.
+    """
+    if not _DISCUSSION_RESTRICTION_DEFAULTS:
+        return False
+    return any(
+        status in ("allow", "deny")
+        for status in _DISCUSSION_RESTRICTION_DEFAULTS.values()
+    )
+
+
+def _resolve_family_permission(
+    risky_reason: Optional[str],
+    source: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves a snippet's execution decision from the per-family policy.
+
+    Returns one of:
+      * ``"deny"``  — at least one present family is explicitly denied; the
+        snippet must be hard-blocked with no prompt.
+      * ``"allow"`` — every present family is explicitly allowed; the snippet
+        runs without prompting.
+      * ``"ask"``   — at least one present family is unset; the caller falls
+        back to the interactive/legacy prompt path.
+      * ``None``    — no explicit family policy is active (legacy behaviour).
+
+    This is the single source of truth binding ``family_permissions`` to the
+    dispatch decision in `_run_python_source`.
+    """
+    if not _has_family_policy():
+        return None
+    denied = _denied_families(risky_reason, source)
+    if denied:
+        return "deny"
+    present = _classify_risk_categories(risky_reason)
+    if source:
+        present = present | _categories_for(source)
+    if not present:
+        # No categorizable surface → benign → allow under an explicit policy.
+        return "allow"
+    policy = _DISCUSSION_RESTRICTION_DEFAULTS
+    if all(policy.get(family) == "allow" for family in present):
+        return "allow"
+    return "ask"
+
+
 def _is_category_approved(risky_reason: Optional[str], source: Optional[str] = None) -> bool:
 
     """True iff *every* category of `risky_reason` is already pre-approved.
@@ -712,9 +786,205 @@ def _is_category_approved(risky_reason: Optional[str], source: Optional[str] = N
 # ──────────────────────────────────────────────────────────────────────────────
 
 # Required packages at INIT time (import_name → pip_package_name).
-# pandas/numpy/seaborn/sklearn/scipy are resolved lazily at runtime by
+
+# seaborn/sklearn/scipy are resolved lazily at runtime by
 # `_ensure_import()` and must NOT gate initialization: `print(2+2)` has no
 # business failing because scipy is not installed.
+class ExecutionPermission(NamedTuple):
+    """Resolved permission decision for one Python-execution attempt.
+
+    Produced by `_resolve_execution_permission` — the single source of truth
+    for the autonomy precedence ladder (strict > full_access > safe). This is
+    a pure-data object: no side effects, no prompting, which is what makes the
+    ladder unit-testable in isolation.
+
+    Attributes:
+        action: one of
+            * ``"run"``  — execute without prompting.
+            * ``"ask"``  — prompt the operator before executing.
+            * ``"deny"`` — hard-block with no prompt (return an error).
+        reason: human-readable explanation, reused verbatim in error/log output.
+        user_authorized_risky: True when the resolved path grants the risky
+            surface (promotes the AST profile to "authorized" and widens the
+            child's `granted_categories`).
+        family_decision: the raw `_resolve_family_permission` result (``"allow"``
+            / ``"deny"`` / ``"ask"`` / ``None``), kept for legacy post-checks.
+        auto_approved_now: True when a discussion-wide "always" grant already
+            covers every present family (used to suppress the prompt).
+        prompt_label: label to display if `action == "ask"`.
+    """
+    action: str
+    reason: str
+    user_authorized_risky: bool
+    family_decision: Optional[str]
+    auto_approved_now: bool
+    prompt_label: str
+
+
+def _resolve_execution_permission(
+    autonomy_level: str,
+    risky_reason: Optional[str],
+    source: str,
+    pre_authorized: bool,
+    script_label: str,
+) -> ExecutionPermission:
+    """Computes the execution decision for one attempt — the PRECEDENCE LADDER.
+
+    Authoritative ordering (each level short-circuits the ones below it):
+
+      1. STRICT  → highest effect. IGNORES ``family_permissions`` and
+                   ``auto_approve``. Any risky surface (risky_reason / deletion
+                   / env mutation) is hard-REFUSED; benign code still prompts.
+      2. FULL_ACCESS → sandbox off, everything runs silently.
+      3. SAFE    → ``family_permissions`` is the source of truth:
+                    * no policy (None)  → prompt on any risky/deletion/env.
+                    * partial dict      → "ask" → prompt for undeclared families.
+                    * full dict         → "allow" runs silently, "deny" blocks.
+                   A discussion-wide grant (auto_approved_now) overrides an
+                   UNDECLARED family (operator consent wins) — but never an
+                   explicit deny, and never `delete`.
+
+    This function performs NO I/O and NO prompting, so the ladder can be
+    regression-tested exhaustively (see tests/test_execute_python_precedence.py).
+
+    Returns:
+        ExecutionPermission: the resolved decision + reason + flags.
+    """
+    _deletion_ops = _detect_deletion_ops(source)
+    _has_deletion = bool(_deletion_ops)
+    _env_ops = _detect_env_mutation_ops(source)
+    _has_env = bool(_env_ops)
+
+    # Discussion-wide grant signal: True when EVERY present family is already
+    # approved by an earlier "always" answer. Encodes rule 4's override.
+    _auto_approved_now = _is_category_approved(risky_reason, source=source)
+    family_decision: Optional[str] = None
+
+    # ── 1. STRICT ──────────────────────────────────────────────────────────
+    if autonomy_level == "strict":
+        if risky_reason or _has_deletion or _has_env:
+            surfaces: List[str] = []
+            if risky_reason:
+                surfaces.append(risky_reason)
+            if _has_deletion:
+                surfaces.append("deletion")
+            if _has_env:
+                surfaces.append("env mutation")
+            surface_text = ", ".join(surfaces) or "restricted operation"
+            return ExecutionPermission(
+                action="deny",
+                reason=(
+                    f"BLOCKED BY STRICT MODE: code exercising ({surface_text}) "
+                    "is refused outright. family_permissions and auto_approve are "
+                    "ignored under 'strict'; use 'safe' or 'full_access'."
+                ),
+                user_authorized_risky=False,
+                family_decision=None,
+                auto_approved_now=_auto_approved_now,
+                prompt_label=script_label,
+            )
+        # Benign code still requires consent under strict.
+        if not pre_authorized:
+            return ExecutionPermission(
+                action="ask",
+                reason="strict mode requires consent for every execution.",
+                user_authorized_risky=False,
+                family_decision=None,
+                auto_approved_now=_auto_approved_now,
+                prompt_label=f"[STRICT] {script_label}",
+            )
+        return ExecutionPermission(
+            action="run",
+            reason="strict mode, pre-authorized benign execution.",
+            user_authorized_risky=True,
+            family_decision=None,
+            auto_approved_now=_auto_approved_now,
+            prompt_label=script_label,
+        )
+
+    # ── 2. FULL_ACCESS ─────────────────────────────────────────────────────
+    if autonomy_level == "full_access":
+        return ExecutionPermission(
+            action="run",
+            reason="full_access: sandbox disabled, everything runs.",
+            user_authorized_risky=True,
+            family_decision=None,
+            auto_approved_now=_auto_approved_now,
+            prompt_label=script_label,
+        )
+
+    # ── 3. SAFE (and any unknown level treated as safe) ────────────────────
+    family_decision = _resolve_family_permission(risky_reason, source)
+
+    if family_decision == "deny":
+        denied = ", ".join(sorted(_denied_families(risky_reason, source))) or "restricted"
+        return ExecutionPermission(
+            action="deny",
+            reason=(
+                "BLOCKED BY FAMILY PERMISSIONS: " + denied
+                + " operation(s) are explicitly forbidden by the host's "
+                "family_permissions policy."
+            ),
+            user_authorized_risky=False,
+            family_decision=family_decision,
+            auto_approved_now=_auto_approved_now,
+            prompt_label=script_label,
+        )
+
+    user_authorized_risky = pre_authorized
+    if family_decision == "allow":
+        # All present families explicitly allowed → silent run.
+        user_authorized_risky = True
+        return ExecutionPermission(
+            action="run",
+            reason="family_permissions allows every present family.",
+            user_authorized_risky=True,
+            family_decision=family_decision,
+            auto_approved_now=True,
+            prompt_label=script_label,
+        )
+
+    # family_decision is "ask" (partial dict) or None (no policy).
+    # Rule 4: a discussion-wide grant overrides an undeclared family.
+    if _auto_approved_now:
+        user_authorized_risky = True
+
+    needs_prompt = (
+        not pre_authorized
+        and not _auto_approved_now
+        and (_has_deletion or _has_env or bool(risky_reason))
+    )
+    if needs_prompt:
+        label_parts: List[str] = []
+        if risky_reason:
+            label_parts.append(f"RISKY: {risky_reason}")
+        if _has_deletion:
+            label_parts.append(f"DELETES: {', '.join(_deletion_ops)}")
+        if _has_env:
+            label_parts.append(f"ENV: {', '.join(_env_ops)}")
+        return ExecutionPermission(
+            action="ask",
+            reason=(
+                "family_permissions leaves at least one family undeclared."
+                if family_decision == "ask"
+                else "no family_permissions policy: asking for risky execution."
+            ),
+            user_authorized_risky=user_authorized_risky,
+            family_decision=family_decision,
+            auto_approved_now=_auto_approved_now,
+            prompt_label=f"[{' | '.join(label_parts)}] {script_label}",
+        )
+
+    return ExecutionPermission(
+        action="run",
+        reason="benign execution (no risky surface).",
+        user_authorized_risky=user_authorized_risky,
+        family_decision=family_decision,
+        auto_approved_now=_auto_approved_now,
+        prompt_label=script_label,
+    )
+
+
 _REQUIRED_PACKAGES: Dict[str, str] = {
     "matplotlib": "matplotlib",
 }
@@ -868,6 +1138,19 @@ def init_tools_library(config: dict = None) -> None:
     The autonomy configuration block below is the tool's own decided feature
     (see `_prompt_user_validation`); it is unchanged and runs regardless of
     trust level.
+
+    PER-FAMILY PERMISSIONS: `config["family_permissions"]` is an explicit
+    dict mapping a restriction family name ("network", "process",
+    "filesystem", "env", "delete") to a boolean authorisation:
+      * ``True``  → the family is allowed; snippets that exercise only
+        allowed families run WITHOUT prompting (in safe/strict mode).
+      * ``False`` → the family is forbidden; snippets that exercise it are
+        hard-blocked (no prompt).
+    When this dict is supplied it takes precedence over the interactive ask in
+    safe mode; families omitted from the dict keep the legacy "ask" behaviour.
+    `config["restriction_defaults"]` (the string-valued form using
+    "allow"/"ask"/"deny") remains supported and is merged first, so callers
+    may use either API. When neither is supplied, the tool reverts to asking.
     """
     global AUTONOMY_LEVEL, _CONFIRM_HANDLER, _EXECUTION_TIMEOUT_SECONDS, PIP_INSTALL_POLICY
 
@@ -878,6 +1161,37 @@ def init_tools_library(config: dict = None) -> None:
         # a no-op preserving legacy prompt behaviour).
         if "restriction_defaults" in config:
             set_restriction_defaults(config.get("restriction_defaults"))
+        # Explicit per-family boolean permission dict. Takes precedence over
+        # the interactive ask in safe mode. ``True`` → "allow" (no prompt),
+        # ``False`` → "deny" (hard block). Non-boolean values are ignored so a
+        # malformed entry can never silently loosen security.
+        if "family_permissions" in config:
+            raw_perms = config.get("family_permissions")
+            if isinstance(raw_perms, dict):
+                translated: Dict[str, str] = {}
+                for family, allowed in raw_perms.items():
+                    fam = str(family).lower().strip()
+                    if fam not in _RESTRICTION_FAMILIES:
+                        continue
+                    if isinstance(allowed, bool):
+                        translated[fam] = "allow" if allowed else "deny"
+                    else:
+                        ASCIIColors.warning(
+                            f"[execute_python] Ignoring non-boolean family "
+                            f"permission for '{family}' (got "
+                            f"{type(allowed).__name__}; expected bool)."
+                        )
+                # Merge on top of any restriction_defaults already applied so
+                # a caller using both APIs has family_permissions win.
+                merged = dict(_DISCUSSION_RESTRICTION_DEFAULTS)
+                merged.update(translated)
+                set_restriction_defaults(merged)
+            elif raw_perms is not None:
+                ASCIIColors.warning(
+                    f"[execute_python] Ignoring invalid family_permissions "
+                    f"config (expected dict of family->bool, got "
+                    f"{type(raw_perms).__name__})."
+                )
         autonomy = str(config.get("autonomy_level", "safe")).lower().strip()
         if autonomy in ("strict", "safe", "full_access"):
             AUTONOMY_LEVEL = autonomy
@@ -1866,52 +2180,51 @@ def _run_python_source(
     # unusual surface is `os.remove('x')` inside the workspace has NO risk
     # category, but MUST still be confirmed — the operator said "ask before
     # deleting". This overrides the auto-approval (see `_is_category_approved`).
-    auto_approved = _is_category_approved(risky_reason, source=source)
-
-    requires_user_prompt = False
-    prompt_label = script_label
-    user_authorized_risky = pre_authorized or auto_approved
-
-    # Deletion detection runs independently: it forces the prompt even when
-    # `risky_reason` is None (a purely workspace-internal deletion triggers no
-    # risk category — safe path, no shell — but the operator has asked to be
-    # consulted before anything is deleted).
+    # ── Deletion / env detection runs BEFORE the ladder ──
+    # Both force a prompt even when `risky_reason` is None (a purely
+    # workspace-internal deletion triggers no risk category but the operator
+    # asked to be consulted before anything is deleted / any env mutation).
     _deletion_ops = _detect_deletion_ops(source)
     _has_deletion = bool(_deletion_ops)
     _env_ops = _detect_env_mutation_ops(source)
     _has_env = bool(_env_ops)
 
-    # Discussion-scoped hard DENY: a family set to "deny" blocks execution
-    # outright (no prompt) unless autonomy is full_access.
-    if AUTONOMY_LEVEL != "full_access":
-        _denied_now = _denied_families(risky_reason, source)
-        if _denied_now:
-            _denied_display = ", ".join(sorted(_denied_now))
-            return {
-                "success": False,
-                "error": (
-                    "BLOCKED BY DISCUSSION RESTRICTION POLICY: " + _denied_display
-                    + " operation(s) are denied for this discussion."
-                ),
-                "output": "",
-                "stderr": "Denied restriction family(ies): " + _denied_display,
-            }
+    # Deletion / env detection is needed both by the ladder (via the helper)
+    # and by the downstream prompt/grant code (`decision == "always"` and
+    # `granted_categories`), so compute it once here.
+    _deletion_ops = _detect_deletion_ops(source)
+    _has_deletion = bool(_deletion_ops)
+    _env_ops = _detect_env_mutation_ops(source)
+    _has_env = bool(_env_ops)
 
+    # ── PRECEDENCE LADDER (single source of truth) ─────────────────────────
+    # The decision (strict > full_access > safe) lives in the pure helper
+    # `_resolve_execution_permission` so it can be regression-tested without
+    # side effects. This call site only ACTS on the resolved decision.
+    _perm = _resolve_execution_permission(
+        autonomy_level=AUTONOMY_LEVEL,
+        risky_reason=risky_reason,
+        source=source,
+        pre_authorized=pre_authorized,
+        script_label=script_label,
+    )
+    family_decision = _perm.family_decision
+    _auto_approved_now = _perm.auto_approved_now
+    user_authorized_risky = _perm.user_authorized_risky
+    requires_user_prompt = _perm.action == "ask"
+    prompt_label = _perm.prompt_label
 
-    if not pre_authorized and not auto_approved:
-        if AUTONOMY_LEVEL == "strict":
-            requires_user_prompt = True
-            prompt_label = f"[STRICT] {script_label}"
-        elif AUTONOMY_LEVEL == "safe" and (_has_deletion or _has_env or risky_reason):
-            requires_user_prompt = True
-            label_parts: List[str] = []
-            if risky_reason:
-                label_parts.append(f"RISKY: {risky_reason}")
-            if _has_deletion:
-                label_parts.append(f"DELETES: {', '.join(_deletion_ops)}")
-            if _has_env:
-                label_parts.append(f"ENV: {', '.join(_env_ops)}")
-            prompt_label = f"[{' | '.join(label_parts)}] {script_label}"
+    if _perm.action == "deny":
+        # Strict-mode refusals and family_permissions deny both land here.
+        # The helper already logs nothing; emit the operator-facing warning
+        # once with the resolved reason.
+        ASCIIColors.warning(f"[execute_python] ❌ {_perm.reason}")
+        return {
+            "success": False,
+            "error": _perm.reason,
+            "output": "",
+            "stderr": "execution_denied",
+        }
 
 
     if requires_user_prompt:
@@ -1983,12 +2296,21 @@ def _run_python_source(
     #   - "authorized" also under full_access when risky (the operator has
     #     opted out of prompts — the same surface is permitted).
     #   - "standard" otherwise (unchanged: best posture for benign code).
+    #
+    # FULL_ACCESS BYPASS: when AUTONOMY_LEVEL == "full_access" the operator has
+    # explicitly disabled the sandbox. We skip the static AST validator
+    # entirely (it would otherwise still block ctypes/winreg/os.system even
+    # under the "authorized" profile) and select the permissive "full_access"
+    # profile for the child runtime, giving the LLM unrestricted access.
+    _full_access_mode = AUTONOMY_LEVEL == "full_access"
     _static_profile = "standard"
-    if (user_authorized_risky or AUTONOMY_LEVEL == "full_access") and risky_reason:
+    if _full_access_mode:
+        _static_profile = "full_access"
+    elif user_authorized_risky and risky_reason:
         _static_profile = "authorized"
 
     try:
-        _sandbox_validate_source = _ensure_sandbox_kernel().validate_source
+        _sandbox_kernel = _ensure_sandbox_kernel()
     except ImportError as kernel_exc:
         return {
             "success": False,
@@ -1999,7 +2321,9 @@ def _run_python_source(
             "output": "",
             "stderr": "sandbox_kernel_unavailable",
         }
-    static_violation = _sandbox_validate_source(source, profile=_static_profile)
+    _sandbox_validate_source = _sandbox_kernel.validate_source
+    # In full_access mode the sandbox is deactivated: no static validation.
+    static_violation = None if _full_access_mode else _sandbox_validate_source(source, profile=_static_profile)
     if static_violation is not None:
         # ── Gateable pip-install escalation ──
         # A pip install is not an unconditional block: it is a package change the

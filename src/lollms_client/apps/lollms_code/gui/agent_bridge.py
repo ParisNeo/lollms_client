@@ -1252,7 +1252,36 @@ def make_gui_python_confirm_handler(event_queue: "queue.Queue[AgentEvent]", pref
         # runs on the GUI main thread with live ``prefs``, so it is always current.
         if getattr(prefs, "auto_approve_python", False):
             return "allow", ""
-        if str(getattr(prefs, "shell_autonomy_level", "safe")).lower().strip() == "full_access":
+
+        def _effective_autonomy() -> str:
+            """Live in-memory value, falling back to the freshly-persisted one.
+
+            The captured ``prefs`` instance can lag a mid-session settings
+            change (the Settings page mutates a possibly different instance).
+            Re-reading the persisted preferences guarantees the handler honors
+            what the operator actually saved, so Full Access never re-prompts.
+            Disk read is cheap and only happens on a genuine prompt path.
+            """
+            value = str(getattr(prefs, "shell_autonomy_level", "safe")).lower().strip()
+            if value == "full_access":
+                return value
+            try:
+                from gui_prefs import GuiPrefs as _GuiPrefs
+                persisted = _GuiPrefs.load()
+                persisted_value = str(
+                    getattr(persisted, "shell_autonomy_level", "safe")
+                ).lower().strip()
+                # Prefer the persisted "full_access" opt-out when the captured
+                # instance is stale; otherwise trust the live in-memory value.
+                if persisted_value == "full_access":
+                    return persisted_value
+                if getattr(persisted, "auto_approve_python", False):
+                    return "full_access"
+            except Exception:
+                pass
+            return value
+
+        if _effective_autonomy() == "full_access":
             return "allow", ""
 
         source = ""
