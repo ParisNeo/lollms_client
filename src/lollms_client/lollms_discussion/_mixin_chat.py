@@ -15487,6 +15487,10 @@ class ChatMixin:
                         _SOFT_FAIL_WARN_AT = 2
                         _SOFT_FAIL_HARD_LIMIT = 6
                         _soft_fail_warning = ""
+                        _is_tag_mode = event_mode in (
+                            EventMode.PROCESSING_TAG_MODE,
+                            EventMode.MIXED_MODE,
+                        )
                         if _fail_attempt >= _SOFT_FAIL_HARD_LIMIT:
                             ASCIIColors.error(
                                 f"[ChatMixin][native] The SAME failure from '{tool_name}' "

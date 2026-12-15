@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 15:36]
+
+- feat(lcp): add document editor toolset and update bindings
+
 ## [2026-12-15 13:45]
 
 - chore: update ttm docs and fix internal formatting references

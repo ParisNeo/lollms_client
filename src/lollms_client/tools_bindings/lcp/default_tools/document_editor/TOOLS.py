@@ -25,7 +25,46 @@ TOOL_LIBRARY_ICON = "📝"
 # requiring enable_office_files.
 TOOL_LIBRARY_FILE_TYPES = [".pdf", ".docx", ".docm", ".xlsx", ".xls", ".pptx"]
 
-_DEFAULT_COMMENTER = getpass.getuser()
+# Plain-text / source / structured-text extensions handled by the generic
+# text-editing path (see _edit_text_file). Binary office formats are handled
+# separately by the PDF/DOCX/PPTX branches below.
+_TEXT_FILE_EXTENSIONS = {
+    # plain text / docs
+    ".txt", ".text", ".md", ".markdown", ".rst", ".log", ".rtf", ".tex", ".adoc", ".org",
+    # data / config
+    ".json", ".jsonc", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".conf", ".env", ".properties", ".xml", ".csv", ".tsv", ".sql", ".lock",
+    # web
+    ".html", ".htm", ".xhtml", ".css", ".scss", ".sass", ".less", ".svg", ".vue", ".svelte",
+    # code
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py", ".pyi", ".ipynb", ".rb", ".php",
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle", ".go", ".rs", ".c", ".h",
+    ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cs", ".swift", ".m", ".mm", ".dart", ".lua",
+    ".pl", ".pm", ".r", ".jl", ".ex", ".exs", ".erl", ".hrl", ".clj", ".cljs", ".edn",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".awk", ".sed",
+    ".vim", ".dockerfile", ".makefile", ".mk", ".cmake", ".gitignore", ".gitattributes",
+    ".editorconfig", ".htaccess", ".nginx", ".proto", ".graphql", ".gql", ".sol", ".asm",
+    ".s", ".f", ".f90", ".f95", ".for", ".pas", ".d", ".zig", ".nim", ".cr", ".v",
+}
+# Filenames without extension that are still plain text.
+_TEXT_FILENAMES = {
+    "dockerfile", "makefile", "license", "licence", "readme", "changelog",
+    "authors", "contributing", ".gitignore", ".gitattributes", ".editorconfig",
+    ".env", ".htaccess", "procfile", "gemfile", "rakefile", "brewfile",
+}
+# Preferred decoding chain for text files (first that succeeds wins). The first
+# entry also handles BOMs; latin-1 is the final lossless fallback.
+_TEXT_ENCODINGS = ("utf-8-sig", "utf-16", "utf-8", "latin-1")
+
+# Fallback commenter/author identity resolved from the current OS user. Used as
+# the default for comment/annotation tools when the caller does not supply one.
+def _resolve_default_commenter() -> str:
+    try:
+        return getpass.getuser() or "Unknown"
+    except Exception:
+        return "Unknown"
+
+_DEFAULT_COMMENTER = _resolve_default_commenter()
 
 _LIGATURE_MAP = {
     '\ufb00': 'ff',
@@ -564,6 +603,111 @@ def _save_pdf_safely(doc, output_path: str) -> None:
         doc.close()
 
 
+def _read_text_file(input_path: str) -> Tuple[str, str]:
+    """Read a text file trying UTF-8 then common fallbacks. Returns (content, encoding)."""
+    encodings = ("utf-8", "utf-8-sig", "utf-16", "cp1252", "latin-1")
+    last_error: Optional[Exception] = None
+    for enc in encodings:
+        try:
+            with open(input_path, "r", encoding=enc, newline="") as f:
+                return f.read(), enc
+        except (UnicodeDecodeError, UnicodeError) as e:
+            last_error = e
+            continue
+    raise ValueError(
+        f"Could not decode '{input_path}' as text (tried {', '.join(encodings)}). "
+        f"It may be a binary file. Last error: {last_error}"
+    )
+
+
+def _edit_plain_text_file(
+    input_path: str,
+    output_path: str,
+    operation: str,
+    search_text: str,
+    replacement_text: str,
+    match_case: bool,
+    whole_word: bool,
+) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """
+    Edit any plain-text/source-code file in place.
+
+    Supports operations:
+      - "replace": replace every occurrence of search_text with replacement_text.
+      - "insert":  insert replacement_text immediately AFTER search_text (keeps search_text).
+      - "append":  append replacement_text at end of file (search_text ignored).
+      - "prepend": prepend replacement_text at start of file (search_text ignored).
+      - "delete":  remove every occurrence of search_text (replacement_text ignored).
+
+    Returns (match_count, None) on success, or (0, error_dict) on failure.
+    """
+    content, encoding = _read_text_file(input_path)
+
+    valid_ops = ("replace", "insert", "append", "prepend", "delete")
+    if operation not in valid_ops:
+        return 0, {
+            "success": False,
+            "error": (
+                f"Invalid operation '{operation}' for text file '{Path(input_path).name}'. "
+                f"Supported operations: {', '.join(valid_ops)}."
+            ),
+        }
+
+    # Whole-file operations don't need a search text.
+    if operation == "append":
+        if content and not content.endswith(("\n", "\r")):
+            content += "\n"
+        content += replacement_text
+        _write_text_file(output_path, content, encoding)
+        return 1, None
+
+    if operation == "prepend":
+        content = replacement_text + content
+        _write_text_file(output_path, content, encoding)
+        return 1, None
+
+    if not search_text:
+        return 0, {
+            "success": False,
+            "error": f"search_text is required for '{operation}' on text file '{Path(input_path).name}'."
+        }
+
+    # Build a regex honoring match_case / whole_word for counting and replacing.
+    pattern_body = re.escape(search_text)
+    if whole_word:
+        pattern_body = r"\b" + pattern_body + r"\b"
+    flags = 0 if match_case else re.IGNORECASE
+    try:
+        pattern = re.compile(pattern_body, flags)
+    except re.error as e:
+        return 0, {"success": False, "error": f"Invalid search pattern: {e}"}
+
+    if operation == "delete":
+        new_content, count = pattern.subn("", content)
+    elif operation == "insert":
+        new_content, count = pattern.subn(lambda m: m.group(0) + replacement_text, content)
+    else:  # replace
+        new_content, count = pattern.subn(lambda m: replacement_text, content)
+
+    if count == 0:
+        return 0, {
+            "success": False,
+            "error": f"Search text not found in '{Path(input_path).name}'."
+        }
+
+    _write_text_file(output_path, new_content, encoding)
+    return count, None
+
+
+def _write_text_file(output_path: str, content: str, encoding: str) -> None:
+    """Write text content back, re-creating parent dirs if needed."""
+    parent = Path(output_path).parent
+    if parent and not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding=encoding, newline="") as f:
+        f.write(content)
+
+
 def tool_edit_document_text(
     file_name: str,
     operation: str,
@@ -715,7 +859,26 @@ def tool_edit_document_text(
 
             prs.save(output_path)
         else:
-            return {"success": False, "error": f"Unsupported file extension: {file_ext}"}
+            # Generic plain-text / source-code handling for ANY non-office file.
+            # Map the document-editor vocabulary to the plain-text operations:
+            #   "update" -> "replace", "insert" -> "insert", "remove" -> "delete"
+            _text_operation = {
+                "update": "replace",
+                "insert": "insert",
+                "remove": "delete",
+            }.get(operation, operation)
+            total_matches, text_result = _edit_plain_text_file(
+                input_path=file_name,
+                output_path=output_path,
+                operation=_text_operation,
+                search_text=search_text,
+                replacement_text=replacement_text,
+                match_case=match_case,
+                whole_word=whole_word,
+            )
+            if isinstance(text_result, dict):
+                # Error dict returned directly
+                return text_result
 
         return {
             "success": True,

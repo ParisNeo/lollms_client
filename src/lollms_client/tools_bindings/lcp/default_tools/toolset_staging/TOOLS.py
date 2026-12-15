@@ -707,18 +707,6 @@ def tool_stage(
         A dict with success, name, folder, staged (full registry),
         and next_step — or an error dict on failure.
     """
-    # Self-heal: tolerate common alias spellings / structured payloads the
-    # model may emit instead of the canonical ``patches`` string. The body
-    # below treats a falsy value as "no blocks", so we only fill when empty.
-    if not patches:
-        for _alias in ("patch", "patches_text", "blocks", "edits",
-                       "content", "text", "diff", "patch_text"):
-            _val = kwargs.get(_alias)
-            if _val:
-                patches = _val
-                break
-    if isinstance(patches, (list, tuple)):
-        patches = "\n".join(str(_chunk) for _chunk in patches)
 
     workspace = _workspace_root(env)
     reg = load_registry(workspace)

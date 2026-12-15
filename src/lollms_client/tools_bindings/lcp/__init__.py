@@ -6,6 +6,7 @@ import uuid
 import importlib.util
 import ast
 import difflib
+import inspect
 import re
 import traceback
 from pathlib import Path
@@ -1928,14 +1929,26 @@ sub-attributes must be feature-checked for None.
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
             # Alias normalization: models frequently emit a payload under a
-            # near-miss key (e.g. "patch"/"edits"/"diff" instead of "patches").
-            # The signature-based filter below would silently DROP such a key,
+            # near-miss key (e.g. "patch"/"edits"/"diff" instead of "patches",
+            # or "cmd"/"shell_command"/"text" instead of "command"). The
+            # signature-based filter below would silently DROP such a key,
             # leaving the declared parameter unsupplied and crashing with a
-            # TypeError. Remap known aliases onto missing params before filtering.
+            # TypeError. Remap known aliases onto missing params BEFORE filtering.
+            _COMMON_SCALAR_ALIASES = (
+                "patch", "edits", "edit", "diff", "diffs", "blocks",
+                "replacements", "changes", "content", "text", "code",
+                "body", "patch_text", "patch_content", "search_replace",
+                "cmd", "command_line", "command_text", "shell_command",
+                "shell", "script", "input", "query", "value", "string",
+            )
             _PARAM_ALIASES = {
-                "patches": ("patch", "edits", "edit", "diff", "diffs", "blocks",
-                            "replacements", "changes", "content", "text", "code",
-                            "body", "patch_text", "patch_content", "search_replace"),
+                "patches": _COMMON_SCALAR_ALIASES,
+                "command": ("cmd", "command_line", "command_text",
+                            "shell_command", "shell", "script", "input",
+                            "text", "code", "query"),
+                "name": ("tool_name", "program", "binary", "exe",
+                         "executable", "target", "query", "cmd", "command"),
+                "path": ("file", "filepath", "file_path", "target", "filename"),
             }
             for _pname, _aliases in _PARAM_ALIASES.items():
                 if _pname in params:
@@ -2010,6 +2023,87 @@ sub-attributes must be feature-checked for None.
                     tool_module.set_confirm_handler(_scoped_confirm)
                 except Exception:
                     pass
+
+            # ── REQUIRED-PARAMETER SAFETY NET ──
+            # The model may emit malformed payloads (wrong key names, missing
+            # fields). ``clean_params`` only keeps keys that match the signature,
+            # so a required parameter with no matching key would make
+            # ``execute_function(**clean_params)`` raise a raw TypeError
+            # (e.g. "missing 1 required positional argument: 'command'").
+            #
+            # We CANNOT simply fill missing required params with ``None``: tools
+            # immediately operate on scalars (e.g. ``command.strip()``), so a
+            # ``None`` value crashes the tool with an AttributeError instead.
+            # The correct behavior is to FAIL FAST with a clean, actionable error
+            # telling the model exactly which parameters it omitted, so the model
+            # can retry with a well-formed payload.
+            #
+            # Host-injected params (``env``, ``discussion_instance`` ...) are
+            # always legitimately fillable with ``None`` because tools accept
+            # them as optional context, never as scalars to operate on.
+            _HOST_INJECTED = {
+                "env", "tool_context", "lollms_client_instance",
+                "user_interaction_handler", "discussion_instance",
+            }
+            _missing_required = []
+            for _pname, _pparam in sig.parameters.items():
+                if _pname in clean_params:
+                    continue
+                if _pparam.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                if _pparam.default is not inspect.Parameter.empty:
+                    continue
+                if _pname in _HOST_INJECTED:
+                    # Context params only: fill with None, they are optional.
+                    clean_params[_pname] = None
+                else:
+                    # Model-supplied scalar param the model failed to emit.
+                    _missing_required.append(_pname)
+
+            # ── GREEDY POSITIONAL FALLBACK ──
+            # If exactly ONE required scalar param is missing, try to salvage a
+            # lone unrecognized string value from the raw payload (e.g. the model
+            # emitted {"value": "dir"} or {"cmd_text": "dir"} and none of our
+            # known aliases matched). Binding it is far better than a 400-loop.
+            if len(_missing_required) == 1:
+                _target = _missing_required[0]
+                _consumed = set(clean_params.keys()) | _HOST_INJECTED
+                _candidates = [
+                    (k, v) for k, v in params.items()
+                    if k not in _consumed
+                    and k not in sig.parameters
+                    and k not in ("env", "tool_context", "lollms_client_instance",
+                                  "user_interaction_handler", "discussion_instance")
+                    and isinstance(v, str) and v.strip()
+                ]
+                if len(_candidates) == 1:
+                    _src_key, _src_val = _candidates[0]
+                    clean_params[_target] = _src_val
+                    _missing_required = []
+                    ASCIIColors.warning(
+                        f"[LCP execute_tool] Greedy-bound lone payload key "
+                        f"'{_src_key}' -> required param '{_target}' for tool '{tool_name}'."
+                    )
+
+            if _missing_required:
+                _declared = ", ".join(
+                    f"{n}: {getattr(sig.parameters[n].annotation, '__name__', sig.parameters[n].annotation)}"
+                    for n in _missing_required
+                )
+                _emitted = ", ".join(sorted(clean_params.keys())) or "<none>"
+                _msg = (
+                    f"Tool '{tool_name}' was called without required parameter(s): "
+                    f"{_declared}. You supplied: {_emitted}. "
+                    f"Re-issue the call with ALL required parameters populated."
+                )
+                ASCIIColors.warning(f"[LCP execute_tool] ⚠️ {_msg}")
+                return {
+                    "output": {"success": False, "error": _msg},
+                    "error": _msg,
+                    "success": False,
+                    "status_code": 400,
+                }
+
 
             try:
                 result = execute_function(**clean_params)
