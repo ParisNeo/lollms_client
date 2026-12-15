@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 12:52]
+
+- refactor: rename local variable `_vh_content` to `_vh_entry_content`
+
 ## [2026-12-15 12:29]
 
 - fix: ensure robust handling of dict-based virtual history entries and increase runaway repeat limit

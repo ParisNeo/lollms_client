@@ -12799,12 +12799,12 @@ class ChatMixin:
                     _last_vh_is_mimicry_correction = False
                     try:
                         for _vh_entry in virtual_history[-3:]:
-                            _vh_content = (
+                            _vh_entry_content = (
                                 _vh_entry.get("content")
                                 if isinstance(_vh_entry, dict)
                                 else getattr(_vh_entry, "content", None)
                             )
-                            if _vh_content and "SYSTEM MARKER MIMICRY DETECTED" in str(_vh_content):
+                            if _vh_entry_content and "SYSTEM MARKER MIMICRY DETECTED" in str(_vh_entry_content):
                                 _last_vh_is_mimicry_correction = True
                                 break
                     except Exception:
