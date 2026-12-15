@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 05:30]
+
+- fix: improve regex pattern to match closing tags for done and end elements
+
 ## [2026-12-15 05:03]
 
 - chore(release): bump version to 1.23.5

@@ -36,7 +36,7 @@ def _scrub_functional_tags_from_report(text: str) -> str:
         return ""
     cleaned = _FUNCTIONAL_TAG_BLOCK_RE.sub("", text)
     cleaned = _FUNCTIONAL_TAG_VOID_RE.sub("", cleaned)
-    cleaned = re.sub(r'<\s*(?:done|end)\s*/?>', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'</?\s*(?:done|end)\s*/?>', '', cleaned, flags=re.IGNORECASE)
     return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
 

@@ -12056,7 +12056,7 @@ JSON:"""
 
             # ── 🛑 TERTIARY <done/> / <end/> FALLBACK ──
             raw_round_text = ss.get_clean_text()
-            done_pattern = re.compile(r'(?i)<(?:done|end)\s*/?>')
+            done_pattern = re.compile(r'(?i)</?\s*(?:done|end)\s*/?>')
             done_match = done_pattern.search(raw_round_text)
             if done_match:
                 final_response = done_pattern.sub('', raw_round_text).strip()
