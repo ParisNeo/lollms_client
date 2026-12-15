@@ -549,6 +549,32 @@ def _balance_processing_blocks(text: str) -> str:
     closer = "\n<!-- status:success -->\n</processing>\n"
     return text.rstrip() + closer * missing
 
+
+def _vh_sender_type(vh, default: str = "") -> str:
+    """Return the sender type of a virtual-history entry.
+
+    virtual_history normally holds LollmsMessage objects with a
+    ``sender_type`` attribute, but context compression can splice in plain
+    dict markers like ``{"role": "system", "content": "[context-compressed]..."}``.
+    This helper resolves either representation without raising AttributeError.
+    """
+    if isinstance(vh, dict):
+        return vh.get("role") or vh.get("sender_type") or default
+    return getattr(vh, "sender_type", default)
+
+
+def _vh_content(vh) -> str:
+    """Return the text content of a virtual-history entry.
+
+    Companion to :func:`_vh_sender_type`; handles both ``LollmsMessage``
+    objects (``content`` attribute) and plain dict markers spliced in by
+    context compression (``content`` key), never raising on either form.
+    """
+    if isinstance(vh, dict):
+        return vh.get("content") or ""
+    return getattr(vh, "content", "") or ""
+
+
 _BINARY_BLOB_KEYS = {
     "plot_b64", "image_b64", "audio_b64", "video_b64", "file_b64",
     "screenshot_b64", "pdf_b64", "thumbnail_b64", "base64",
@@ -6975,19 +7001,28 @@ def _prune_virtual_history_in_place(virtual_history, *, keep_recent: int = 8) ->
     # Preserve a leading system prompt when present, and keep the recent tail.
     head_offset = 0
     tail_guard = 0
-    if virtual_history and isinstance(virtual_history[0], dict) and virtual_history[0].get("role") == "system":
+    _first = virtual_history[0] if virtual_history else None
+    _first_is_system = (
+        (isinstance(_first, dict) and _first.get("role") == "system")
+        or (getattr(_first, "sender_type", None) == "system")
+    )
+    if _first_is_system:
         head_offset = 1
         dropped -= 1
         if dropped <= 0:
             return 0
     kept_tail = virtual_history[total - keep_recent:]
-    marker = {
-        "role": "system",
-        "content": (
+    # Build the compaction marker as a SimpleNamespace (not a bare dict) so it is
+    # homogeneous with every other virtual_history entry, all of which expose
+    # ``sender_type`` / ``content``. A raw dict here crashed downstream
+    # consumers such as _split_rounds (vh.sender_type -> AttributeError).
+    marker = SimpleNamespace(
+        sender_type="system",
+        content=(
             f"[context-compressed] {dropped} earlier message(s) were pruned "
             f"to fit the model window; {keep_recent} most recent turns retained."
         ),
-    }
+    )
     if head_offset:
         new_list = virtual_history[:1] + [marker] + kept_tail
     else:
@@ -9639,7 +9674,7 @@ class ChatMixin:
         current: List[Any] = []
         for vh in virtual_history:
             current.append(vh)
-            if vh.sender_type == "user":
+            if _vh_sender_type(vh) == "user":
                 rounds.append(current)
                 current = []
         if current:
@@ -12792,7 +12827,10 @@ class ChatMixin:
                         }
 
                         history_dicts = [
-                            {"role": vh.sender_type, "content": getattr(vh, "content", "")}
+                            {
+                                "role": _vh_sender_type(vh),
+                                "content": vh.get("content", "") if isinstance(vh, dict) else getattr(vh, "content", ""),
+                            }
                             for vh in virtual_history
                         ]
 
@@ -14701,7 +14739,9 @@ class ChatMixin:
                         # blocked attempt, and set a synthetic turn-status so
                         # the UI shows the turn ended on a loop break rather
                         # than a silent max-rounds exit.
-                        _RUNAWAY_REPEAT_LIMIT = 3
+                        # Allow up to 4 retries after the first blocked identical
+                        # call; hard-stop only on the 5th blocked attempt.
+                        _RUNAWAY_REPEAT_LIMIT = 5
                         if _repeat_attempt >= _RUNAWAY_REPEAT_LIMIT:
                             ASCIIColors.error(
                                 f"[ChatMixin] Runaway repetition: '{tool_name}' blocked "
@@ -14771,9 +14811,18 @@ class ChatMixin:
                                 "build log (e.g. the .log file) to locate the exact offending line.\n"
                                 "3. **STOP AND REPORT**: if you cannot fix it, write your final answer to the user "
                                 "describing the error, what you tried, and the suggested fix, then emit `<done/>`.\n"
-                                "Never repeat a failed action verbatim."
+                                "Never repeat a failed action verbatim.\n\n"
+                                f"🔁 This was blocked attempt {_repeat_attempt}/{_RUNAWAY_REPEAT_LIMIT - 1}. "
+                                "You still have retries — each retry shakes the sampling temperature, but you "
+                                "MUST change the parameters or the approach to get a different result."
                             )
                         ))
+                        # Arm the temperature-shake for the retry: the round-loop
+                        # consumer (see _native_shake_pending handler) forces
+                        # noncompliance_streak up so the temperature bump + repetition
+                        # prune engage on the next attempt, nudging the model off the
+                        # exact-repeat fixed point instead of aborting immediately.
+                        _native_shake_pending[0] = True
                         _persist_round_state()
                         continue
 
@@ -16112,13 +16161,13 @@ class ChatMixin:
         else:
             # ── 🧠 DUAL-COPY PERSISTENCE PROTOCOL ──
             has_virtual_history = len(virtual_history) > 0 and (
-                any(vh.sender_type == "user" and "<tool_result" in (vh.content or "") for vh in virtual_history)
-                or any(vh.sender_type == "assistant" and "<tool" in (vh.content or "") for vh in virtual_history)
-                or any("SYSTEM MARKER MIMICRY DETECTED" in (vh.content or "") for vh in virtual_history)
+                any(_vh_sender_type(vh) == "user" and "<tool_result" in _vh_content(vh) for vh in virtual_history)
+                or any(_vh_sender_type(vh) == "assistant" and "<tool" in _vh_content(vh) for vh in virtual_history)
+                or any("SYSTEM MARKER MIMICRY DETECTED" in _vh_content(vh) for vh in virtual_history)
             )
             failed_tools_pending_fix = any(
-                vh.sender_type == "user"
-                and "SELF-CORRECTION MANDATE" in (vh.content or "")
+                _vh_sender_type(vh) == "user"
+                and "SELF-CORRECTION MANDATE" in _vh_content(vh)
                 for vh in virtual_history
             )
 
@@ -16133,7 +16182,7 @@ class ChatMixin:
 
             if has_virtual_history:
                 ai_msg.metadata["virtual_history"] = [
-                    {"sender_type": vh.sender_type, "content": vh.content}
+                    {"sender_type": _vh_sender_type(vh), "content": _vh_content(vh)}
                     for vh in virtual_history
                 ]
 

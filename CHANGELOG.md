@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 12:29]
+
+- fix: ensure robust handling of dict-based virtual history entries and increase runaway repeat limit
+
 ## [2026-12-15 11:16]
 
 - fix: balance processing blocks and reset identical call breaker on empty args
