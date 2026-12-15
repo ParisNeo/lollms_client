@@ -195,7 +195,7 @@ _ARTEFACT_TYPE_MESSAGES = {
 #: `</processing>`. Used to sanitise the persisted assistant message so history
 #: never carries the broken fragment.
 _DANGLING_ARTEFACT_CLOSE = re.compile(
-    r"</\s*artef?act\b[^>]*>?",
+    r"</\s*art(?:i|e)fact\b[^>]*>?",
     re.IGNORECASE,
 )
 
@@ -522,6 +522,32 @@ def _hash_workspace_file_refs(discussion, params: dict[str, Any]) -> dict[str, s
         if found:
             hashes[key] = ",".join(found)
     return hashes
+
+# Matches a non-self-closing <processing ...> opener. Self-closing
+# (<processing .../>) tags have no body and therefore need no close.
+_PROCESSING_OPEN_RE = re.compile(r"<processing\b(?![^>]*?/>)[^>]*>", re.IGNORECASE)
+
+
+def _balance_processing_blocks(text: str) -> str:
+    """Guarantee every ``<processing ...>`` block has a matching ``</processing>``.
+
+    Models occasionally emit a ``<processing>`` opener (e.g. a tool-execution
+    block left at ``<!-- status:running -->``) and then continue writing the
+    final answer WITHOUT ever closing it. Clients then render the block as
+    perpetually "RUNNING". For each unbalanced opener this appends a canonical
+    success-status close so no block is ever left dangling.
+
+    Pure function: returns ``text`` unchanged when already balanced.
+    """
+    if not text or "<processing" not in text.lower():
+        return text
+    opens = len(_PROCESSING_OPEN_RE.findall(text))
+    closes = text.lower().count("</processing>")
+    missing = opens - closes
+    if missing <= 0:
+        return text
+    closer = "\n<!-- status:success -->\n</processing>\n"
+    return text.rstrip() + closer * missing
 
 _BINARY_BLOB_KEYS = {
     "plot_b64", "image_b64", "audio_b64", "video_b64", "file_b64",
@@ -6972,6 +6998,34 @@ def _prune_virtual_history_in_place(virtual_history, *, keep_recent: int = 8) ->
 
 # ── ChatMixin Implementation ────────────────────────────────────────────────
 
+_PROCESSING_OPEN_RE = re.compile(r"<processing\b(?![^>]*?/>)[^>]*>", re.IGNORECASE)
+
+
+def _balance_processing_blocks(text: str) -> str:
+    """Guarantee every ``<processing …>`` block opened in ``text`` is closed.
+
+    A model may emit a ``<processing>`` tool/artifact block (left at
+    ``<!-- status:running -->``) and then keep writing its final answer WITHOUT
+    ever emitting ``</processing>``. Clients then render a perpetual RUNNING
+    spinner because the block never closes. This pure helper appends a
+    canonical closing block (``<!-- status:success -->\\n</processing>``) for
+    each unbalanced, non-self-closing opener so no message is ever persisted
+    with a dangling processing tag.
+
+    Self-closing ``<processing …/>`` openers are exempt (they never need a
+    closer). Text with no ``<processing`` substring is returned unchanged.
+    """
+    if not text or "<processing" not in text.lower():
+        return text
+    openers = len(_PROCESSING_OPEN_RE.findall(text))
+    closers = text.lower().count("</processing>")
+    missing = openers - closers
+    if missing <= 0:
+        return text
+    closer = "\n<!-- status:success -->\n</processing>\n"
+    return text.rstrip() + closer * missing
+
+
 class ChatMixin:
     """ChatMixin: orchestrates RAG, tiered memory, delegation, and alternating tool rounds."""
 
@@ -12291,6 +12345,21 @@ class ChatMixin:
                         f"[ChatMixin][native] Empty-arguments call to '{tool_name}' "
                         f"blocked; missing required: {_missing_required}."
                     )
+                    # ── 🔁 RESET THE IDENTICAL-CALL BREAKER ──
+                    # The identical-call breaker above keys on the params the
+                    # model ACTUALLY emitted (not the tool's real schema). A
+                    # model that keeps re-emitting the same malformed payload
+                    # (e.g. `{"parameter": ...}` instead of the required
+                    # `file_path`) produces the SAME canonical key on every
+                    # retry, so the breaker's counter would climb 1→2→3 and
+                    # hard-terminate the turn with `return {"tool_results": []}`
+                    # — silently, with NO `</done>` — even though THIS guard is
+                    # actively healing the call. Clearing the breaker on every
+                    # empty-args interception lets the model's corrected retry
+                    # start from a clean slate instead of being killed by the
+                    # very self-heal path that is trying to save it.
+                    _native_repeat_counts.clear()
+                    _native_repeat_last_key[0] = None
                     if _is_tag_mode:
                         _empty_block = (
                             f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
@@ -16067,6 +16136,13 @@ class ChatMixin:
                     {"sender_type": vh.sender_type, "content": vh.content}
                     for vh in virtual_history
                 ]
+
+        # ── 🔒 GUARANTEE PROCESSING BLOCKS ARE CLOSED ──
+        # A model may open a <processing> tool/artifact block and never emit
+        # </processing>, leaving clients rendering a perpetual RUNNING spinner.
+        # Balance the tags before the final content is cleaned/persisted.
+        if hasattr(ai_msg, "content"):
+            ai_msg.content = _balance_processing_blocks(ai_msg.content)
 
         if remove_thinking_blocks:
             ai_msg.content = self.lollmsClient.remove_thinking_blocks(ai_msg.content)
