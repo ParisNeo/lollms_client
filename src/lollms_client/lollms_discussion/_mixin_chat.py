@@ -1925,11 +1925,11 @@ class _StreamState:
         # Detect <done/>, <done>, <end/>, <end>, </end> at the start of a line to signal explicit termination.
         # We strip it from the buffer so it never leaks into the UI or database.
         if not self._is_accumulating_tool and not self.artefact_tracker.is_inside_artefact and not self._is_accumulating_secondary and not self._in_code_fence:
-            done_match = re.search(r'(?m)^\s*</?(?:done|end)\s*/?>', self._pending_buffer, re.IGNORECASE)
+            done_match = re.search(r'</*\s*(?:done|end)\s*/+>', self._pending_buffer, re.IGNORECASE)
             if done_match:
                 _dbg("[StreamState] Termination tag (<done/> or <end/>) detected. Halting generation.")
                 self._done_detected = True
-                self._pending_buffer = re.sub(r'(?m)^\s*</?(?:done|end)\s*/?>', '', self._pending_buffer, flags=re.IGNORECASE)
+                self._pending_buffer = re.sub(r'</*\s*(?:done|end)\s*/+>', '', self._pending_buffer, flags=re.IGNORECASE)
                 return False
 
         # ── 🛑 ANTI-MIMICRY: Prevent LLM from generating <processing> blocks ──
@@ -6683,11 +6683,12 @@ class _StreamState:
         # After all buffers are flushed, scan the ENTIRE accumulated content
         # for any termination tag that was missed, strip it, and set the flag.
         if not self._done_detected:
-            done_pattern = re.compile(r'(?i)</?(?:done|end)\s*/?>')
+            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/+>')
             if done_pattern.search(self.ai_message.content):
                 _dbg("[StreamState] Post-stream sweep detected missed <done/> or <end/> tag. Setting termination flag.")
                 self._done_detected = True
                 self.ai_message.content = done_pattern.sub('', self.ai_message.content).strip()
+
 
         if self._action_dispatched:
             self._pending_buffer = ""
@@ -6696,7 +6697,7 @@ class _StreamState:
         if self._pending_buffer and not self.artefact_tracker.is_inside_artefact \
                 and not self._is_accumulating_tool and not self._is_accumulating_secondary:
             if not self._done_detected:
-                pending_done_re = re.compile(r'(?i)</?(?:done|end)\s*/?>')
+                pending_done_re = re.compile(r'(?i)</*\s*(?:done|end)\s*/+>')
                 if pending_done_re.search(self._pending_buffer):
                     _dbg("[StreamState] Post-flush sweep detected <done/> in pending buffer. Setting termination flag.")
                     self._done_detected = True

@@ -10546,7 +10546,7 @@ JSON:"""
                 break
 
             if ss.was_done_detected():
-                final_response = re.sub(r'(?i)</?(?:done|end)\s*/?>', '', ss.get_clean_text()).strip()
+                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
                 final_response = _collapse_stream_repetition(final_response, final=True)
 
                 if ss.completed_actions:
@@ -11138,7 +11138,7 @@ JSON:"""
                         )
                         continue
 
-                    final_response = re.sub(r'(?i)</?(?:done|end)\s*/?>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                         try:
                             streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_END, {
@@ -12056,7 +12056,7 @@ JSON:"""
 
             # ── 🛑 TERTIARY <done/> / <end/> FALLBACK ──
             raw_round_text = ss.get_clean_text()
-            done_pattern = re.compile(r'(?i)</?\s*(?:done|end)\s*/?>')
+            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/+>')
             done_match = done_pattern.search(raw_round_text)
             if done_match:
                 final_response = done_pattern.sub('', raw_round_text).strip()
@@ -12190,7 +12190,7 @@ JSON:"""
 
                 if consecutive_stall_count >= 4:
                     ASCIIColors.error(f"[{self.name}] Breaking after {consecutive_stall_count} consecutive repetition+stall cycle(s). Repetitive text detected.")
-                    final_response = re.sub(r'(?i)<done\s*/?>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</?\s*done\s*/?>', '', ss.get_clean_text()).strip()
                     if not final_response:
                         final_response = "[Task terminated: The agent produced repetitive text due to a tool failure or sandbox restriction. The last tool call may have been blocked.]"
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
@@ -12248,7 +12248,7 @@ JSON:"""
 
                 if consecutive_stall_count >= 4:
                     ASCIIColors.warning(f"[{self.name}] Terminating after {consecutive_stall_count} consecutive stalls. The LLM is stuck in preamble mode.")
-                    final_response = re.sub(r'(?i)<done\s*/?>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</?\s*done\s*/?>', '', ss.get_clean_text()).strip()
                     if not final_response:
                         final_response = "[Task terminated: The agent stalled repeatedly without producing actionable output.]"
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
@@ -12358,7 +12358,7 @@ JSON:"""
                         f"'intent without execution' stalls following a successful mutation. "
                         f"The LLM is trapped in a prose-only loop."
                     )
-                    final_response = re.sub(r'(?i)<done\s*/?>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</?\s*done\s*/?>', '', ss.get_clean_text()).strip()
                     if not final_response:
                         final_response = (
                             "[Task terminated: The agent mutated files successfully but then "
@@ -12511,7 +12511,7 @@ JSON:"""
                     and not ss.tool_trigger
                     and stripped_round_text
                 ):
-                    final_response = re.sub(r'(?i)</?(?:done|end)\s*/?>', '', stripped_round_text).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', stripped_round_text).strip()
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                         try:
                             streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_END, {
@@ -12530,7 +12530,7 @@ JSON:"""
                 object.__setattr__(self, '_consecutive_stall_count', consecutive_stall_count)
                 if consecutive_stall_count >= 5:
                     ASCIIColors.warning(f"[{self.name}] Terminating after {consecutive_stall_count} consecutive rounds without <done/> or <end/>.")
-                    final_response = re.sub(r'(?i)</?(?:done|end)\s*/?>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
                     break
 
                 ASCIIColors.warning(f"[{self.name}] No <done/> or <end/> detected (Round {round_count}, streak {consecutive_stall_count}/5). Enforcing continuation.")
@@ -12558,7 +12558,7 @@ JSON:"""
                 continue
 
             if not final_response:
-                final_response = re.sub(r'(?i)</?(?:done|end)\s*/?>', '', ss.get_clean_text()).strip()
+                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
 
             if getattr(self, 'debug_mode', False):
                 ASCIIColors.info(f"[{self.name}] 🐛 === ROUND {round_count} END: Clean exit with <done/> or <end/> ===")
@@ -12573,7 +12573,7 @@ JSON:"""
             break
 
         if not final_response and ss:
-            final_response = re.sub(r'(?i)<done\s*/?>', '', ss.get_clean_text()).strip()
+            final_response = re.sub(r'(?i)</?\s*done\s*/?>', '', ss.get_clean_text()).strip()
 
         if ss.completed_actions and not was_cancelled:
             ASCIIColors.warning(f"[{self.name}] ⚠️ Generation ended with {len(ss.completed_actions)} unexecuted buffered action(s). Flushing now.")

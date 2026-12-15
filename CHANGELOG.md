@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 13:45]
+
+- chore: update ttm docs and fix internal formatting references
+
 ## [2026-12-15 12:52]
 
 - refactor: rename local variable `_vh_content` to `_vh_entry_content`

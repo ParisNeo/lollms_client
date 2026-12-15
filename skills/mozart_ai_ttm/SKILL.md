@@ -147,7 +147,7 @@ client.ttm.get_me()
 
 ## Deep References
 - `docs/MOZART_AI_TTM_BINDING.md` — full narrative guide.
-- `examples_perso/mozart_ai_music_demo.py` — runnable example (explicit client setup).
-- `examples_perso/mozart_ai_global_env_demo.py` — interactive example loaded from the global lollms config.
+- `docs/ttm_example.py` — runnable example (works with any binding, including `mozart_ai`).
+- `docs/ttm_bindings.md` — full TTM binding reference and backend catalogue.
 - `src/lollms_client/ttm_bindings/mozart_ai/description.yaml` — metadata.
 - `skills/lollms_media_and_speech/SKILL.md` — the broader modality map.

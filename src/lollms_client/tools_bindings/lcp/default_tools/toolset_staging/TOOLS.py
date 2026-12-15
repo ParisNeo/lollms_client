@@ -707,6 +707,19 @@ def tool_stage(
         A dict with success, name, folder, staged (full registry),
         and next_step — or an error dict on failure.
     """
+    # Self-heal: tolerate common alias spellings / structured payloads the
+    # model may emit instead of the canonical ``patches`` string. The body
+    # below treats a falsy value as "no blocks", so we only fill when empty.
+    if not patches:
+        for _alias in ("patch", "patches_text", "blocks", "edits",
+                       "content", "text", "diff", "patch_text"):
+            _val = kwargs.get(_alias)
+            if _val:
+                patches = _val
+                break
+    if isinstance(patches, (list, tuple)):
+        patches = "\n".join(str(_chunk) for _chunk in patches)
+
     workspace = _workspace_root(env)
     reg = load_registry(workspace)
 
@@ -830,9 +843,56 @@ def tool_stage_unstage(
     }
 
 
+def _coerce_patches(
+    patches: Optional[Any],
+    kwargs: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Normalise a model-supplied ``patches`` payload into Aider block text.
+
+    Models route the same intent through several shapes: a plain string, a
+    list of block strings, a list of ``{search, replace}`` (or ``{patch}``)
+    dicts, or the block under an alias key (``patch`` / ``patch_text`` /
+    ``blocks`` / ``content``). Any of these is flattened here so the Aider
+    parser downstream always receives one canonical string.
+    """
+    if patches is None and kwargs:
+        for alias in ("patch", "patch_text", "patches", "blocks", "content", "text"):
+            if alias in kwargs:
+                patches = kwargs.get(alias)
+                break
+
+    def _one(item: Any) -> str:
+        if isinstance(item, str):
+            return item
+        if isinstance(item, dict):
+            for key in ("patches", "patch", "patch_text", "content", "text", "block"):
+                if isinstance(item.get(key), str):
+                    return item[key]
+            search = item.get("search")
+            replace = item.get("replace")
+            if search is not None and replace is not None:
+                return (
+                    "<<<<<<< SEARCH\n"
+                    f"{str(search).rstrip()}\n"
+                    "=======\n"
+                    f"{str(replace).rstrip()}\n"
+                    ">>>>>>> REPLACE"
+                )
+        return ""
+
+    if isinstance(patches, str):
+        return patches
+    if isinstance(patches, (list, tuple)):
+        return "\n\n".join(p for p in (_one(x) for x in patches) if p.strip())
+    if isinstance(patches, dict):
+        return _one(patches)
+    return ""
+
+
 def tool_stage_patch(
-    patches: str,
+    patches: Optional[str] = None,
     env: Optional[Any] = None,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Apply one or more Aider SEARCH/REPLACE blocks to the staged toolset.
 
@@ -857,6 +917,7 @@ def tool_stage_patch(
         A dict with success, blocks_applied, name, tools, reloaded — or an
         error dict (nothing is written when this returns an error).
     """
+    patches = _coerce_patches(patches, kwargs)
     workspace = _workspace_root(env)
     reg = load_registry(workspace)
     if not reg["staged"]:

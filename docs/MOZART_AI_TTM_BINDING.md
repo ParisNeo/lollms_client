@@ -210,7 +210,7 @@ print(profile)   # 200 + account payload == key works
 ## 10. See also
 
 - `skills/mozart_ai_ttm/SKILL.md` — compact agent-facing reference.
-- `examples_perso/mozart_ai_music_demo.py` — runnable end-to-end example (explicit client setup).
-- `examples_perso/mozart_ai_global_env_demo.py` — loads the client from the global lollms config, prompts you for a song, and saves it.
+- `docs/ttm_example.py` — runnable end-to-end TTM example (works with any binding, including `mozart_ai`).
+- `docs/ttm_bindings.md` — full TTM binding reference and backend catalogue., and saves it.
 - `src/lollms_client/ttm_bindings/mozart_ai/description.yaml` — machine-readable metadata.
 - `docs/phenix_docs/TTM_MUSIC_AND_SONGS.md` — local Diffusers TTM bindings.

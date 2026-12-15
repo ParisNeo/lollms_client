@@ -1926,6 +1926,32 @@ sub-attributes must be feature-checked for None.
             import inspect
             sig = inspect.signature(execute_function)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+            # Alias normalization: models frequently emit a payload under a
+            # near-miss key (e.g. "patch"/"edits"/"diff" instead of "patches").
+            # The signature-based filter below would silently DROP such a key,
+            # leaving the declared parameter unsupplied and crashing with a
+            # TypeError. Remap known aliases onto missing params before filtering.
+            _PARAM_ALIASES = {
+                "patches": ("patch", "edits", "edit", "diff", "diffs", "blocks",
+                            "replacements", "changes", "content", "text", "code",
+                            "body", "patch_text", "patch_content", "search_replace"),
+            }
+            for _pname, _aliases in _PARAM_ALIASES.items():
+                if _pname in params:
+                    continue
+                if _pname not in sig.parameters:
+                    continue
+                for _alias in _aliases:
+                    _av = params.get(_alias)
+                    if isinstance(_av, str) and _av.strip():
+                        params = dict(params)
+                        params[_pname] = _av
+                        ASCIIColors.warning(
+                            f"[LCP execute_tool] Remapped parameter alias '{_alias}' -> '{_pname}' for tool '{tool_name}'."
+                        )
+                        break
+
             clean_params = {}
             for k, v in params.items():
                 if k in sig.parameters or has_var_kw:
