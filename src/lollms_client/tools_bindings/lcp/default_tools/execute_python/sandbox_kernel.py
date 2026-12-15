@@ -118,16 +118,31 @@ def _recover_true_builtin(name: str) -> Any:
     """
     sentinel_attr = f"__lollms_true_{name}__"
     candidate = getattr(builtins, sentinel_attr, None)
-    if not _is_block_stub(candidate):
+    # CRITICAL: `_is_block_stub(None)` is False, so a bare `not _is_block_stub(...)`
+    # check would return None as if it were genuine. Guard explicitly on None.
+    if candidate is not None and not _is_block_stub(candidate):
         return candidate
     # Sentinel is itself corrupted (module was first imported under a live
     # sandbox without the sentinel yet set). Try to reach the real builtin.
     holder_dict = builtins.__dict__
     dict_candidate = holder_dict.get(name)
-    if not _is_block_stub(dict_candidate):
+    if dict_candidate is not None and not _is_block_stub(dict_candidate):
         return dict_candidate
-    # Nothing genuine available — re-raise so callers see a clear failure
-    # rather than silently calling the block stub.
+    # Last-resort recovery from the frozen import bootstrap. When this module is
+    # imported for the VERY FIRST time inside a live sandbox (the multiprocessing
+    # `spawn` child re-import path), the sentinel was never written and
+    # `builtins.__dict__[name]` is the block stub — the frozen bootstrap still
+    # holds the genuine `compile`/`exec`/`eval` targets.
+    try:
+        import _frozen_importlib  # noqa: F401 (ensures the builtins module is fully loaded)
+        frozen_builtins = __import__("builtins", fromlist=[name])
+        frozen_candidate = getattr(frozen_builtins, name, None)
+        if frozen_candidate is not None and not _is_block_stub(frozen_candidate):
+            return frozen_candidate
+    except Exception:
+        pass
+    # Nothing genuine available — raise so callers see a clear failure rather
+    # than silently calling the block stub (or, worse, calling `None`).
     raise SandboxPermissionError(
         f"Sandbox kernel lost the true builtin '{name}' — a prior sandbox "
         "context likely leaked. This indicates a bug; refusing to run user "
@@ -146,19 +161,41 @@ _SYS_TRUE_BUILTINS_ATTR = "__lollms_true_builtins__"
 
 
 def _store_true_builtins_in_sys(tc: Any, te: Any, tv: Any) -> None:
-    """Persists the true builtins on `sys` so re-imports cannot lose them."""
+    """Persists the true builtins on `sys` so re-imports cannot lose them.
+
+    CRITICAL: NEVER overwrite an existing *valid* cache, and NEVER store a
+    tuple containing a None slot — a None slot would later be read back by
+    `_load_true_builtins_from_sys` as a genuine builtin and crash the child
+    worker with `'NoneType' object is not callable`.
+    """
+    if tc is None or te is None or tv is None:
+        return  # partial snapshot is worthless; keep whatever real cache exists
     try:
+        existing = getattr(sys, _SYS_TRUE_BUILTINS_ATTR, None)
+        if isinstance(existing, tuple) and len(existing) == 3:
+            etc, ete, etv = existing
+            if (etc is not None and ete is not None and etv is not None
+                    and not _is_block_stub(etc) and not _is_block_stub(ete)
+                    and not _is_block_stub(etv)):
+                return  # first-genuine snapshot wins; never downgrade it
         setattr(sys, _SYS_TRUE_BUILTINS_ATTR, (tc, te, tv))
     except Exception:
         pass
 
 
 def _load_true_builtins_from_sys() -> Tuple[Any, Any, Any]:
-    """Returns the sys-cached true builtins, or (None, None, None) if absent."""
+    """Returns the sys-cached true builtins, or (None, None, None) if absent.
+
+    A cache entry is only valid when ALL three slots are genuine (non-None and
+    not block stubs). Rejecting a partial/None-poisoned tuple here is what keeps
+    `_capture_true_builtins()` from ever handing a `None` exec to the child.
+    """
     cached = getattr(sys, _SYS_TRUE_BUILTINS_ATTR, None)
     if isinstance(cached, tuple) and len(cached) == 3:
         tc, te, tv = cached
-        if not (_is_block_stub(tc) or _is_block_stub(te) or _is_block_stub(tv)):
+        if (tc is not None and te is not None and tv is not None
+                and not _is_block_stub(tc) and not _is_block_stub(te)
+                and not _is_block_stub(tv)):
             return tc, te, tv
     return None, None, None
 
@@ -184,12 +221,20 @@ def _capture_true_builtins() -> Tuple[Any, Any, Any]:
         return cached_tc, cached_te, cached_tv
 
     def _resolve(name: str, sentinel_attr: str) -> Any:
+        """Resolve one genuine builtin, guarding against None contamination.
+
+        `_is_block_stub(None)` is False, so a naive `not _is_block_stub(x)`
+        check would accept None as genuine. Every branch therefore requires an
+        explicit `is not None` guard before returning.
+        """
         sentinel = getattr(builtins, sentinel_attr, None)
-        if not _is_block_stub(sentinel) and sentinel is not None:
+        if sentinel is not None and not _is_block_stub(sentinel):
             return sentinel
         candidate = builtins.__dict__.get(name)
-        if not _is_block_stub(candidate) and candidate is not None:
+        if candidate is not None and not _is_block_stub(candidate):
             return candidate
+        # Last resort: `_recover_true_builtin` raises if it cannot find a
+        # genuine builtin, so this never returns None.
         return _recover_true_builtin(name)
 
     tc = _resolve("compile", "__lollms_true_compile__")
@@ -1521,7 +1566,21 @@ def _sandbox_child_worker(conn, payload: Dict[str, Any]) -> None:
     # builtins here BEFORE `SandboxContext` clobbers them. This is the very
     # first thing the child does, so `_capture_true_builtins()` sees genuine
     # builtins and populates the sys-cache.
+    #
+    # Defence-in-depth: `_capture_true_builtins` is hardened to never return a
+    # None slot, but if a future regression ever does, we must NOT reach
+    # `child_te(compiled, local_vars)` with `None` (which surfaces to the user
+    # as the opaque `TypeError: 'NoneType' object is not callable` at line 1 of
+    # their code). Instead we record the degradation and bail out below with a
+    # structured, diagnosable error envelope.
     child_tc, child_te, _ = _capture_true_builtins()
+    _builtins_capture_error = None
+    if child_tc is None or child_te is None:
+        _builtins_capture_error = (
+            f"Sandbox kernel failed to recover genuine builtins "
+            f"(compile={child_tc!r}, exec={child_te!r}). This indicates a "
+            f"corrupted/leaked sandbox context in the parent process."
+        )
 
     source = payload["source"]
     workspace_root = Path(payload["workspace_root"])
@@ -1556,6 +1615,14 @@ def _sandbox_child_worker(conn, payload: Dict[str, Any]) -> None:
     }
 
     try:
+        # Fail loud (but structured) on a degraded builtins capture, BEFORE we
+        # enter the sandbox context. This turns an opaque None-call in user code
+        # into a clear kernel-level diagnostic the parent can surface verbatim.
+        if _builtins_capture_error is not None:
+            envelope["error_type"] = "SandboxKernelInternalError"
+            envelope["stderr"] = _builtins_capture_error
+            raise RuntimeError(_builtins_capture_error)
+
         # NOTE: the sandbox's cache-env redirection into `<workspace>/.sandbox_cache`
         # is *also* process-local; the child scrub resets everything on exit
         # because it dies before the parent resumes.
@@ -1573,7 +1640,13 @@ def _sandbox_child_worker(conn, payload: Dict[str, Any]) -> None:
             # honour it but graft the sandbox-filtered importer on top.
             if isinstance(local_vars.get("__builtins__"), dict):
                 local_vars["__builtins__"] = dict(local_vars["__builtins__"])
-                local_vars["__builtins__"]["__import__"] = _sbx.filtered_import
+                # Only graft a CALLABLE importer. `filtered_import` is None for
+                # any profile whose _install() short-circuited (full_access) or
+                # failed before assigning it; grafting None turns every `import`
+                # into "'NoneType' object is not callable".
+                _grafted_import = getattr(_sbx, "filtered_import", None)
+                if callable(_grafted_import):
+                    local_vars["__builtins__"]["__import__"] = _grafted_import
 
             try:
                 compiled = child_tc(source, script_label, "exec")
@@ -2343,11 +2416,31 @@ class SandboxContext:
             _recovered = _recover_import_builtin()
             if _recovered is not None:
                 _snapshot_importer = _recovered
+
+        def _genuine(sentinel_attr: str, live_attr: str) -> Any:
+            """Resolve a genuine builtin for snapshotting.
+
+            CRITICAL: `getattr(builtins, sentinel_attr, live)` returns a *present*
+            sentinel even when its VALUE is None (getattr only uses the default
+            when the attribute is absent). A None sentinel would be patched into
+            `builtins.exec`/`compile`/`eval` by `_install()` and then blow up as
+            `'NoneType' object is not callable` the moment user code runs. So we
+            explicitly reject None *and* block stubs, falling back to the live
+            (still-genuine pre-install) attribute, then to full recovery.
+            """
+            sentinel = getattr(builtins, sentinel_attr, None)
+            if sentinel is not None and not _is_block_stub(sentinel):
+                return sentinel
+            live = getattr(builtins, live_attr, None)
+            if live is not None and not _is_block_stub(live):
+                return live
+            return _recover_true_builtin(live_attr)
+
         self._originals = {
             "builtins.__import__": _snapshot_importer,
-            "builtins.eval": getattr(builtins, "__lollms_true_eval__", builtins.eval),
-            "builtins.exec": getattr(builtins, "__lollms_true_exec__", builtins.exec),
-            "builtins.compile": getattr(builtins, "__lollms_true_compile__", builtins.compile),
+            "builtins.eval": _genuine("__lollms_true_eval__", "eval"),
+            "builtins.exec": _genuine("__lollms_true_exec__", "exec"),
+            "builtins.compile": _genuine("__lollms_true_compile__", "compile"),
             "builtins.open": builtins.open,
             "io.open": io.open,
             "os.system": getattr(os, "system", None),
@@ -2642,6 +2735,12 @@ class SandboxContext:
         # unrestricted filesystem/network/process access. `_snapshot`/`_restore`
         # remain harmless (there are no patches to restore).
         if self.profile == "full_access":
+            # `filtered_import` is assigned to `__builtins__["__import__"]` by
+            # the child worker for EVERY profile. In full_access there is no
+            # patch to install, so it would stay `None` (from __init__) and every
+            # `import` in user code would crash with "'NoneType' object is not
+            # callable". Bind it to the genuine, unrestricted importer instead.
+            self.filtered_import = self._originals.get("builtins.__import__")
             return
         root = self.workspace_root.resolve()
         is_strict = (self.profile == "data_query")
