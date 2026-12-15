@@ -26,12 +26,15 @@ status = discussion.get_context_status(model="my-big-profile")   # a specific mo
     "zones":          { ... },    # detailed per-zone breakdown (see §2)
     "images":         { ... },    # additive image summary (see §4)
     "model":          "my-model", # model/profile the window was resolved against (None = active)
-    "breakdown":      { ... },    # consolidated human-facing token attribution (see §8)
+    "breakdown":      { ... },    # consolidated human-facing token attribution (see §9)
 }
 ```
 
 
 > **Convention:** `current_tokens` is always the arithmetic sum of `z["tokens"]` across `status["zones"].values()`. If you need a number to compare against the model's context window, use `current_tokens`, never reassemble zones yourself.
+>
+> **No double-counting:** sub-attribution such as the workspace tree vs. the loaded file bodies lives **inside** `zones["system_context"]["breakdown"]`, never as extra top-level zones. Top-level zones are mutually exclusive so their plain sum is the real total.
+
 
 ---
 
@@ -40,10 +43,22 @@ status = discussion.get_context_status(model="my-big-profile")   # a specific mo
 Each key present in `zones` is a context **zone** that actually contributes text. Zones with zero content are **not** included, so always use `.get(...)` when reading.
 
 ```python
-sys = status["zones"].get("system_context", {"tokens": 0})
+sys  = status["zones"].get("system_context", {"tokens": 0})
 hist = status["zones"].get("message_history", {"tokens": 0})
-arts = status["zones"].get("artefacts", {"tokens": 0})
+imgs = status["zones"].get("discussion_images", {"tokens": 0})
 ```
+
+Possible top-level zones:
+
+| Zone | Present when | Shape |
+|---|---|---|
+| `system_context` | The system block is non-empty | `{"tokens": int, "breakdown": {...}}` |
+| `message_history` | The active branch has messages | `{"tokens": int, "breakdown": {...}}` |
+| `discussion_images` | The discussion has active discussion-level images | `{"tokens": int, "count": int}` |
+| `tool_protocol` | A `native_tools_schema` was supplied and the estimate > 0 | `{"tokens": int, "breakdown": {...}}` |
+| `compression_savings` | An active compression fold reclaims tokens | `{"tokens": NEGATIVE int, "breakdown": {...}}` |
+
+> `compression_savings.tokens` is **negative**: because `current_tokens` is a plain sum, a reclaimed saving subtracts from the total, so the number reflects the folded (post-compression) reality.
 
 ### 2.1 `system_context` — the system block
 
@@ -60,6 +75,13 @@ status["zones"]["system_context"] = {
         "pruning_summary":      {"tokens": 412},
         "working_memory":       {"tokens": 566},   # memory manager
         "deep_memory":          {"tokens": 120},   # memory manager handles
+        "personality_system_prompt": {"tokens": 40},# per-call overlay (personality=)
+        "personality_skills":   {"tokens": 0},     # per-call overlay
+        "personality_tools":    {"tokens": 0},     # per-call overlay
+        "workspace_tree":       {"tokens": 63},    # filesystem map only
+        "artefact_files":       {"tokens": 940,    # loaded file bodies
+                                 "types": {"document": {"tokens": 720, "count": 1},
+                                           "code":     {"tokens": 220, "count": 1}}},
     }
 }
 ```
@@ -69,12 +91,18 @@ status["zones"]["system_context"] = {
 | `system_prompt` | `discussion.system_prompt` | The base system instructions. |
 | `memory` | `discussion.memory` | Legacy free-form memory blob. |
 | `user_data_zone` | `discussion.user_data_zone` | Pinned user data. |
-| `discussion_data_zone` | `discussion.discussion_data_zone` | Loaded artefacts appear here too. |
+| `discussion_data_zone` | `discussion.discussion_data_zone` | Discussion-level injected context. |
 | `personality_data_zone` | `discussion.personality_data_zone` | Injected personality context. |
 | `scratchpad` | `discussion.scratchpad` | Agent scratchpad state. |
 | `pruning_summary` | `discussion.pruning_summary` | The persisted technical synopsis (`--- Conversation Summary ---`). |
 | `working_memory` | `memory_manager.build_working_zone()` | Only present when a memory manager is attached. |
 | `deep_memory` | `memory_manager.build_handles_zone()` | Only present when a memory manager is attached. |
+| `personality_system_prompt` | `personality.system_prompt` | **Per-call** overlay (only when `personality=` is passed). |
+| `personality_skills` | `personality.skills_manager.build_context()` | Per-call overlay. |
+| `personality_tools` | personality `tool_specs()` grammar | Per-call overlay. |
+| `workspace_tree` | tree slice of the artefacts zone | The filesystem map only (see §2.3). |
+| `artefact_files` | loaded artefact bodies | Carries a `types` rollup `{artefact_type: {tokens, count}}` (see §2.3). |
+
 
 > **Rule:** `system_context.tokens` is the token count of the *formatted* block (`!@>system:\n<everything>\n`), which is slightly larger than the sum of sub-keys because of the role header. Use sub-keys for **attribution**, the parent `tokens` for **budget**.
 
@@ -95,10 +123,15 @@ status["zones"]["message_history"] = {
 - `text_tokens` is the sum of each message's cached `msg.tokens` **plus** a fixed `\n(N image(s) attached)` annotation when images are active. Cached `msg.tokens` stores the **text-only** count so it stays stable when images are toggled.
 - `image_tokens` is estimated per message image via `_image_tokens_for()` — see §5.
 
-### 2.3 `artefacts` — active artefacts
+### 2.3 Workspace tree vs. loaded file bodies (inside `system_context.breakdown`)
+
+There is **no** standalone top-level `artefacts` zone. The artefacts context zone bundles the filesystem map and the loaded file bodies, and `get_context_status()` splits them **inside `system_context.breakdown`** so the tree cost is visible without double-counting:
+
+- `system_context.breakdown["workspace_tree"]` → only the `## Workspace Directory Tree Index` block (the filesystem map).
+- `system_context.breakdown["artefact_files"]` → the tokens of the loaded artefact **bodies** (`[C]` fully-loaded / single-round text), with a `types` rollup per artefact type:
 
 ```python
-status["zones"]["artefacts"] = {
+status["zones"]["system_context"]["breakdown"]["artefact_files"] = {
     "tokens": 940,
     "types": {
         "document": {"tokens": 720, "count": 1},
@@ -107,7 +140,9 @@ status["zones"]["artefacts"] = {
 }
 ```
 
-Only **active** artefacts are counted (`self.artefacts.list(active_only=True)`). The per-type breakdown lets a UI show "code is eating 220 tokens, documents 720". The per-artefact `token_count` is cached on the artefact record.
+> **Selection is by `visibility`, not `active`.** Fully-loaded files (`visibility="full"` / `"single_round"`) are counted even when their `active` flag is unset — that is what a `[C]` marker in the tree means. `metadata`-only artefacts expose signatures, not bodies, and contribute no body tokens (they are skipped by the body counter).
+
+The corresponding human-facing buckets are `breakdown["workspace_tree"]` and `breakdown["files"]` (see §9) — **mutually exclusive**: the tree is billed under `workspace_tree`, the bodies under `files`.
 
 ### 2.4 `discussion_images` — pinned discussion images
 
@@ -116,6 +151,26 @@ status["zones"]["discussion_images"] = {"tokens": 210, "count": 3}
 ```
 
 Present only when the discussion has **active** discussion-level images (added via `add_discussion_image(...)`). Counts images whose `active` flag is `True` and estimates their tokens with `_image_tokens_for()`.
+
+### 2.5 `tool_protocol` and `compression_savings`
+
+```python
+# Native tool-calling overhead (only when native_tools_schema was supplied)
+status["zones"]["tool_protocol"] = {
+    "tokens": 96,
+    "breakdown": {"tool_count": 2,
+                  "note": "native tool-calling schema + call round-trip estimate"},
+}
+
+# Reclaimed context from an active compression fold (NEGATIVE tokens)
+status["zones"]["compression_savings"] = {
+    "tokens": -1840,
+    "breakdown": {"note": "active compression fold (reclaimed tokens)"},
+}
+```
+
+- `tool_protocol` is a **best-effort** charge for the provider-side schema + framing + call round-trips that never appear in the prompt text we control (see §10.1).
+- `compression_savings` is **negative** precisely so the plain zone-sum total reflects the post-compression reality (see §10.2).
 
 ---
 

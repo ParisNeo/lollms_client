@@ -1,301 +1,218 @@
 
-# Context Compression & Token Accounting
+# Context Compression
 
-This document describes how `LollmsDiscussion` measures its context-token usage,
-estimates every contributor (including native tool schemas), and reclaims space
-through automated **context compression** when a discussion grows past a safety
-fraction of the model window.
+As a discussion grows, the number of messages and the volume of pinned files /
+images loaded into the model's window increase until they exceed the model's
+context size. **Context compression** is the process of shrinking the *active
+branch* of a discussion — summarizing old history and/or unloading heavy
+artefacts — so the conversation can continue without hitting the context limit.
 
-It complements **[CONTEXT_TOKEN_REPORTING.md](CONTEXT_TOKEN_REPORTING.md)** (the
-token-accounting reference) and the persistent *Context Compression Stack*
-mission-briefing entry. All symbols below live in
-`src/lollms_client/lollms_discussion/`.
-
----
-
-## 1. Why this exists
-
-A long agentic discussion keeps growing: history turns, pinned files, images,
-skill prompts, workspace trees, memory notes, and — with native tool calling —
-the JSON **tool schemas** forwarded to the provider. Left unchecked, the request
-silently exceeds the model's context window and the provider truncates or errors.
-
-Two cooperating mechanisms keep this in bounds:
-
-1. **Reporting** — `get_context_status()` produces an accurate, *explainable*
-   token breakdown so callers (and the UI) can see *where* the budget goes.
-2. **Compression** — `CompressionMixin.compress_context()` folds oversized
-   history (and unloads low-value pinned files/images) into compact summaries,
-   persisting a marker so the transform is stable and branch-aware.
+This document explains how compression works in `LoLLMS` and how to trigger it
+programmatically, mirroring the ergonomics of `get_context_status`.
 
 ---
 
-## 2. Token accounting model
+## 1. Concepts
 
-### 2.1 `get_context_status()`
+| Term | Meaning |
+|------|---------|
+| **Context status** | A snapshot of how full the model window currently is: total characters, tokens estimate, usage ratio, and the model's max context size. Returned by `get_context_status(model=..., personality=...)`. |
+| **Usage ratio** | `current_context_chars / (max_context_tokens * 4)`. Compression fires when this crosses a threshold (default **0.95**). |
+| **Active branch** | The chain of messages ending at a given *branch tip id*. Compression only touches the active branch, never sibling branches. |
+| **Compressor** | The pure planner (`ContextCompressor`) that decides what to unload and how much the history must shrink to reach a target. |
+| **Compression marker** | A persisted record (branch tip, chunk count, synopsis hash) that keeps a compression result valid across reloads and lets the engine skip re-compressing an already-folded branch. |
 
-`UtilsMixin.get_context_status(branch_tip_id=None, model=None, personality=None,
-native_tools_schema=None)` returns a dict:
+### What gets compressed
+
+The planner (`strategy="auto"`, the default) frees space in this priority order,
+weighting each source by how much it occupies:
+
+1. **Pinned files** — workspace / RAG files pinned into the context are unloaded
+   (largest first) if their budget can be reclaimed.
+2. **Images** — image references attached to the branch are dropped.
+3. **History** — the oldest half of the branch history is **folded**: the oldest
+   messages are replaced by a single synthetically summarized note.
+
+`strategy="files"` restricts compression to file/image unloading only (history is
+left intact). `strategy="history"` folds history only.
+
+> **Note:** History folding *requires* a working summarizer backend. Without one
+> the pass degrades gracefully to file/image unloading only.
+
+---
+
+## 2. Quick start — one call, like `get_context_status`
+
+The simplest way to compress is `compress_context_with(...)`, which takes the
+same `model` + `personality` pair as `get_context_status` and performs the
+summarization **internally** using the discussion's own LLM binding
+(`self.lollmsClient`). No summarizer function has to be supplied.
+
+```python
+from lollms_client import LollmsClient
+
+client = LollmsClient("ollama", model_name="qwen2.5:7b")
+discussion = client.create_discussion()
+
+# ... the conversation grows over many turns ...
+
+# Inspect how full the window is first (mirrors get_context_status):
+status = discussion.get_context_status(
+    model="qwen2.5:7b",
+    personality="default",
+)
+print(status)
+# {'usage_ratio': 0.97, 'tokens': 7800, 'max_tokens': 8192, ...}
+
+# Compress the active branch using this discussion's own LLM, regardless of
+# the current usage ratio (force=True is the default for the _with variant):
+result = discussion.compress_context_with(
+    model="qwen2.5:7b",
+    personality="default",
+)
+print(result)
+# {
+#   'status': 'applied',
+#   'strategy': 'auto',
+#   'freed_chars': 14230,
+#   'original_chars': 31200,
+#   'projected_chars': 16970,
+#   'message_count': 12,        # messages folded into the synopsis
+#   'chunk_count': 3,           # summary chunks merged
+#   'marker': {...},            # persisted compression marker
+#   'dropped_files': [...],
+#   'dropped_images': [...],
+# }
+```
+
+---
+
+## 3. Threshold-driven compression (`compress_context`)
+
+`compress_context(...)` is the lower-level entry point. It only acts when the
+usage ratio is **at or above** `threshold` (default `0.95`) unless `force=True`.
+Like `compress_context_with`, it now auto-builds a summarizer from the bound
+client when `summarize_fn` is omitted, so passing `model`/`personality` alone is
+enough.
+
+```python
+result = discussion.compress_context(
+    model="qwen2.5:7b",
+    personality="default",
+    threshold=0.9,      # fire a bit earlier
+    strategy="auto",
+    # summarize_fn=None → auto-built from self.lollmsClient
+)
+if result["status"] == "skipped":
+    print("Still under threshold:", result["usage_ratio"])
+```
+
+You normally **do not** call this yourself — the chat loop calls it
+automatically before building the prompt when the context is over threshold
+(see §5). Call it directly when you want to force a pre-emptive compaction.
+
+### Return value
 
 | Key | Meaning |
 |-----|---------|
-| `max_tokens` | Resolved context window (see §2.2). |
-| `current_tokens` | Sum of all accounted contributors. |
-| `percent` | `current_tokens / max_tokens`. |
-| `model` | The resolved model name used for sizing. |
-| `zones` | Additive per-zone token counts. |
-| `breakdown` | Per-contributor detail (see §2.3). |
-| `native_tool_overhead` | Tokens used purely by the tool schema (see §2.4). |
-| `compression_savings` | Tokens reclaimed by active compression. |
-
-### 2.2 Resolving `max_tokens`
-
-`UtilsMixin._resolve_max_context_size(model_profile_name=None)` resolves the real
-window *before the first generation*, in priority order (first positive wins):
-
-1. A profile-declared `forced_context_size`.
-2. The host-provided `self.max_context_size` (active model only).
-3. The binding probe `get_ctx_size(model)` / `_get_ctx_size(model)`.
-4. `lollmsClient.default_ctx_size`.
-5. A conservative **8192** fallback.
-
-A resolved value is cached onto `self.max_context_size` for the active model so
-subsequent calls are O(1). `count_tokens` must be provided by the client — if it
-is missing, `get_context_status()` cannot size text and the usage ratio becomes
-unavailable (compression then reports `"failed": "context status unavailable"`).
-
-### 2.3 The `breakdown` map
-
-`breakdown` itemizes each contributor so the total is fully attributable:
-
-- `system_prompt` — base system doctrine.
-- `skills` — mounted skill prompts.
-- `tools` — tool definitions **including native tool-call schema overhead**.
-- `images` — discussion images and their token cost.
-- `workspace_tree` — serialized workspace listing.
-- `files` — pinned/loaded file contents.
-- `history` — the message branch (root → leaf).
-- `memory` — memory notes pulled into context.
-- `data_zones` — attached data-zone payloads.
-
-### 2.4 Native tool-call overhead
-
-When Tier-A native tool calling is active (see the *Two-Tier Tool Calling
-Architecture* briefing), the provider needs the full JSON schema of every tool on
-**every** round, even though that schema never appears in the visible prompt.
-
-`UtilsMixin._estimate_native_tool_overhead(tools_schema=...)` estimates it: each
-tool contributes a fixed structural cost plus its serialized name / description /
-parameter JSON, scaled by a per-call constant (`_NATIVE_TOOL_CALL_TOKENS ≈ 48`).
-The estimate is added to the `tools` bucket and reported separately as
-`native_tool_overhead` so the UI can distinguish "tool schemas" from "tool
-results". Pass the active schema via
-`get_context_status(native_tools_schema=<list>)` to measure the exact overhead
-the next request will carry.
+| `status` | `'applied'`, `'skipped'`, `'failed'`, or `'noop'`. |
+| `strategy` | The strategy that ran. |
+| `freed_chars` / `original_chars` / `projected_chars` | Space accounting before/after. |
+| `message_count` | Number of messages folded into the synopsis. |
+| `chunk_count` | Number of summary chunks produced and merged. |
+| `marker` | The persisted compression marker (or `None`). |
+| `dropped_files` / `dropped_images` | Names unloaded from the context. |
+| `reason` | Present on `'skipped'` / `'failed'`. |
 
 ---
 
-## 3. The compression contract
+## 4. Supplying your own summarizer
 
-### 3.1 `CompressionMixin` surface
+If you want a different summarization model or prompt, pass `summarize_fn` to
+`compress_context`. Its contract is `(text, index, total) -> str`:
 
-`_mixin_compression.py` defines `CompressionMixin`, wired into the
-`LollmsDiscussion` MRO. Public methods:
-
-| Method | Purpose |
-|--------|---------|
-| `should_compress_context(threshold=0.95)` | Cheap boolean gate on usage ratio. |
-| `compress_context(...)` | Run a compression pass; returns a result dict. |
-| `get_compression_marker()` | The persisted `CompressionMarker` (or `None`). |
-| `is_compression_valid()` | Is the marker still applicable to the active branch? |
-| `invalidate_compression(reason=...)` | Drop the marker. |
-
-### 3.2 `compress_context()` result
-
-Returns a dict with keys:
-
-```
-status         : "skipped" | "applied" | "failed" | "noop"
-strategy       : "auto" | "files" | "history"
-usage_ratio    : float (when computed)
-freed_chars    : int
-original_chars : int
-projected_chars: int
-message_count  : int
-chunk_count    : int
-marker         : dict | None
-reason         : str | None
-```
-
-**Status semantics**
-
-- `skipped` — usage below `threshold` and `force=False` (no work performed).
-- `applied` — a fold/unload ran and reclaimed space; a marker is persisted.
-- `noop` — the pass ran but there was nothing compressible.
-- `failed` — context status unavailable or an exception occurred during apply.
-
-### 3.3 Threshold gating
-
-Compression fires when `usage_ratio >= threshold` (default
-`DEFAULT_COMPRESSION_THRESHOLD = 0.95`), or unconditionally when `force=True`.
-The ratio comes from `_context_usage_ratio()` → `current_tokens / max_tokens`;
-it returns `None` when `max_tokens <= 0` **or** `get_context_status()` raises
-(e.g. the client lacks `count_tokens`), in which case the pass fails closed with
-a `context status unavailable` failure event.
-
-### 3.4 Strategies
-
-- **`auto`** — weighted mix: unload low-value pinned files/images first, then
-  fold oversized history if still needed.
-- **`files`** — only unload pinned files/images; never touch history.
-- **`history`** — only fold history into a summary.
-
-### 3.5 Chunked history folding
-
-History folding never summarizes the whole branch in one giant call. The span is
-split so each chunk stays under `max_chunk_chars` (default
-`_DEFAULT_MAX_CHUNK_CHARS`), each chunk is summarized via `summarize_fn(text,
-index, total)`, then a final merge call (`index == -1`) combines the per-chunk
-notes. The compressor computes real character sizes from the *actual* text (not
-a nominal `size_chars`), so the configured cap is honored precisely.
-
-If `summarize_fn` is omitted and history folding is required, the pass degrades
-gracefully to file/image unloading only.
-
-### 3.6 Progress events
-
-`compress_context(..., callback=cb, event_mode=...)` emits
-`MSG_TYPE_CONTEXT_COMPRESSION_*` events (types 62–68 under the
-`MSG_TYPE.CONTEXT_COMPRESSION` namespace in `lollms_types.py`):
-
-- `START` — pass begins (threshold, usage, strategy).
-- `SKIPPED` — under threshold.
-- `DONE` — pass finished (freed chars, chunk count, marker).
-- `FAILED` — a stage failed (error string).
-
-`event_mode=EventMode.FULL_CALLBACK_MODE` forwards them to `cb`; other modes
-suppress or aggregate as documented in the EventMode doctrine.
-
----
-
-## 4. The `CompressionMarker`
-
-A `CompressionMarker` (in `_context_compressor.py`) records **what** was folded
-so the transform is idempotent and branch-aware:
-
-- the branch tip it was computed for,
-- the protected-prefix boundary (messages before it stay verbatim),
-- the folded message range and resulting summary text,
-- token/char accounting of the reduction.
-
-It is serialized via `to_dict()` / `from_dict()` and persisted on the discussion
-metadata, then re-read through `get_compression_marker()`.
-
-`is_compression_valid()` / `_marker_matches_branch()` confirm the marker still
-matches the active branch. When the active branch changes (switch, fork, delete,
-prune), the marker no longer applies.
-
----
-
-## 5. Branch-aware invalidation
-
-`_mixin_branch.py` operations call `_invalidate_compression_if_stale(...)` so a
-stale marker can never be applied to a different branch:
-
-- `switch_branch`, `fork_from`, `delete_branch`, `prune_branch` each invalidate
-  the marker when the resulting ancestor chain no longer contains the compressed
-  protected prefix.
-
-This closes a subtle hole where mutating branch state via low-level
-`object.__setattr__` would otherwise bypass the `__setattr__` history-bearing-key
-hook (`messages`, `active_branch_id`, `pruning_summary`, `pruning_point_id`).
-
----
-
-## 6. Automatic triggering in the chat loop
-
-`ChatMixin.chat()` accepts `context_compression_threshold`. Two hooks use it:
-
-1. **Per-round auto-trigger** — after each agentic round, when usage crosses the
-   threshold, `compress_context()` runs automatically and re-measures.
-2. **Pre-generation hook** — immediately before text generation, with the full
-   context assembled, a final check fires so the outgoing request stays within
-   the window.
-
-Module-level helpers in `_mixin_chat.py` support this:
-
-- `_summ_cb_if_available(...)` — yields a summarizer callback when a live LLM
-  binding is available; returns `None` otherwise (so folding degrades to
-  file/image unloading).
-- `_maybe_fold_virtual_history_in_place(...)` — folds the in-loop
-  `virtual_history` list in place, keeping the live generation buffer compact.
-
----
-
-## 7. How reporting and compression connect
-
-- `get_context_status().breakdown` shows *current* consumption per contributor,
-  including `native_tool_overhead` and `compression_savings`.
-- `compression_savings` reflects tokens reclaimed by an active marker, so the
-  reported `current_tokens` reflects the *post-compression* reality.
-- The usage ratio that gates `compress_context()` is derived from
-  `get_context_status()`, so the two always agree on the numbers.
-
-Worked example (typical agentic turn, 3 native tools):
-
-```
-max_tokens           : 128000
-current_tokens       : 40960   (32%)
-  breakdown:
-    system_prompt    :  1200
-    skills           :  2400
-    tools            :  4000   (incl. native_tool_overhead ≈ 428)
-    files            :  6000
-    history          : 20000
-    memory           :  1360
-    ...
-  native_tool_overhead: 428
-  compression_savings :  684   (history folded by a prior pass)
-```
-
-After `compress_context(force=True)` the `history` bucket drops and
-`compression_savings` rises, with `current_tokens` reduced accordingly.
-
----
-
-## 8. Verification
-
-- `verifications/verify_context_compression.py` — end-to-end functional harness
-  (mixin wiring, threshold skip, forced apply, marker persistence, branch
-  invalidation, callback telemetry). Contract: prints
-  `RESULT=<pass>/<total> rc=<0|1>` and exits non-zero on any failure. It stubs
-  the LLM client with a deterministic `count_tokens` so usage gating works
-  offline.
-- `test/test_context_compressor.py` — durable unit tests for the compressor
-  planner / chunked folder / apply logic.
-
----
-
-## 9. API quick reference
+* `index` is the 0-based chunk index and `total` the number of chunks.
+* `index == -1` requests the **final merge** of the per-chunk notes into one
+  synopsis.
 
 ```python
-# Gate and compress
-if disc.should_compress_context(threshold=0.95):
-    result = disc.compress_context(
-        threshold=0.95,
-        force=False,
-        strategy="auto",
-        summarize_fn=my_summarizer,      # (text, index, total) -> str
-        max_chunk_chars=2000,
-        callback=my_cb,                  # (text, msg_type, meta)
-    )
-    # result["status"] in {"skipped", "applied", "noop", "failed"}
+def my_summarizer(text: str, index: int, total: int) -> str:
+    if index == -1:
+        prompt = "Merge these partial summaries into one synopsis:\n" + text
+    else:
+        prompt = f"Summarize chunk {index + 1}/{total}:\n" + text
+    return client.generate_text(prompt, model_name="qwen2.5:7b")
 
-# Inspect
-marker = disc.get_compression_marker()
-still_valid = disc.is_compression_valid()
-
-# Measure (including native tool schema overhead)
-status = disc.get_context_status(native_tools_schema=tools)
-print(status["native_tool_overhead"], status["breakdown"]["tools"])
+result = discussion.compress_context(
+    model="qwen2.5:7b",
+    personality="default",
+    force=True,
+    summarize_fn=my_summarizer,
+)
 ```
+
+---
+
+## 5. Automatic compression in the chat loop
+
+`compress_context` is wired into `ChatMixin.chat()`: before each round the client
+checks the usage ratio via the same status path and, when it crosses the
+threshold, folds history / unloads artefacts transparently. Progress is reported
+through the following events (received via `callback=` / `event_mode`):
+
+* `MSG_TYPE_CONTEXT_COMPRESSION_START`
+* `MSG_TYPE_CONTEXT_COMPRESSION_SKIPPED`
+* `MSG_TYPE_CONTEXT_COMPRESSION_DONE`
+* `MSG_TYPE_CONTEXT_COMPRESSION_FAILED`
+
+Each event carries a `meta` dict with `usage_ratio`, `strategy`, `freed_chars`,
+`projected_chars`, `message_count`, `chunk_count`, etc., so a UI can render a
+"compressing…" indicator.
+
+---
+
+## 6. Inspecting and resetting compression state
+
+```python
+# Is there a valid marker for the current branch?
+discussion.is_compression_valid()      # -> bool
+
+# The current marker (branch tip, chunk count, synopsis hash) or None:
+discussion.get_compression_marker()
+
+# Invalidate the marker so the next pass re-compresses from scratch
+# (e.g. after the user edits older messages):
+discussion.invalidate_compression()
+```
+
+---
+
+## 7. Tuning
+
+| Parameter | Where | Default | Effect |
+|-----------|-------|---------|--------|
+| `threshold` | `compress_context`, `compress_context_with` | `0.95` | Usage ratio at which compression fires. Lower = compress sooner. |
+| `force` | both | `False` / `True` | Skip the threshold check. `compress_context_with` defaults to `True`. |
+| `strategy` | both | `"auto"` | `"auto"` \| `"files"` \| `"history"`. |
+| `max_chunk_chars` | both | _implementation default_ | Max characters per summarized chunk; larger spans are split. |
+
+The compressor's character budgets are derived from the model's real context
+window (`max_ctx * 4 chars/token`), so compression scales correctly with any
+model size.
+
+---
+
+## 8. Gotchas
+
+* **History folding needs a summarizer.** Without a `generate_text`-capable
+  binding (and no explicit `summarize_fn`), only files/images are unloaded.
+  `compress_context_with` relies on `self.lollmsClient`; ensure it is set.
+* **Artefacts vs history.** Compression folds *branch history* and unloads
+  *pinned files / images*. It does not rewrite the contents of a single huge
+  artefact message — unload it instead.
+* **Branch scoping.** Only the active branch (ending at the branch tip) is
+  touched; sibling branches keep their own markers and are compressed
+  independently.
+* **Marker invalidation.** Editing an already-folded message invalidates the
+  marker automatically; call `invalidate_compression()` if you mutate history
+  out-of-band.

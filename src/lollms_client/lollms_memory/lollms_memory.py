@@ -1875,7 +1875,7 @@ class ProjectMemory:
                 owner_id=self._owner_id,
                 config=MemoryConfig(working_token_budget=working_token_budget),
             )
-            ASCIIColors.success(
+            ASCIIColors.debug(
                 f"[ProjectMemory] Episodic memory ready: {self._db_path}"
             )
         except Exception as exc:

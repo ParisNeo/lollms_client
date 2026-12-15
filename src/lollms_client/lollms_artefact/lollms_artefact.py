@@ -2478,11 +2478,19 @@ class ArtefactManager:
 
             for a in sorted(node["files"], key=lambda x: x.get("physical_path", x.get("title", ""))):
                 v_tier = a.get("visibility", ArtefactVisibility.FULL)
+                # A deactivated artefact is not in context: its body is withheld
+                # by the render loop below, so the tree must not advertise it as
+                # loaded [C]. Downgrade the marker to the unlockable [U] tier.
+                body_in_context = a.get("active", True)
                 marker = "[L]"
-                if v_tier == ArtefactVisibility.FULL: marker = "[C]"
-                elif v_tier == ArtefactVisibility.SINGLE_ROUND: marker = "[C]"
-                elif v_tier == ArtefactVisibility.METADATA: marker = "[M]"
-                elif v_tier == ArtefactVisibility.TREE_UNLOCKABLE: marker = "[U]"
+                if v_tier in (ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND) and body_in_context:
+                    marker = "[C]"
+                elif v_tier == ArtefactVisibility.METADATA:
+                    marker = "[M]"
+                elif v_tier == ArtefactVisibility.TREE_UNLOCKABLE:
+                    marker = "[U]"
+                elif v_tier in (ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND) and not body_in_context:
+                    marker = "[U]"
                 f_name = a.get("display_path", a.get("title", "")).split("/")[-1]
                 lines.append(f"{indent}├── {f_name}  {marker}")
             return lines
@@ -2500,7 +2508,14 @@ class ArtefactManager:
 
             display_path = item.get("physical_path") or item["title"]
 
-            if v_tier in (ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND):
+            # A deactivated artefact (``active=False``) must NOT have its body
+            # rendered into context, even if its ``visibility`` is still "full".
+            # Deactivation is expressed by ``active``; ``visibility`` only sets
+            # how a body WOULD be shown. Honouring ``active`` here is what makes
+            # "unload" actually free the context budget — otherwise a
+            # visibility="full" / active=False artefact kept billing its full
+            # token cost (the "0 loaded but 158k file tokens" bug).
+            if v_tier in (ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND) and item.get("active", True):
                 if item.get("content_source") == "disk":
                     content_text = self._read_content_from_disk(item).strip()
                 else:

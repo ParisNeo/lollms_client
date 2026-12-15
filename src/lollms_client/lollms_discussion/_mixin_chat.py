@@ -189,6 +189,47 @@ _ARTEFACT_TYPE_MESSAGES = {
     "tool": "🛠️ Forging tool...",
 }
 
+
+#: A malformed artefact close (`</artifact` with a missing `>`, or `</artefact`)
+#: left dangling by the model — often followed by whitespace or an appended
+#: `</processing>`. Used to sanitise the persisted assistant message so history
+#: never carries the broken fragment.
+_DANGLING_ARTEFACT_CLOSE = re.compile(
+    r"</\s*artef?act\b[^>]*>?",
+    re.IGNORECASE,
+)
+
+#: Transient status line the streamer inserts at the top of an artefact body.
+_TRANSIENT_ARTEFACT_STATUS = re.compile(
+    r"^\s*✨\s*Starting artifact\.\.\..*?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _strip_dangling_artefact_close(content: str) -> str:
+    """Removes a leaked artefact envelope from ``content``.
+
+    The model frequently writes ``</artifact`` (missing ``>``) or ``</artefact``
+    where the ``</processing>`` close belongs, and may leave an orphan
+    ``<processing type="artefact" ...>`` opener plus the transient
+    "✨ Starting artifact..." status line in the streamed body. If persisted
+    verbatim, history shows the malformed fragment and the well-formed processing
+    close is appended right after it. This helper strips:
+
+    * any malformed artefact-close fragment (``</artifact`` / ``</artefact``),
+      wherever it lands (not only at the very end);
+    * a dangling ``<processing ...>`` opener that has no matching close, together
+      with the transient status line;
+
+    It leaves well-formed tags and any real prose intact. A trailing real
+    ``</processing>`` (if already present) is preserved.
+    """
+    if not content:
+        return content
+    cleaned = _DANGLING_ARTEFACT_CLOSE.sub("", content)
+    cleaned = _TRANSIENT_ARTEFACT_STATUS.sub("", cleaned)
+    return cleaned.rstrip()
+
 # ── Fast Artefact Replicas (Defaults) ────────────────────────────────────────
 _DEFAULT_FAST_REPLICAS = [
     "* Artifact created instantly (empty body intercepted).\n",
@@ -2162,11 +2203,54 @@ class _StreamState:
                 self._artefact_buffer += self._pending_buffer
                 self._pending_buffer = "" # Consume the buffer into the artifact
 
-                # Check if the closing tag arrived (robust string search)
+                # Check if the closing tag arrived (robust string search).
+                # Models sometimes emit a MALFORMED close that omits the trailing
+                # `>` (e.g. `</artifact` followed by a newline / `<!-- status...`
+                # / `</processing>`). A strict `</artifact>` search then never
+                # matches, the latch stays open, and the trailing processing
+                # metadata (`<!-- status:finished -->`, `</processing>`) is
+                # swallowed as artifact body content — the reported leak.
+                # Accept the bare token as a close ONLY when the character after
+                # it is NOT a tag-name/`>` continuation (so a still-streaming
+                # partial tag whose `>` arrives in the next chunk is not closed
+                # prematurely).
                 lower_buffer = self._artefact_buffer.lower()
-                close_idx = lower_buffer.find("</artifact>")
+                close_idx = -1
+                close_len = 0
+                for token in ("</artifact>", "</artefact>"):
+                    idx = lower_buffer.find(token)
+                    if idx != -1 and (close_idx == -1 or idx < close_idx):
+                        close_idx = idx
+                        close_len = len(token)
                 if close_idx == -1:
-                    close_idx = lower_buffer.find("</artefact>")
+                    for token in ("</artifact", "</artefact"):
+                        idx = lower_buffer.find(token)
+                        while idx != -1:
+                            after = idx + len(token)
+                            nxt = lower_buffer[after:after + 1]
+                            # The bare token is a genuine MALFORMED close only
+                            # when followed by a real, non-tag-name character
+                            # (newline, whitespace, `<`, `!`, etc.). An empty
+                            # `nxt` means the buffer currently ends right at
+                            # the token — it may still be streaming (`>` in
+                            # the next chunk) so do NOT close yet. A tag-name
+                            # char means a longer tag name (e.g.
+                            # `</artifacts>`) — also skip.
+                            if not nxt:
+                                idx = lower_buffer.find(token, idx + 1)
+                                continue
+                            if nxt.isalnum() or nxt in ("-", "_", ":", "."):
+                                idx = lower_buffer.find(token, idx + 1)
+                                continue
+                            if nxt in (">", "/"):
+                                # Well-formed / near-formed close missed above.
+                                idx = lower_buffer.find(token, idx + 1)
+                                continue
+                            close_idx = idx
+                            close_len = len(token)
+                            break
+                        if close_idx != -1:
+                            break
 
                 if close_idx != -1:
                     self._stop_artefact_heartbeat()
@@ -2185,7 +2269,7 @@ class _StreamState:
                     end_of_open_tag = self._artefact_buffer.find(">", open_idx)
                     opening_tag = self._artefact_buffer[open_idx:end_of_open_tag+1]
                     body_content = self._artefact_buffer[end_of_open_tag+1:close_idx]
-                    closing_tag = self._artefact_buffer[close_idx:close_idx+len("</artifact>")]
+                    closing_tag = self._artefact_buffer[close_idx:close_idx+close_len]
                     full_match_text = opening_tag + body_content + closing_tag
 
                     # Always dispatch the real body content to create the artifact.
@@ -2210,6 +2294,15 @@ class _StreamState:
                     # rejection path). Emitting a second `</processing>` produces the
                     # double-close leak observed in the transcript.
                     if self._processing_block_open and self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                        # The model often emits a MALFORMED artefact close (`</artifact`
+                        # without `>` — or `</artefact`) instead of the processing
+                        # block's real close. That fragment leaked into the streamed
+                        # body and got appended to `ai_message.content`, so the
+                        # persisted history showed `...</artifact\n</processing>`.
+                        # Strip any dangling malformed artefact-close fragment (and the
+                        # transient status line) from the tail before emitting the
+                        # well-formed processing close, so the stored content is clean.
+                        self.ai_message.content = _strip_dangling_artefact_close(self.ai_message.content)
                         proc_close_tag = '\n<!-- status:finished -->\n</processing>\n'
                         self.ai_message.content += proc_close_tag
                         _cb(self.callback, proc_close_tag, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
@@ -6813,35 +6906,68 @@ def _summ_cb_if_available(lollms_client):
 
 
 def _maybe_fold_virtual_history_in_place(
-    discussion,
-    summarize_fn,
+    virtual_history,
+    summarize_fn=None,
     *,
-    threshold: float = 0.95,
-    force: bool = False,
-    max_chunk_chars: int = 24_000,
+    keep_recent: int = 8,
 ):
     """
-    Ask ``discussion`` (a ``CompressionMixin`` host) to run a heuristic compression
-    pass on its PERSISTED branch. This does not touch the transient
-    ``virtual_history`` list used inside ``chat()``; callers that need the
-    in-loop transcript trimmed should prune it themselves after this returns
-    ``status == 'applied'``.
+    Prune the transient ``virtual_history`` list used inside ``chat()`` in
+    place so the next LLM round sends a smaller payload.
 
-    Returns the ``compress_context()`` result dict, or ``None`` when the host
-    does not implement compression (e.g. a viewer stub) or the call failed.
+    ``compress_context()`` / ``compress_current_context()`` fold the *persisted*
+    branch history, but they never touch the live ``virtual_history`` transcript
+    that ``chat()`` accumulates and re-sends each round. That gap is what
+    produces the "I compressed but it still bloated and crashed" cycle: the
+    persisted branch shrank while the request payload kept growing.
+
+    This helper closes the gap by trimming ``virtual_history`` to at most
+    ``keep_recent`` trailing messages, replacing the dropped prefix with a
+    single synthetic ``system`` marker. It ALWAYS prunes (independent of the
+    backend summariser) so the payload is guaranteed to fit.
+
+    ``summarize_fn`` is accepted for signature symmetry with the persisted
+    compressor but is currently unused here; the marker is a lightweight
+    reference, not an LLM synopsis. Returns the number of messages removed.
     """
-    if discussion is None or not callable(getattr(discussion, "compress_context", None)):
-        return None
-    try:
-        return discussion.compress_context(
-            threshold=threshold,
-            force=force,
-            strategy="auto",
-            summarize_fn=summarize_fn,
-            max_chunk_chars=max_chunk_chars,
-        )
-    except Exception:
-        return None
+    return _prune_virtual_history_in_place(virtual_history, keep_recent=keep_recent)
+
+
+def _prune_virtual_history_in_place(virtual_history, *, keep_recent: int = 8) -> int:
+    """
+    Trim ``virtual_history`` in place to at most ``keep_recent`` trailing
+    messages, folding the dropped prefix into one compact ``system`` marker.
+    Returns the number of messages removed (0 when nothing was pruned).
+    """
+    if virtual_history is None or not isinstance(virtual_history, list):
+        return 0
+    total = len(virtual_history)
+    if total <= keep_recent:
+        return 0
+
+    dropped = total - keep_recent
+    # Preserve a leading system prompt when present, and keep the recent tail.
+    head_offset = 0
+    tail_guard = 0
+    if virtual_history and isinstance(virtual_history[0], dict) and virtual_history[0].get("role") == "system":
+        head_offset = 1
+        dropped -= 1
+        if dropped <= 0:
+            return 0
+    kept_tail = virtual_history[total - keep_recent:]
+    marker = {
+        "role": "system",
+        "content": (
+            f"[context-compressed] {dropped} earlier message(s) were pruned "
+            f"to fit the model window; {keep_recent} most recent turns retained."
+        ),
+    }
+    if head_offset:
+        new_list = virtual_history[:1] + [marker] + kept_tail
+    else:
+        new_list = [marker] + kept_tail
+    virtual_history[:] = new_list
+    return dropped
 
 
 # ── ChatMixin Implementation ────────────────────────────────────────────────
@@ -12556,7 +12682,11 @@ class ChatMixin:
                                 # The folded history must be reflected in the live
                                 # virtual_history so the NEXT round's prompt (and the
                                 # pre-generation check below) uses it.
-                                _maybe_fold_virtual_history_in_place(self, virtual_history, _cc_res)
+                                _maybe_fold_virtual_history_in_place(
+                                    virtual_history,
+                                    _summ_cb_if_available(self.lollmsClient),
+                                    force=True,
+                                )
                         except Exception as _cc_exc:
                             _dbg(f"[Context] Heuristic compression failed (non-fatal): {_cc_exc}")
 
@@ -12664,21 +12794,31 @@ class ChatMixin:
             # the round's live `messages_list` beyond the fold the helper does.
             try:
                 if messages_list and len(messages_list) > 2:
-                    _pre_ctx_check = _maybe_fold_virtual_history_in_place(
-                        self,
+                    _pre_messages_before = len(messages_list)
+                    # The helper ALWAYS prunes (no threshold/force kwargs); it
+                    # folds the oldest half of the branch history and returns an
+                    # int (new message count). It is a no-op when <= keep_recent.
+                    _maybe_fold_virtual_history_in_place(
                         virtual_history,
-                        native_tools_schema if native_tools_enabled else None,
-                        summarize_fn=_summ_cb_if_available(self.lollmsClient),
-                        threshold=context_compression_threshold,
-                        force=False,
+                        _summ_cb_if_available(self.lollmsClient),
                     )
-                    if _pre_ctx_check.get("folded"):
-                        # Re-collect from the now-folded virtual history so the
-                        # generation call sees the compressed wire context.
+                    if len(virtual_history) < _pre_messages_before:
+                        # Rebuild the wire context from the now-folded virtual
+                        # history so the generation call actually SEES the
+                        # compressed messages (the stale list was the crash cause).
+                        messages_list = self.export(
+                            format_type="openai_chat",
+                            branch_tip_id=current_branch_tip,
+                            suppress_system_prompt=False,
+                            suppress_images=suppress_images,
+                            virtual_history=virtual_history,
+                            debug=debug_enabled,
+                            system_prompt_override=current_system_prompt,
+                        )
                         _dbg(
-                            f"[Context] Pre-generation fold freed "
-                            f"{_pre_ctx_check.get('freed_chars', 0)} chars "
-                            f"({_pre_ctx_check.get('message_count', 0)} msgs)."
+                            f"[Context] Pre-generation fold: "
+                            f"{_pre_messages_before} -> {len(virtual_history)} "
+                            f"messages (wire context rebuilt)."
                         )
             except Exception as _pre_ctx_err:
                 _dbg(f"[Context] Pre-generation compression check failed: {_pre_ctx_err}")

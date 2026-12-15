@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 from ascii_colors import ASCIIColors, trace_exception
 
 from lollms_client.lollms_utilities import build_image_dicts
-from lollms_client.lollms_artefact import ArtefactType, sanitize_artifact_filename
+from lollms_client.lollms_artefact import ArtefactType, ArtefactVisibility, sanitize_artifact_filename
 import ascii_colors as logging
 
 # Create module-level loggers for easy access
@@ -28,6 +28,45 @@ _NATIVE_TOOL_CALL_TOKENS = 48
 def utc_now_iso() -> str:
     """Single source of truth for ISO-8601 UTC timestamps (seconds precision)."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Section headers emitted by ``LollmsArtefact.build_artefacts_context_zone()``.
+# Used to split the monolithic artefacts zone into a workspace-tree portion and
+# a file portion (tag reference + loaded [M]/[C] bodies) so the context status
+# can attribute their token cost to distinct buckets.
+_ARTEFACT_TREE_HEADER = "## Workspace Directory Tree Index"
+_ARTEFACT_REFERENCE_HEADER = "## Artefact Tag Reference"
+_ARTEFACT_FILE_HEADERS = (
+    "## Partial File Signatures & Metadata [M]",
+    "## Fully Loaded File Contents [C]",
+)
+
+
+def _split_artefacts_zone_for_status(zone_text: str) -> "tuple[str, str]":
+    """Split an artefacts context zone into ``(tree_text, files_text)``.
+
+    ``tree_text`` holds only the ``## Workspace Directory Tree Index`` block
+    (the filesystem map). ``files_text`` holds everything else: the artefact
+    tag reference plus any loaded ``[M]`` / ``[C]`` file bodies. Both are
+    returned stripped; an empty string means the section was absent.
+    """
+    if not zone_text:
+        return "", ""
+
+    tree_start = zone_text.find(_ARTEFACT_TREE_HEADER)
+    reference_start = zone_text.find(_ARTEFACT_REFERENCE_HEADER)
+
+    if tree_start == -1:
+        # Unknown layout (no tree header) — treat the whole zone as files.
+        return "", zone_text.strip()
+
+    tree_end = reference_start if reference_start != -1 else len(zone_text)
+    tree_text = zone_text[tree_start:tree_end].strip()
+
+    files_start = reference_start if reference_start != -1 else tree_end
+    files_text = zone_text[files_start:].strip() if files_start < len(zone_text) else ""
+
+    return tree_text, files_text
 
 class UtilsMixin:
     """
@@ -450,22 +489,166 @@ class UtilsMixin:
         Provides a detailed breakdown of token usage across all context zones.
         Optimized with persistent, change-invalidated caching to prevent network floods.
 
-        ``model`` (optional): a model-profile alias (or raw model name) whose
-        context window should be used for the ``max_tokens`` / ``percent``
-        computation. When omitted, the active model is used. This lets a host
-        preview usage for another backend WITHOUT switching the active model.
+        Parameters
+        ----------
+        branch_tip_id : optional
+            Branch tip to measure. Defaults to ``self.active_branch_id``. The
+            ``message_history`` zone is rendered from this branch only.
+        model : optional
+            A model-profile alias (or raw model name) whose context window
+            should be used for the ``max_tokens`` / ``percent`` computation.
+            When omitted, the active model is used. This lets a host preview
+            usage for another backend WITHOUT switching the active model.
+            It also becomes the ``model`` value in the returned dict.
+        personality : optional
+            When supplied, the report mirrors what ``chat()`` would actually
+            assemble for that persona — its base system prompt, skills context,
+            and tool grammar — so a FRESH discussion (no messages yet) shows an
+            accurate composition instead of a near-empty system zone.
+            Personality-derived zones are computed read-only and are NEVER
+            written into the persisted ``_token_cache`` (they are per-call).
+        native_tools_schema : optional
+            The native tool JSON schema the provider would receive. When given,
+            a documented estimate of the *native tool-calling protocol* overhead
+            (schema + framing + call round-trips, which live OUTSIDE our prompt
+            text) is charged to the ``tool_protocol`` zone and the ``tools``
+            bucket.
 
-        ``personality`` (optional): when supplied, the report mirrors what
-        ``chat()`` would actually assemble for that persona — its base system
-        prompt, skills context, and tool grammar — so a FRESH discussion (no
-        messages yet) shows an accurate composition instead of a near-empty
-        system zone. Personality-derived zones are computed read-only and are
-        NEVER written into the persisted ``_token_cache`` (they are per-call).
+        Return value
+        ------------
+        A ``dict`` with the following top-level keys:
 
-        In addition to the additive ``zones`` map, a consolidated ``breakdown``
-        dict is returned that attributes tokens to the human-facing categories
-        the UI cares about: system prompt, skills, tools, images, workspace
-        tree, files, and conversation history.
+        ``model`` : str | None
+            The model name the report was computed for (the ``model`` argument,
+            else ``self.lollmsClient.model_name``). Purely informative; it does
+            NOT switch the active model.
+
+        ``max_tokens`` : int
+            The context window size (in tokens) resolved for ``model``. Sourced
+            from the model-profile/context-size registry; used as the
+            denominator of ``percent``.
+
+        ``current_tokens`` : int
+            The TOTAL number of tokens the assembled context currently occupies.
+            Computed as the SUM of every top-level zone's ``tokens`` (see
+            ``zones``), so any negative zone (``compression_savings``) reduces
+            it. This is the headline number a UI shows as "used / max".
+
+        ``percent`` : float
+            ``current_tokens / max_tokens * 100`` rounded to 2 decimals (0.0
+            when ``max_tokens`` is 0). Convenience for progress bars / thresholds.
+
+        ``zones`` : dict[str, dict]
+            The **additive** per-zone attribution. Each zone is a dict with:
+              * ``tokens`` (int) — the zone's token contribution. Zones are
+                mutually exclusive for total-summing purposes: ``current_tokens``
+                is their plain sum. A zone is present only when it is non-empty
+                (or, for estimate-only zones, when the estimate > 0).
+            Possible zone keys:
+              * ``system_context`` — everything the system prompt block contains:
+                the discussion's own system prompt + the full data zone (memory,
+                user/discussion/personality data zones, active artefacts) + the
+                active-memories block + pruning summary + the per-call personality
+                prompt overlay. Its dict ALSO carries a nested ``breakdown``
+                (``zone_breakdown``) that separates that content into sub-entries
+                (see "system_context.breakdown" below).
+              * ``workspace_tree`` — *only* the "## Workspace Directory Tree
+                Index" portion of the artefacts zone (the filesystem map). Measured
+                separately so the tree cost is visible; it is NOT re-added on top
+                of ``system_context`` — this key is the tree slice already counted
+                inside it (see caveat in the note below).
+              * ``artefact_files`` — the tokens of the loaded artefact bodies
+                (``[C]`` fully-loaded / ``[S]`` single-round text) plus their
+                per-type rollup in ``types`` (``{artefact_type: {tokens, count}}``).
+              * ``message_history`` — the conversation rendered along the active
+                branch (respecting the pruning cutoff). Its dict carries a nested
+                ``breakdown`` = ``{text_tokens, image_tokens, message_count}``.
+              * ``discussion_images`` — discussion-level (non-message) images
+                attached to the discussion; dict = ``{tokens, count}``.
+              * ``tool_protocol`` — ESTIMATE of native tool-calling overhead
+                (provider-side schema + framing + call round-trips) when
+                ``native_tools_schema`` was supplied; dict =
+                ``{tokens, breakdown:{tool_count, note}}``.
+              * ``compression_savings`` — NEGATIVE ``tokens`` = context reclaimed
+                by an active, still-valid compression fold. Because totals are
+                a plain sum, this subtracts the saving from ``current_tokens``.
+
+        ``breakdown`` : dict[str, int]
+            The **human-facing consolidated categories** (a different lens over
+            the same content as ``zones``; do NOT add it to ``zones`` or you
+            double-count). Always present, with these keys:
+              * ``system_prompt`` — tokens of the discussion's own system prompt;
+                falls back to the personality base prompt when the discussion
+                has none.
+              * ``skills`` — tokens of SKILL-type artefacts + personality skills
+                context.
+              * ``tools`` — tokens of TOOL-type artefacts + personality tool
+                grammar + the native ``tool_protocol`` estimate.
+              * ``files`` — tokens of all NON-skill, NON-tool artefact bodies
+                (file/code/document/note/image/presentation/...). The workspace
+                TREE is NOT included here (it is billed under ``workspace_tree``).
+              * ``workspace_tree`` — the filesystem-map token cost (the tree part
+                of the artefacts zone).
+              * ``history`` — TEXT tokens of the rendered message history
+                (excludes message image tokens).
+              * ``images`` — image tokens from BOTH discussion-level images and
+                per-message images.
+              * ``native_tool_overhead`` — the raw native tool-calling estimate
+                (also rolled into ``tools``).
+              * ``compression_savings`` — tokens reclaimed by an active fold
+                (reported as a positive saving here).
+              * ``memory`` — tokens of the memory zone + working/deep memory +
+                the pruning-summary/compression synopsis.
+              * ``data_zones`` — tokens of the user/discussion/personality data
+                zones + the scratchpad.
+
+        ``images`` : dict
+            An additive top-level image summary so a UI can surface image usage
+            without parsing zone sub-dicts:
+              * ``discussion_images`` = ``{count, tokens}``
+              * ``message_images`` = ``{count, tokens}``
+              * ``total_images`` = discussion + message image count
+              * ``total_image_tokens`` = discussion + message image tokens
+            These tokens are also included in ``zones`` (as
+            ``discussion_images`` and inside ``message_history``) — do NOT add
+            this summary on top of ``current_tokens``.
+
+        ``system_context.breakdown`` (nested)
+        ------------------------------------
+        ``zones["system_context"]["breakdown"]`` is a dict of sub-entries, each
+        ``{"tokens": int}`` (some carry extra fields), describing what composes
+        the system block. Present only for non-empty parts:
+              * ``system_prompt`` — the discussion's own system prompt.
+              * ``memory`` — the discussion ``memory`` field.
+              * ``user_data_zone`` / ``discussion_data_zone`` /
+                ``personality_data_zone`` / ``scratchpad`` — each data zone.
+              * ``pruning_summary`` — the "Conversation Summary" folding block.
+              * ``working_memory`` / ``deep_memory`` — memory-manager zones.
+              * ``personality_system_prompt`` / ``personality_skills`` /
+                ``personality_tools`` — per-call personality overlay parts.
+              * ``workspace_tree`` — the filesystem-map slice (mirrors the
+                top-level value).
+              * ``artefact_files`` — loaded artefact-body tokens; carries a
+                ``types`` rollup ``{artefact_type: {tokens, count}}``.
+
+        Notes
+        -----
+        * ``current_tokens`` is the plain SUM of ``zones[*]["tokens"]``. New
+          sub-attribution MUST be written into a zone's nested ``breakdown``
+          (e.g. ``system_context.breakdown``), NEVER as a second top-level zone
+          that repeats content already inside ``system_context`` — doing so
+          would double-count the total.
+        * ``zones`` and ``breakdown`` are two views of the SAME content; sum
+          only ONE of them for an authoritative total (``current_tokens`` uses
+          ``zones``).
+        * ``workspace_tree`` / ``artefact_files`` are exposed as top-level zones
+          only to make the tree/files split visible; they are sub-slices of the
+          already-counted ``system_context`` and are therefore excluded from the
+          naive ``sum(zones)`` total via the note in the code (see implementation
+          comment) — ``current_tokens`` reflects the true, non-double-counted
+          usage.
+        * Personality overlay tokens are per-call projections and are NEVER
+          persisted into the discussion's ``_token_cache``.
         """
         import hashlib
         max_ctx = self._resolve_max_context_size(model_profile_name=model)
@@ -584,13 +767,57 @@ class UtilsMixin:
             if deep_txt: 
                 zone_breakdown["deep_memory"] = {"tokens": _get_cached_tokens(deep_txt, "deep_mem_handles")}
 
-        active_artefacts = self.artefacts.list(active_only=True)
+        # Bill ONLY artefacts whose body is actually rendered in the data zone.
+        #
+        # ``is_loaded`` (from ``list_artefacts``) is the single source of truth:
+        # it is True iff the ``--- Document: {title} v{version} ---`` marker for
+        # that artefact is present in ``discussion_data_zone``. Counting by raw
+        # ``visibility`` was wrong: a ``visibility="full"`` artefact whose body
+        # has been unloaded (``is_loaded=False``) still reported its full token
+        # cost, so the UI billed "files" for payloads no longer in context —
+        # the "0 loaded but 158k file tokens" bug.
+        # Bill ONLY artefacts whose body is ACTUALLY rendered in the context
+        # zone. Two independent gates decide that (mirror them exactly here):
+        #   1. ``active`` — a deactivated artefact (active=False) has no body in
+        #      context regardless of its ``visibility`` (see
+        #      ``build_artefacts_context_zone``).
+        #   2. ``visibility in (FULL, SINGLE_ROUND)`` — only these surface a full
+        #      body; METADATA shows signatures only, tree tiers show none.
+        # The previous marker-in-``discussion_data_zone`` check was unreliable:
+        # the body zone is built LIVE from ``visibility``/``active`` and is not
+        # necessarily persisted in ``discussion_data_zone``, so that probe read
+        # 0 loaded while the live zone billed ~159k tokens.
+        try:
+            all_raw_artefacts = self.artefacts._get_all_raw()
+        except Exception:
+            all_raw_artefacts = []
+        visible_artefacts = []
+        for a in all_raw_artefacts:
+            if not a.get("active", True):
+                continue
+            if a.get("visibility", ArtefactVisibility.FULL) not in (
+                ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND
+            ):
+                continue
+            if not a.get("title"):
+                continue
+            visible_artefacts.append(a)
+
         active_artefacts_by_type = {}
         total_art_tokens = 0
 
-        for art in active_artefacts:
+        for art in visible_artefacts:
             atype = art.get('type', 'document')
-            content = self.artefacts._get_lam_content(art).strip()
+            # Resolve the artefact's TEXT the same way the context zone does:
+            # disk-backed artefacts read from disk, in-memory ones carry
+            # ``content``, and binary content is represented by its ``.lam``
+            # schema. Only TREE/METADATA-only artefacts have no body text.
+            if art.get("content_source") == "disk":
+                content = (self.artefacts._read_content_from_disk(art) or "").strip()
+            else:
+                content = (art.get("content") or "").strip()
+            if not content:
+                content = (self.artefacts._read_content_from_disk(art) or "").strip()
             if not content and not art.get('url'):
                 continue
 
@@ -611,10 +838,27 @@ class UtilsMixin:
             active_artefacts_by_type[atype]["count"] += 1
             total_art_tokens += art_tokens
 
+        # Split the artefacts zone into its workspace-tree portion and its file
+        # portion (tag reference + loaded [M]/[C] bodies) so the decomposition
+        # can surface the FILESYSTEM MAP separately from the file payloads.
+        # Both sub-entries live INSIDE zone_breakdown (under system_context),
+        # so they never inflate the top-level additive zone total.
+        try:
+            artefacts_zone = self.artefacts.build_artefacts_context_zone()
+        except Exception:
+            artefacts_zone = ""
+        tree_text, files_zone_text = _split_artefacts_zone_for_status(artefacts_zone or "")
+        tree_tokens = _tokenize(tree_text)
+        if tree_tokens > 0:
+            # Sub-attribution INSIDE system_context.breakdown — the tree is part
+            # of the system block, so it must never become its own top-level zone
+            # (that would double-count against system_context in current_tokens).
+            zone_breakdown["workspace_tree"] = {"tokens": tree_tokens}
+            breakdown["workspace_tree"] = tree_tokens
         if total_art_tokens > 0:
-            zone_breakdown["artefacts"] = {
+            zone_breakdown["artefact_files"] = {
                 "tokens": total_art_tokens,
-                "types": active_artefacts_by_type
+                "types": active_artefacts_by_type,
             }
 
         # Attribute artefact tokens to the human-facing categories. Skills and
@@ -661,24 +905,6 @@ class UtilsMixin:
             "tokens": sys_tokens,
             "breakdown": zone_breakdown
         }
-
-        # Estimate the workspace tree share of the system context. The tree is a
-        # compact listing; measuring it separately lets a UI surface how much of
-        # the window the FILESYSTEM MAP alone occupies. Best-effort: the tree is
-        # not always buildable (e.g. no workspace), in which case it is 0.
-        try:
-            artefacts_zone = self.artefacts.build_artefacts_context_zone()
-            if artefacts_zone:
-                # The tree block is delimited by the workspace marker lines.
-                tree_match = re.search(
-                    r"workspace/.*?(?=\n<file\b|\n###\[|\Z)",
-                    artefacts_zone,
-                    flags=re.DOTALL,
-                )
-                if tree_match:
-                    breakdown["workspace_tree"] = _tokenize(tree_match.group(0))
-        except Exception:
-            breakdown["workspace_tree"] = 0
 
         branch_tip_id = branch_tip_id or self.active_branch_id
         history_tokens = 0

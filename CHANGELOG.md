@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-15 10:54]
+
+- refactor: restructure context compression and token reporting docs and improve artifact handling
+
 ## [2026-12-15 05:58]
 
 - chore: bump version to 1.23.6

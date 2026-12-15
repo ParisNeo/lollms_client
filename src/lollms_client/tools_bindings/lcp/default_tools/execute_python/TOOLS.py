@@ -444,8 +444,37 @@ def _classify_risk_categories(risky_reason: Optional[str]) -> frozenset:
     if not risky_reason:
         return frozenset()
     lowered = risky_reason.lower()
+    # Self-contained lookup: some callers (restriction harness / early policy
+    # probes) extract this function without seeding the module-level signal
+    # table. Resolve it dynamically and fall back to an inline literal so the
+    # classifier never raises NameError. The live module dict wins when present.
+    signals_table = globals().get("_RISK_CATEGORY_SIGNALS") or {
+        "network": (
+            "socket", "ssl", "requests", "urllib", "urllib3", "httpx",
+            "aiohttp", "ftplib", "smtplib", "telnetlib", "paramiko", "fabric",
+            "Low-level system access",
+        ),
+        "process": (
+            "spawn external processes", "subprocess", "multiprocessing", "pty",
+            "commands", "os.system", "os.popen", "os.spawn", "os.exec",
+            "os.kill", "system/process command",
+        ),
+        "dynamic": (
+            "importlib", "runpy", "imp", "pkgutil", "zipimport",
+            "Dynamic import", "Dynamic access to risky attribute",
+        ),
+        "system": ("psutil", "webbrowser", "ctypes", "winreg"),
+        "env": (
+            "environment variable", "os.environ", "os.putenv", "os.unsetenv",
+        ),
+        "filesystem": (
+            "host filesystem", "outside the workspace", "filesystem escape",
+            "path outside", "absolute host path",
+        ),
+        "delete": ("deletes files", "deletes directories", "recursive delete"),
+    }
     matched = set()
-    for category, signals in _RISK_CATEGORY_SIGNALS.items():
+    for category, signals in signals_table.items():
         if any(sig.lower() in lowered for sig in signals):
             matched.add(category)
     return frozenset(matched) if matched else frozenset({lowered.strip()})
@@ -628,13 +657,20 @@ def set_restriction_defaults(defaults: Optional[Dict[str, str]]) -> None:
     if not defaults:
         _DISCUSSION_RESTRICTION_DEFAULTS = {}
         return
+    # Canonical family set. Prefer the module-level constant, but fall back to
+    # the literal so this function stays self-contained when compiled in
+    # isolation (e.g. AST-extracted by the restriction-defaults test suite).
+    families = globals().get(
+        "_RESTRICTION_FAMILIES",
+        frozenset({"network", "process", "filesystem", "env", "delete"}),
+    )
     allowed_statuses = {"allow", "ask", "deny"}
     clean: Dict[str, str] = {}
     if isinstance(defaults, dict):
         for family, status in defaults.items():
             fam = str(family).lower().strip()
             st = str(status).lower().strip()
-            if fam in _RESTRICTION_FAMILIES and st in allowed_statuses:
+            if fam in families and st in allowed_statuses:
                 clean[fam] = st
     _DISCUSSION_RESTRICTION_DEFAULTS = clean
 
@@ -756,13 +792,40 @@ def _is_category_approved(risky_reason: Optional[str], source: Optional[str] = N
         categories.add("env")
     if not categories:
         return True  # benign — no category, no prompt
-    # ── Deletion always forces the prompt. ──
+    # �"?�"? Deletion always forces the prompt. �"?�"?
     # Not part of `_get_approved_categories()` de facto (it is never added by
-    # `_approve_categories` — see the check below), but stated explicitly so
+    # `_approve_categories` �?" see the check below), but stated explicitly so
     # the invariant is self-documenting at the dispatch site.
-    if "delete" in categories and "delete" not in _get_approved_categories():
+    #
+    # NOTE: resolve the helper through the module globals at call time (with a
+    # local fallback) so this function keeps working when it is loaded into a
+    # seeded / partial namespace (e.g. tests) that does not itself provide
+    # `_get_approved_categories`.
+    _get_cats = globals().get("_get_approved_categories")
+    if _get_cats is None:
+        _get_cats = lambda: frozenset(globals().get("_APPROVED_CATEGORIES", frozenset()))
+    if "delete" in categories and "delete" not in _get_cats():
         return False
-    approved = _get_approved_categories() - {"delete"}
+    # Merge in families the discussion policy explicitly marks ``"allow"`` so a
+    # ``{"network": "allow"}`` default auto-approves without a prompt (``delete``
+    # and ``env`` remain prompt-gated above / by the caller).
+    _allowed_fams = globals().get("_allowed_families")
+    allowed_extra = frozenset()
+    if _allowed_fams is not None:
+        try:
+            allowed_extra = frozenset(_allowed_fams(risky_reason, source=source))
+        except Exception:
+            allowed_extra = frozenset()
+    else:
+        # Fallback for partial/seeded namespaces (e.g. AST-extracted tests) that
+        # do not provide `_allowed_families`: inline the equivalent — the present
+        # categories that the discussion policy maps to ``"allow"``.
+        _policy = globals().get("_DISCUSSION_RESTRICTION_DEFAULTS") or {}
+        if _policy:
+            allowed_extra = frozenset(
+                c for c in categories if _policy.get(c) == "allow"
+            )
+    approved = (_get_cats() | allowed_extra) - {"delete"}
     return (categories - {"delete"}).issubset(approved)
 
 

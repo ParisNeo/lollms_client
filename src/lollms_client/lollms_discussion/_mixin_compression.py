@@ -169,6 +169,11 @@ class CompressionMixin:
             },
         )
 
+        # Auto-build a summarizer from the live binding so callers can invoke
+        # compression with only `model`/`personality` (no explicit fn needed).
+        if summarize_fn is None and strategy != "files":
+            summarize_fn = self._default_summarizer(model=model, personality=personality)
+
         try:
             return self._run_compression_pass(
                 tip=tip,
@@ -185,6 +190,79 @@ class CompressionMixin:
                 meta={"stage": "apply", "error": str(exc)},
             )
             return {"status": "failed", "reason": str(exc)}
+
+    def _default_summarizer(
+        self,
+        *,
+        model: Optional[str] = None,
+        personality: Optional[Any] = None,
+    ) -> Optional[Callable[[str, int, int], str]]:
+        """Build a summarize_fn bound to this discussion's own LLM client.
+
+        Returns ``None`` when no usable binding (``self.lollmsClient``) exposes
+        ``generate_text`` — in that case history folding falls back to file /
+        image unloading only, exactly as when the caller omits ``summarize_fn``.
+        The resulting callable has the ``(text, index, total) -> str`` contract
+        expected by ``_maybe_fold_history``.
+        """
+        client = getattr(self, "lollmsClient", None)
+        if client is None or not hasattr(client, "generate_text"):
+            return None
+
+        def _summarize(text: str, index: int, total: int) -> str:
+            if index == -1:
+                prompt = (
+                    "Merge the following partial summaries into a single coherent "
+                    "synopsis of the earlier conversation. Preserve decisions, "
+                    "facts, identifiers and open questions; drop chatter.\n\n"
+                    f"{text}"
+                )
+            else:
+                prompt = (
+                    f"Summarize conversation chunk {index + 1} of {total} "
+                    "concisely. Preserve decisions, facts, identifiers and open "
+                    "questions; drop chit-chat.\n\n"
+                    f"{text}"
+                )
+            return client.generate_text(prompt, model_name=model) or ""
+
+        return _summarize
+
+    def compress_context_with(
+        self,
+        *,
+        model: Optional[str] = None,
+        personality: Optional[Any] = None,
+        threshold: float = DEFAULT_COMPRESSION_THRESHOLD,
+        force: bool = True,
+        strategy: str = "auto",
+        branch_tip_id: Optional[Any] = None,
+        max_chunk_chars: int = _DEFAULT_MAX_CHUNK_CHARS,
+        callback: Optional[Callable] = None,
+        event_mode: EventMode = EventMode.FULL_CALLBACK_MODE,
+    ) -> Dict[str, Any]:
+        """Compress the active branch's context using this discussion's own LLM.
+
+        Convenience wrapper around :meth:`compress_context` that needs only the
+        ``model`` and ``personality`` (the same pair accepted by
+        :meth:`get_context_status`) and performs an *internal* summarization via
+        the bound ``self.lollmsClient``. Defaults to ``force=True`` so it always
+        acts when called explicitly, regardless of the current usage ratio.
+
+        Returns the same dict as :meth:`compress_context`.
+        """
+        return self.compress_context(
+            threshold=threshold,
+            force=force,
+            strategy=strategy,
+            model=model,
+            personality=personality,
+            branch_tip_id=branch_tip_id,
+            summarize_fn=None,
+            max_chunk_chars=max_chunk_chars,
+            callback=callback,
+            event_mode=event_mode,
+        )
 
     def invalidate_compression(self, *, reason: str = "manual") -> bool:
         """Drop any persisted compression marker. Returns True if one existed."""

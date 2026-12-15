@@ -2052,11 +2052,13 @@ def _write_stdout(text: str) -> bool:
 #: across dozens of chunks and leaks its body. The renderer therefore keeps its
 #: own latch: it opens on any of these prefixes and closes on the matching end.
 _TOOL_ENVELOPE_OPEN = re.compile(
-    r"<\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation)\b[^>]*>",
+    r"<\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation"
+    r"|artefact|artifact)\b[^>]*>",
     re.IGNORECASE,
 )
 _TOOL_ENVELOPE_CLOSE = re.compile(
-    r"</\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation)\s*>",
+    r"</\s*(tool_[a-z0-9_]+|tool|tool_result|processing|command|explanation"
+    r"|artefact|artifact)\s*>",
     re.IGNORECASE,
 )
 _TOOL_ENVELOPE_SELF_CLOSING = re.compile(
@@ -2075,11 +2077,15 @@ class _ToolCallScrubber:
     """
 
     #: A chunk ending in a tag fragment is held until the next chunk completes it.
-    _PARTIAL_TAIL = re.compile(r"<[^<>]{0,64}$")
+    #: The cap must exceed the longest realistic envelope opener — `<processing
+    #: type="artefact" title="..." language="" operation="...">` is 83 chars — or
+    #: a streamed opener split across chunks leaks as visible text before `>`.
+    _PARTIAL_TAIL = re.compile(r"<[^<>]{0,256}$")
 
     def __init__(self) -> None:
         self._depth = 0
         self._held = ""
+        self._held_in_envelope = False
 
     def feed(self, chunk: str) -> str:
         """Returns the displayable remainder of `chunk` (possibly empty)."""
@@ -2089,12 +2095,19 @@ class _ToolCallScrubber:
         text = self._held + chunk
         self._held = ""
 
-        # Hold back a dangling partial tag so it can be matched next round.
+        # Hold back a dangling partial tag so it can be matched next round. A
+        # fragment captured while inside an envelope (e.g. a malformed
+        # `</artifact` written instead of the envelope's real close) must be
+        # tracked as such: `flush()` drops it rather than leaking machine syntax.
         tail = ""
         partial = self._PARTIAL_TAIL.search(text)
         if partial and ">" not in partial.group(0):
             tail = partial.group(0)
             text = text[: partial.start()]
+            in_envelope_at_tail = self._depth > 0
+        else:
+            in_envelope_at_tail = False
+
 
         out: list[str] = []
         cursor = 0
@@ -2129,12 +2142,21 @@ class _ToolCallScrubber:
             cursor = nxt.end()
 
         self._held = tail
+        self._held_in_envelope = in_envelope_at_tail
         return "".join(out)
 
     def flush(self) -> str:
-        """Releases any held partial fragment (end of a response)."""
+        """Releases any held partial fragment (end of a response).
+
+        A fragment captured *inside* an envelope is machine syntax (a broken
+        close tag left dangling by the model) and is discarded, never shown;
+        only a genuine visible fragment (e.g. a lone `<`) is released.
+        """
         held, self._held = self._held, ""
         self._depth = 0
+        if self._held_in_envelope:
+            self._held_in_envelope = False
+            return ""
         return held
 
 
