@@ -26,6 +26,38 @@ _MAX_CONTEXT_LINES = 50
 _MAX_RETURN_CHARS = 20000
 _HIDDEN_PART_RE = re.compile(r"(?:^|/)(?:\.versions|__pycache__|\.git)(?:/|$)", re.IGNORECASE)
 
+# Bytes scanned when sniffing for binary content. A NUL byte or a high ratio
+# of non-decodable bytes in this head window marks the file as binary.
+_SNIFF_BYTES = 8192
+
+
+# Each office/media format is parsed by a dedicated LCP toolset. The reader tool
+# name MUST match the real callable in that toolset, and the flag names the
+# capability that must be enabled for the toolset to be mounted in the session.
+# Forwarding is only a *suggestion*: the target toolset may not be loaded, so the
+# hint is phrased conditionally rather than as a hard instruction.
+_BINARY_KIND_BY_EXT = {
+    ".doc": ("Word document", "word_tools", "tool_read_word", "enable_word"),
+    ".docx": ("Word document", "word_tools", "tool_read_word", "enable_word"),
+    ".docm": ("Word document", "word_tools", "tool_read_word", "enable_word"),
+    ".xls": ("Excel workbook", "excel_tools", "tool_read_excel", "enable_excel"),
+    ".xlsx": ("Excel workbook", "excel_tools", "tool_read_excel", "enable_excel"),
+    ".xlsm": ("Excel workbook", "excel_tools", "tool_read_excel", "enable_excel"),
+    ".ods": ("Excel workbook", "excel_tools", "tool_read_excel", "enable_excel"),
+    ".ppt": ("PowerPoint presentation", "powerpoint_tools", "tool_read_powerpoint", "enable_powerpoint"),
+    ".pptx": ("PowerPoint presentation", "powerpoint_tools", "tool_read_powerpoint", "enable_powerpoint"),
+    ".pptm": ("PowerPoint presentation", "powerpoint_tools", "tool_read_powerpoint", "enable_powerpoint"),
+    ".odp": ("PowerPoint presentation", "powerpoint_tools", "tool_read_powerpoint", "enable_powerpoint"),
+    ".pdf": ("PDF document", "as_is_document_tools", "tool_read_document_content", "enable_as_is_document"),
+    ".pbix": ("Power BI model", "powerbi_tools", "tool_powerbi_read_model", "enable_powerbi"),
+    ".pbit": ("Power BI model", "powerbi_tools", "tool_powerbi_read_model", "enable_powerbi"),
+    ".eml": ("email message", "outlook_tools", "tool_outlook_read_email", "enable_outlook"),
+    ".msg": ("email message", "outlook_tools", "tool_outlook_read_email", "enable_outlook"),
+}
+
+# Extensionless or unknown-binary kinds get a generic hint.
+_GENERIC_BINARY_HINT = "a dedicated reader tool for that file type"
+
 
 def init_tools_library(config: dict = None) -> None:
     return None
@@ -88,8 +120,108 @@ def _not_found_error(file_name: str) -> Dict[str, Any]:
     }
 
 
-def _safe_read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="ignore")
+def _looks_binary(path: Path) -> bool:
+    """
+    Returns True when the file head cannot be interpreted as human-readable
+    text. Detects NUL bytes (definitive for binary) and a high ratio of
+    non-UTF-8-decodable bytes within the first _SNIFF_BYTES.
+    """
+    try:
+        head = path.read_bytes()[:_SNIFF_BYTES]
+    except Exception:
+        # If we cannot even read bytes, let downstream report the error.
+        return False
+    if not head:
+        return False
+    if b"\x00" in head:
+        return True
+    try:
+        head.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        # Count how many bytes fail UTF-8; a small tail truncation in an
+        # otherwise-text file is not enough to call it binary.
+        sample = head.decode("utf-8", errors="replace")
+        bad = sum(1 for ch in sample if ch == "\ufffd")
+        return bad / max(len(sample), 1) > 0.30
+
+
+def _binary_metadata(path: Path, file_name: str) -> Dict[str, Any]:
+    """
+    Builds a structured metadata response for a binary file. When a dedicated
+    reader toolset exists for the format, it is reported as a *conditional*
+    suggestion: the toolset is only callable if it is mounted in the current
+    session (i.e. its capability flag is enabled). Otherwise it is reported as
+    metadata only.
+    """
+    ext = path.suffix.lower()
+    entry = _BINARY_KIND_BY_EXT.get(ext)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = -1
+
+    if entry is None:
+        kind = "binary file"
+        recommended_tool = None
+        metadata = {
+            "success": False,
+            "is_binary": True,
+            "file_name": file_name,
+            "file_kind": kind,
+            "extension": ext,
+            "size_bytes": size,
+            "recommended_tool": None,
+            "error": (
+                f"Cannot read '{file_name}' as text: it is binary "
+                f"(extension '{ext or 'none'}'). It cannot be inspected as "
+                f"plain text; use {_GENERIC_BINARY_HINT} that supports this format."
+            ),
+        }
+        return metadata
+
+    kind, toolset, reader, flag = entry
+    recommended_tool = f"{toolset}.{reader}"
+    metadata = {
+        "success": False,
+        "is_binary": True,
+        "file_name": file_name,
+        "file_kind": kind,
+        "extension": ext,
+        "size_bytes": size,
+        # The reader tool is only a *candidate*: it is usable only when its
+        # toolset is actually mounted in this session (flag enabled). Callers
+        # must verify it is present among the active tools before invoking it.
+        "recommended_tool": recommended_tool,
+        "recommended_toolset": toolset,
+        "required_flag": flag,
+        "error": (
+            f"Cannot read '{file_name}' as text: it is a binary {kind} "
+            f"(extension '{ext}'). This inspect_text tool reads plain text "
+            f"only and cannot extract this format. Do NOT guess its content. "
+            f"If a '{kind}' reader tool is among your currently active tools "
+            f"(the '{toolset}' toolset is mounted when the '{flag}' capability "
+            f"is enabled), use it to read the file. If no such reader tool is "
+            f"active, the file cannot be inspected here; tell the user the "
+            f"'{flag}' capability must be enabled to read '{file_name}'."
+        ),
+    }
+    return metadata
+
+
+def _load_text_or_metadata(path: Path, file_name: str) -> Dict[str, Any]:
+    """
+    Unified loader: returns {'text': <str>} for readable text files or
+    {'binary': <metadata dict>} for binary files. On read failure returns
+    {'error': <message>}. Callers branch on the single populated key.
+    """
+    if _looks_binary(path):
+        return {"binary": _binary_metadata(path, file_name)}
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception as read_err:
+        return {"error": f"Failed to read '{file_name}': {read_err}"}
+    return {"text": text}
 
 
 def _windowed_header(file_name: str, total_units: int, unit_name: str, start: int, end: int) -> str:
@@ -130,10 +262,12 @@ def tool_read_lines(
     if resolved is None:
         return _not_found_error(file_name)
 
-    try:
-        text = _safe_read_text(resolved)
-    except Exception as read_err:
-        return {"success": False, "error": f"Failed to read '{file_name}': {read_err}"}
+    loaded = _load_text_or_metadata(resolved, file_name)
+    if "binary" in loaded:
+        return loaded["binary"]
+    if "error" in loaded:
+        return {"success": False, "error": loaded["error"]}
+    text = loaded["text"]
 
     lines = text.splitlines()
     total = len(lines)
@@ -173,10 +307,12 @@ def tool_read_chars(
     if resolved is None:
         return _not_found_error(file_name)
 
-    try:
-        text = _safe_read_text(resolved)
-    except Exception as read_err:
-        return {"success": False, "error": f"Failed to read '{file_name}': {read_err}"}
+    loaded = _load_text_or_metadata(resolved, file_name)
+    if "binary" in loaded:
+        return loaded["binary"]
+    if "error" in loaded:
+        return {"success": False, "error": loaded["error"]}
+    text = loaded["text"]
 
     total = len(text)
     if total == 0:
@@ -223,10 +359,12 @@ def tool_grep_file(
     except re.error as compile_err:
         return {"success": False, "error": f"Invalid regular expression '{pattern}': {compile_err}"}
 
-    try:
-        text = _safe_read_text(resolved)
-    except Exception as read_err:
-        return {"success": False, "error": f"Failed to read '{file_name}': {read_err}"}
+    loaded = _load_text_or_metadata(resolved, file_name)
+    if "binary" in loaded:
+        return loaded["binary"]
+    if "error" in loaded:
+        return {"success": False, "error": loaded["error"]}
+    text = loaded["text"]
 
     lines = text.splitlines()
     total = len(lines)
