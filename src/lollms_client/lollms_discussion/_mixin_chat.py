@@ -11326,7 +11326,7 @@ class ChatMixin:
             feature_rules += (
                 "\n=== ACTION INTEGRITY PROTOCOL (CRITICAL) ===\n"
                 "1. **USE REAL TAGS**: To create artifacts, you MUST use `<artifact name=\"...\">` XML tags. To call tools, use `<tool>`. Saying you will do something in text without emitting tags produces NO changes.\n"
-                "2. **TAG ISOLATION**: Functional tags (`<artifact>`, `<tool>`) MUST NEVER appear inside midt blocks. They must ONLY appear in the final response body AFTER the closing 亢 tag.\n"
+                "2. **TAG ISOLATION**: Functional tags (`<artifact>`, `<tool>`) MUST NEVER appear inside midt blocks. They must ONLY appear in the final response body AFTER the closing `</processing>` tag.\n"
             )
 
         # ── 🌳 COMPACT WORKSPACE TREE DOCTRINE ──

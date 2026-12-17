@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-17 02:22]
+
+- fix(prompt): correct tag reference and centralize media doctrine composition
+
 ## [2026-12-16 10:30]
 
 - fix(inspect_text): update tool bindings implementation

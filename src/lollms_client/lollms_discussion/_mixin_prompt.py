@@ -572,7 +572,7 @@ RULES:
             "Use [Active Artefacts] list as your ONLY technical reference. Ignore conflicting history.",
             "",
             "=== MULTI-TIER VISIBILITY & UNLOCK PROTOCOL (CRITICAL) ===",
-            "To optimize your context window budget, ALL newly generated or updated artifacts are non-visible and hidden [U] by default.",
+            "To optimize your context window budget, newly generated or updated artifacts default to visibility=tree_unlockable (shown in the tree as [U], excluded from context until loaded). Override with the visibility attribute when a different tier is needed.",
             "Files in the 'Workspace Directory Tree Index' carry visibility markers:",
             "  - [C] Fully Loaded: You have full verbatim read-ready access to this file's code/content below.",
             "  - [M] Signature / Metadata Only (Exposes schemas, layouts, or code signatures below)",
@@ -822,20 +822,10 @@ RULES:
             "=== END IMAGE INSTRUCTIONS ===",
             "",
         ]
-        image_block = "\n".join(lines)
-
-        # ── 🎵 MEDIA DOCTRINE TAIL (music / speech / video) ──
-        # The host assembly invokes this method as the single media-doctrine
-        # seam. Each sibling builder self-gates on its own capability probe,
-        # so the media tags are advertised ONLY when a ttm/tts/ttv profile is
-        # active (or lazily mountable). No recursion: none of the siblings
-        # call back into this method.
-        media_tail = (
-            self._build_music_generation_instructions()
-            + self._build_speech_generation_instructions()
-            + self._build_video_generation_instructions()
-        )
-        return image_block + media_tail
+        # Image doctrine only. Sibling media doctrines (music / speech / video)
+        # are composed by the orchestrator `_build_media_generation_instructions`
+        # so each block is emitted exactly once per session.
+        return "\n".join(lines)
 
     def _build_music_generation_instructions(self) -> str:
         """Music (TTM) doctrine — advertised only when a TTM profile is active."""
@@ -993,11 +983,14 @@ RULES:
 
     def _build_media_generation_instructions(self) -> str:
         """
-        Orchestrator: full media doctrine (image + music + speech + video).
+        Single authoritative media-doctrine seam: image + music + speech + video.
 
-        Each block self-gates on its own capability probe; returns "" when no
-        media capability exists at all. Safe alias of the public image seam —
-        neither path recurses.
+        Each block self-gates on its own capability probe, so a section is
+        advertised ONLY when the matching profile is active (or lazily
+        mountable). Returns "" when no media capability exists at all. This is
+        the ONLY place that composes all four blocks — every sibling builder is
+        image/music/speech/video-only, which guarantees each tag family is
+        emitted exactly once per session.
         """
         return (
             self._build_image_generation_instructions()
