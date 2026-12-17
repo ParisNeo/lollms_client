@@ -299,6 +299,10 @@ All notable changes to this project will be documented in this file.
 
 - fix(inspect_text): update tool bindings implementation
 
+## [2026-12-16 16:57]
+
+- Fix: bumping the client version to v1.23.7 in `__init__.py`.
+
 ## [2026-12-15 15:36]
 
 - feat(lcp): add document editor toolset and update bindings
