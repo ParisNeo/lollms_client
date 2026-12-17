@@ -293,6 +293,10 @@ All notable changes to this project will be documented in this file.
 
 ## [2026-12-17 02:22]
 
+- chore: bump version to 1.23.8
+
+## [2026-12-17 02:22]
+
 - fix(prompt): correct tag reference and centralize media doctrine composition
 
 ## [2026-12-16 10:30]
