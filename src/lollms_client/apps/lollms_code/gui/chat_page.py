@@ -2162,8 +2162,20 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             return ""
         # 1. Strip complete processing blocks
         cleaned = re.sub(r"<processing.*?</processing>", "", text, flags=re.DOTALL | re.IGNORECASE)
-        # 2. Strip any trailing or unclosed processing tag block
-        cleaned = re.sub(r"<processing[^>]*>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        # 2. Handle an UNCLOSED <processing ...> opener WITHOUT truncating prose.
+        #    (Previous rule used a greedy ".*$" which silently deleted the rest of
+        #     the message whenever a model left an opener unclosed -> blank bubble.)
+        _m = list(re.finditer(r"<processing\b", cleaned, flags=re.IGNORECASE))
+        if _m:
+            _last = _m[-1]
+            _tail = cleaned[_last.start():]
+            _gt = _tail.find(">")
+            if _gt != -1:
+                # Opener token present but block never closed -> drop ONLY the opener.
+                cleaned = cleaned[:_last.start()] + _tail[_gt + 1:]
+            else:
+                # Mid-token stream (<processing / <processing intent ...): tiny tail.
+                cleaned = cleaned[:_last.start()]
         # 3. Strip any stray closing tags or status comments
         cleaned = re.sub(r"</?processing[^>]*>", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"<!--\s*status:[^>]*-->", "", cleaned, flags=re.IGNORECASE)
@@ -2567,7 +2579,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 if ev.data.get("was_processed"):
                     continue
                 chunk_text = ev.data.get("text", "")
-                if not chunk_text or "<processing" in chunk_text or "</processing>" in chunk_text or "<!-- status:" in chunk_text:
+                if not chunk_text or "<!-- status:" in chunk_text:
                     continue
 
                 # Strip out raw tool JSON that might have bypassed low-level filters

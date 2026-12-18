@@ -9,6 +9,7 @@ import mimetypes
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -395,6 +396,35 @@ class VLLMBinding(LollmsLLMBinding):
         self.cpu_offload_gb = effective_kwargs.get("cpu_offload_gb")
         self.trust_remote_code = effective_kwargs.get("trust_remote_code")
         self.enforce_eager = effective_kwargs.get("enforce_eager")
+
+        # ── Per-model launch settings (mirroring the vllm_for_linux launchers) ──
+        # max_model_len may be given as the literal "auto" (the reference scripts
+        # use MAX_MODEL_LEN=auto). Normalize it to None so the flag is omitted and
+        # vLLM derives the context window from the model config.
+        if isinstance(self.max_model_len, str) and self.max_model_len.strip().lower() == "auto":
+            self.max_model_len = None
+        self.served_model_name = effective_kwargs.get("served_model_name")
+        self.tokenizer_mode = effective_kwargs.get("tokenizer_mode")
+        self.config_format = effective_kwargs.get("config_format")
+        self.load_format = effective_kwargs.get("load_format")
+        self.default_chat_template_kwargs = effective_kwargs.get("default_chat_template_kwargs")
+        self.disable_custom_all_reduce = effective_kwargs.get("disable_custom_all_reduce")
+        self.enable_auto_tool_choice = effective_kwargs.get("enable_auto_tool_choice", False)
+        self.limit_mm_per_prompt = effective_kwargs.get("limit_mm_per_prompt")
+        self.generation_config = effective_kwargs.get("generation_config")
+        self.cuda_visible_devices = effective_kwargs.get("cuda_visible_devices")
+        self.extra_server_args = self._coerce_extra_server_args(effective_kwargs.get("extra_server_args"))
+        self.server_env_vars = self._coerce_env_vars(effective_kwargs.get("server_env_vars"))
+
+        # ── Run the vLLM daemon (and pipmaster installs) inside a specific venv ──
+        # When set, daemons are launched with that venv's interpreter and package
+        # installs go through pipmaster's venv-targeted PackageManager instead of
+        # the current process' sys.executable.
+        raw_venv_path = effective_kwargs.get("venv_path")
+        self.venv_path: Optional[Path] = None
+        if isinstance(raw_venv_path, (str, Path)) and str(raw_venv_path).strip():
+            self.venv_path = self.resolve_system_path(str(raw_venv_path).strip())
+
         self.idle_timeout = to_float(effective_kwargs.get("idle_timeout"), 600.0)
         if self.idle_timeout is None:
             self.idle_timeout = 600.0
@@ -439,6 +469,81 @@ class VLLMBinding(LollmsLLMBinding):
             self._attach_external_service()
 
         atexit.register(self.cleanup_client_registration)
+
+    @staticmethod
+    def _coerce_extra_server_args(raw: Any) -> List[str]:
+        """Normalizes ``extra_server_args`` (string or list) into a flat CLI-token list."""
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return shlex.split(raw) if raw.strip() else []
+        if isinstance(raw, (list, tuple)):
+            tokens: List[str] = []
+            for item in raw:
+                s = str(item).strip()
+                if s:
+                    tokens.append(s)
+            return tokens
+        return [str(raw)]
+
+    @staticmethod
+    def _coerce_env_vars(raw: Any) -> Dict[str, str]:
+        """Normalizes ``server_env_vars`` (dict or "K=V" lines) into a string→string map."""
+        if raw is None:
+            return {}
+        if isinstance(raw, dict):
+            return {
+                str(k): str(v)
+                for k, v in raw.items()
+                if k is not None and v is not None
+            }
+        if isinstance(raw, str):
+            env: Dict[str, str] = {}
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                if key:
+                    env[key] = value.strip()
+            return env
+        return {}
+
+    def _get_venv_python(self) -> Optional[str]:
+        """Returns the interpreter path of ``venv_path`` when configured, else None."""
+        if self.venv_path is None:
+            return None
+        if platform.system() == "Windows":
+            candidate = self.venv_path / "Scripts" / "python.exe"
+        else:
+            candidate = self.venv_path / "bin" / "python"
+        if candidate.exists():
+            return str(candidate)
+        return None
+
+    def _get_launch_python(self) -> str:
+        """Interpreter used to spawn the vLLM daemon (venv python if configured, else current)."""
+        venv_python = self._get_venv_python()
+        if venv_python:
+            return venv_python
+        if self.venv_path is not None:
+            ASCIIColors.warning(
+                f"[vLLM] Configured venv_path '{self.venv_path}' has no python interpreter; "
+                "falling back to the current interpreter."
+            )
+        return sys.executable
+
+    def _build_server_env(self) -> Dict[str, str]:
+        """Builds the environment for the daemon process: inherited env + per-model overrides."""
+        env = dict(os.environ)
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if self.cuda_visible_devices is not None:
+            devices = str(self.cuda_visible_devices).strip()
+            if devices:
+                env["CUDA_VISIBLE_DEVICES"] = devices
+        env.update(self.server_env_vars)
+        return env
 
     @staticmethod
     def _load_preset_defaults(preset_id: Optional[str]) -> Dict[str, Any]:
@@ -622,13 +727,15 @@ class VLLMBinding(LollmsLLMBinding):
         CRITICAL: All arguments with None, empty string, or False boolean values are filtered out.
         """
         cmd: List[str] = [
-            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            self._get_launch_python(), "-m", "vllm.entrypoints.openai.api_server",
             "--model", str(model_name),
             "--host", str(self.host),
             "--port", str(port),
         ]
         if served_model_name:
             cmd.extend(["--served-model-name", str(served_model_name)])
+        elif self.served_model_name:
+            cmd.extend(["--served-model-name", str(self.served_model_name)])
 
         def _add_arg(flag: str, val: Any) -> None:
             if val is None:
@@ -664,6 +771,18 @@ class VLLMBinding(LollmsLLMBinding):
         _add_arg("--cpu-offload-gb", self.cpu_offload_gb)
         _add_arg("--trust-remote-code", self.trust_remote_code)
         _add_arg("--enforce-eager", self.enforce_eager)
+        _add_arg("--tokenizer-mode", self.tokenizer_mode)
+        _add_arg("--config-format", self.config_format)
+        _add_arg("--load-format", self.load_format)
+        _add_arg("--default-chat-template-kwargs", self.default_chat_template_kwargs)
+        _add_arg("--disable-custom-all-reduce", self.disable_custom_all_reduce)
+        _add_arg("--enable-auto-tool-choice", self.enable_auto_tool_choice)
+        _add_arg("--limit-mm-per-prompt", self.limit_mm_per_prompt)
+        _add_arg("--generation-config", self.generation_config)
+
+        # Verbatim operator-supplied CLI tokens escape hatch (last, so they win).
+        if self.extra_server_args:
+            cmd.extend(self.extra_server_args)
 
         return cmd
 
@@ -678,6 +797,7 @@ class VLLMBinding(LollmsLLMBinding):
         popen_kwargs: Dict[str, Any] = {
             "stdout": log_f,
             "stderr": subprocess.STDOUT,
+            "env": self._build_server_env(),
         }
         if platform.system() == "Windows":
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -1351,6 +1471,17 @@ class VLLMBinding(LollmsLLMBinding):
             report("error", msg, 0)
             return {"status": False, "message": msg}
 
+        # When a dedicated venv is configured, delegate installation to pipmaster's
+        # venv-targeted PackageManager instead of shelling out to uv/pip.
+        if self.venv_path is not None:
+            return self._install_vllm_via_pipmaster(
+                venv_path=str(self.venv_path),
+                force=force,
+                cuda_version=cuda_version,
+                report=report,
+                progress_callback=progress_callback,
+            )
+
         # Check if already installed and not forced
         if not force:
             try:
@@ -1362,44 +1493,96 @@ class VLLMBinding(LollmsLLMBinding):
             except ImportError:
                 pass
 
+        installer_cmd = self._build_installer_command(force=force, cuda_version=cuda_version, python_exe=sys.executable)
+        return self._run_installer_command(installer_cmd, report, progress_callback, "installing")
+
+    @staticmethod
+    def _build_installer_command(
+        force: bool,
+        cuda_version: str,
+        python_exe: str,
+    ) -> List[str]:
+        """Builds the uv/pip install command for vLLM for the given interpreter."""
         has_uv = shutil.which("uv") is not None
-        installer_cmd: List[str] = []
-
         if has_uv:
-            report("working", "Using uv package manager for installation...", 25)
-            installer_cmd = ["uv", "pip", "install", "vllm"]
+            cmd = ["uv", "pip", "install", "vllm"]
             if cuda_version:
-                installer_cmd.append(f"--torch-backend={cuda_version}")
+                cmd.append(f"--torch-backend={cuda_version}")
         else:
-            report("working", "Using standard pip installer...", 25)
-            installer_cmd = [sys.executable, "-m", "pip", "install", "vllm"]
+            cmd = [python_exe, "-m", "pip", "install", "vllm"]
             if force:
-                installer_cmd.append("--force-reinstall")
+                cmd.append("--force-reinstall")
+        return cmd
 
-        report("working", f"Executing: {' '.join(installer_cmd)}", 40)
+    def _run_installer_command(
+        self,
+        cmd: List[str],
+        report: Callable[[str, str, int], None],
+        progress_callback: Optional[Callable[[dict], None]],
+        verb: str,
+    ) -> Dict[str, Any]:
+        """Runs a package-manager command, streaming progress lines to the callback."""
+        report("working", f"Executing: {' '.join(cmd)}", 40)
         try:
-            proc = subprocess.Popen(
-                installer_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             for line in proc.stdout:
                 line_str = line.strip()
                 if line_str and progress_callback:
-                    progress_callback({"status": "installing", "message": line_str, "completed": 60, "total": 100})
+                    progress_callback({"status": verb, "message": line_str, "completed": 60, "total": 100})
 
             proc.wait()
             if proc.returncode == 0:
-                report("success", "vLLM successfully installed.", 100)
-                return {"status": True, "message": "vLLM successfully installed."}
-            else:
-                err_msg = f"Installation command failed with exit code {proc.returncode}."
-                report("error", err_msg, 0)
-                return {"status": False, "message": err_msg}
+                msg = f"vLLM successfully {verb}."
+                report("success", msg, 100)
+                return {"status": True, "message": msg}
+            err_msg = f"Package command failed with exit code {proc.returncode}."
+            report("error", err_msg, 0)
+            return {"status": False, "message": err_msg}
         except Exception as e:
             trace_exception(e)
-            report("error", f"Installation failed: {e}", 0)
+            report("error", f"Package command failed: {e}", 0)
+            return {"status": False, "message": str(e)}
+
+    def _install_vllm_via_pipmaster(
+        self,
+        venv_path: str,
+        force: bool,
+        cuda_version: str,
+        report: Callable[[str, str, int], None],
+        progress_callback: Optional[Callable[[dict], None]],
+    ) -> Dict[str, Any]:
+        """Installs vLLM into a dedicated venv using pipmaster's venv API."""
+        report("working", f"Using pipmaster to target venv: {venv_path}", 25)
+        try:
+            pm_venv = pm.get_pip_manager_with_venv(venv_path, create_if_not_exist=False)
+            if not force and pm_venv.is_installed("vllm"):
+                ver = pm_venv.get_installed_version("vllm")
+                msg = f"vLLM is already installed in venv (version {ver}). Use force=True to re-install."
+                report("success", msg, 100)
+                return {"status": True, "message": msg}
+
+            extra_args: List[str] = []
+            if cuda_version and cuda_version != "auto":
+                extra_args.append(f"--torch-backend={cuda_version}")
+            if progress_callback:
+                progress_callback({"status": "installing", "message": f"Installing vLLM into {venv_path}...", "completed": 40, "total": 100})
+
+            success = pm_venv.install(
+                "vllm",
+                force_reinstall=force,
+                upgrade=True,
+                extra_args=extra_args or None,
+            )
+            if success:
+                msg = "vLLM successfully installed into venv."
+                report("success", msg, 100)
+                return {"status": True, "message": msg}
+            err = "pipmaster failed to install vLLM into the configured venv."
+            report("error", err, 0)
+            return {"status": False, "message": err}
+        except Exception as e:
+            trace_exception(e)
+            report("error", f"pipmaster installation failed: {e}", 0)
             return {"status": False, "message": str(e)}
 
     def update(self, progress_callback: Optional[Callable[[dict], None]] = None, **kwargs) -> Dict[str, Any]:
@@ -1428,29 +1611,23 @@ class VLLMBinding(LollmsLLMBinding):
 
         time.sleep(1.5)
 
-        has_uv = shutil.which("uv") is not None
-        cmd = ["uv", "pip", "install", "-U", "vllm"] if has_uv else [sys.executable, "-m", "pip", "install", "--upgrade", "vllm"]
-
-        report("working", f"Executing upgrade: {' '.join(cmd)}", 40)
-        try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            for line in proc.stdout:
-                line_str = line.strip()
-                if line_str and progress_callback:
-                    progress_callback({"status": "updating", "message": line_str, "completed": 75, "total": 100})
-
-            proc.wait()
-            if proc.returncode == 0:
-                report("success", "vLLM successfully updated.", 100)
-                return {"status": True, "message": "vLLM updated successfully."}
-            else:
-                msg = f"Update command failed with exit code {proc.returncode}."
+        if self.venv_path is not None:
+            try:
+                pm_venv = pm.get_pip_manager_with_venv(str(self.venv_path), create_if_not_exist=False)
+                if pm_venv.install("vllm", upgrade=True):
+                    report("success", "vLLM successfully updated in venv.", 100)
+                    return {"status": True, "message": "vLLM updated successfully."}
+                msg = "pipmaster failed to update vLLM in the configured venv."
                 report("error", msg, 0)
                 return {"status": False, "message": msg}
-        except Exception as e:
-            trace_exception(e)
-            report("error", f"Update failed: {e}", 0)
-            return {"status": False, "message": str(e)}
+            except Exception as e:
+                trace_exception(e)
+                report("error", f"Update failed: {e}", 0)
+                return {"status": False, "message": str(e)}
+
+        has_uv = shutil.which("uv") is not None
+        cmd = ["uv", "pip", "install", "-U", "vllm"] if has_uv else [sys.executable, "-m", "pip", "install", "--upgrade", "vllm"]
+        return self._run_installer_command(cmd, report, progress_callback, "updated")
 
     def update_vllm(self, *args, **kwargs) -> Dict[str, Any]:
         """Alias for update command."""

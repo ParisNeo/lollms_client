@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-18 17:09]
+
+- feat(vllm): update vLLM binding, chat page, and discussion utilities
+
 ## [2026-12-17 02:22]
 
 - chore: bump version to 1.23.8

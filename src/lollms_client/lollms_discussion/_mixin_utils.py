@@ -793,11 +793,26 @@ class UtilsMixin:
             all_raw_artefacts = []
         visible_artefacts = []
         for a in all_raw_artefacts:
+            # CONTEXT_TOKEN_REPORTING: only bill artefacts whose BODY is
+            # actually mounted into the prompt as a ``[C]`` block. Mirror
+            # the exact mount predicate used by
+            # ``build_artefacts_context_zone``: the artefact must be
+            # ``active``/loaded AND its visibility tier must carry the full
+            # body (FULL or SINGLE_ROUND). Inactive artefacts and non-FULL
+            # tiers (TREE_ONLY, METADATA, REFERENCE, ...) still show up in
+            # the workspace listing, but contribute 0 tokens here.
             if not a.get("active", True):
                 continue
-            if a.get("visibility", ArtefactVisibility.FULL) not in (
+            # Default MUST be HIDDEN (mirrors build_artefacts_context_zone).
+            # Persisted records frequently omit the key; defaulting to FULL billed
+            # every workspace file even though none was mounted as [C].
+            if a.get("visibility", ArtefactVisibility.HIDDEN) not in (
                 ArtefactVisibility.FULL, ArtefactVisibility.SINGLE_ROUND
             ):
+                continue
+            # Also exclude the same ignored paths / image pseudo-entries the
+            # renderer skips, so the report matches [C] blocks 1:1.
+            if a.get("title", "").endswith("::images"):
                 continue
             if not a.get("title"):
                 continue
@@ -808,6 +823,8 @@ class UtilsMixin:
 
         for art in visible_artefacts:
             atype = art.get('type', 'document')
+
+
             # Resolve the artefact's TEXT the same way the context zone does:
             # disk-backed artefacts read from disk, in-memory ones carry
             # ``content``, and binary content is represented by its ``.lam``

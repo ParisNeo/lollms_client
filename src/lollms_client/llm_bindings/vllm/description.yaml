@@ -55,6 +55,11 @@ global_input_parameters:
     description: "Seconds of inactivity before a managed daemon is auto-stopped (<= 0 disables the watchdog)."
     mandatory: false
     default: 600.0
+  - name: venv_path
+    type: str
+    description: "Optional path to a dedicated virtual environment. When set, the vLLM daemon is launched with that venv's python and 'install_vllm' / 'update_vllm' install packages into it via pipmaster's venv-targeted PackageManager."
+    mandatory: false
+    default: ""
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Per-profile (per-model) parameters — the single canonical block the app sends
@@ -192,10 +197,71 @@ model_input_parameters:
     options: [hermes, llama3_json, mistral, qwen3_coder, deepseek_v32]
   - name: reasoning_parser
     type: str
-    description: "Reasoning parser for thinking models ('deepseek_r1', 'qwen3')."
+    description: "Reasoning parser for models ('deepseek_r1', 'qwen3', 'glm45', 'gemma4', 'mistral', 'inkling')."
     mandatory: false
     default: ""
-    options: [deepseek_r1, qwen3]
+    options: [deepseek_r1, qwen3, glm45, gemma4, mistral, inkling]
+  # ── Launch-time extras (from the vllm_for_linux launcher scripts) ──
+  - name: served_model_name
+    type: str
+    description: "Explicit model name exposed by the server (--served-model-name). Defaults to the profile alias."
+    mandatory: false
+    default: ""
+  - name: cuda_visible_devices
+    type: str
+    description: "Comma-separated GPU indices this model may use (sets CUDA_VISIBLE_DEVICES for the daemon, e.g. '0,1,2,3')."
+    mandatory: false
+    default: ""
+  - name: tokenizer_mode
+    type: str
+    description: "Tokenizer mode (--tokenizer-mode), e.g. 'mistral' or 'inkling'."
+    mandatory: false
+    default: ""
+  - name: config_format
+    type: str
+    description: "Model config format (--config-format), e.g. 'mistral'."
+    mandatory: false
+    default: ""
+  - name: load_format
+    type: str
+    description: "Weight loading format (--load-format), e.g. 'mistral'."
+    mandatory: false
+    default: ""
+  - name: default_chat_template_kwargs
+    type: str
+    description: "JSON passed to --default-chat-template-kwargs, e.g. '{\"enable_thinking\": false}'."
+    mandatory: false
+    default: ""
+  - name: disable_custom_all_reduce
+    type: bool
+    description: "Disable vLLM's custom all-reduce kernel (--disable-custom-all-reduce); often required for stable TP>1 on A100."
+    mandatory: false
+    default: false
+  - name: enable_auto_tool_choice
+    type: bool
+    description: "Enable automatic tool choice (--enable-auto-tool-choice) required for native tool calling with tool_call_parser."
+    mandatory: false
+    default: false
+  - name: limit_mm_per_prompt
+    type: str
+    description: "JSON limiting multimodal items per prompt (--limit-mm-per-prompt), e.g. '{\"image\": 0}'."
+    mandatory: false
+    default: ""
+  - name: generation_config
+    type: str
+    description: "Path to a generation-config directory/file passed to --generation-config to set server-side sampling defaults."
+    mandatory: false
+    default: ""
+  - name: server_env_vars
+    type: str
+    description: "Extra environment variables for the daemon, as 'KEY=VALUE' lines (e.g. VLLM_RPC_TIMEOUT=600, OMP_NUM_THREADS=1, PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True)."
+    mandatory: false
+    default: ""
+  - name: extra_server_args
+    type: str
+    description: "Raw extra CLI tokens appended verbatim to the vllm serve command (escape hatch for any flag not declared above)."
+    mandatory: false
+    default: ""
 
 presets:
   - id: deepseek_r1_mtp
@@ -271,6 +337,211 @@ presets:
       max_num_seqs: 16
       enable_prefix_caching: true
       enable_chunked_prefill: true
+
+  # ── Presets mirrored from the vllm_for_linux launcher scripts ──
+  - id: qwen_3_6_4_a100
+    title: "Qwen3.6 27B (4x A100 40GB)"
+    description: "Mirrors serve_qwen_3.6_4_A100.sh: TP=2..4, 128k context, qwen3 reasoning parser, disabled by default, custom all-reduce off."
+    parameters:
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.94
+      max_model_len: 128000
+      reasoning_parser: "qwen3"
+      default_chat_template_kwargs: '{"enable_thinking": false}'
+      enable_prefix_caching: true
+      disable_custom_all_reduce: true
+      server_env_vars: "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True\nVLLM_RPC_TIMEOUT=600\nOMP_NUM_THREADS=1"
+
+  - id: qwen_3_8_4_a100
+    title: "Qwen3.8 (4x A100) — tools + vision"
+    description: "Mirrors serve_qwen_3.8_4x_A100.sh: TP=4, auto tool choice + tool/reasoning parsers, mm limit, kv fp8, trust_remote_code."
+    parameters:
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.94
+      max_model_len: 128000
+      max_num_seqs: 32
+      kv_cache_dtype: "fp8_e4m3"
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "qwen3"
+      limit_mm_per_prompt: '{"image": 4, "video": 1}'
+      disable_custom_all_reduce: true
+      trust_remote_code: true
+      server_env_vars: "VLLM_RPC_TIMEOUT=600\nOMP_NUM_THREADS=1"
+
+  - id: qwen_4_35b_a3b_2_a100
+    title: "Qwen4 35B-A3B MoE (2x A100)"
+    description: "Mirrors serve_qwen4_35b_a3b_2x_A100.sh: expert-parallel MoE, speculative config, tool+reasoning parsers, custom all-reduce off."
+    parameters:
+      tensor_parallel_size: 2
+      gpu_memory_utilization: 0.92
+      dtype: "bfloat16"
+      max_model_len: 262144
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_expert_parallel: true
+      speculative_config: '{"method":"mtp","num_speculative_tokens":2}'
+      enable_auto_tool_choice: true
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "qwen3"
+      default_chat_template_kwargs: '{"enable_thinking": false}'
+      trust_remote_code: true
+      disable_custom_all_reduce: true
+      server_env_vars: "OMP_NUM_THREADS=1\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: qwen_4_35b_a3b_8_h100
+    title: "Qwen4 35B-A3B MoE (8x H100)"
+    description: "Mirrors serve_qwen4_35b_a3b_8x_H100.sh: TP=8, MoE speculative config, rust frontend, auto tool choice."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.94
+      kv_cache_dtype: "fp8"
+      max_model_len: 262144
+      enable_prefix_caching: true
+      enable_expert_parallel: true
+      speculative_config: '{"method":"mtp","num_speculative_tokens":2}'
+      enable_auto_tool_choice: true
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "qwen3"
+      trust_remote_code: true
+      server_env_vars: "VLLM_USE_RUST_FRONTEND=1\nVLLM_ENGINE_READY_TIMEOUT_S=3600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4"
+
+  - id: glm_5_3_8_h100
+    title: "GLM-5.3 (8x H100)"
+    description: "Mirrors serve_glm_5.3_8x_H100.sh: TP=8, expert parallel, eager (no CUDA graph), fp8 kv, tool+reasoning parsers, MTP spec config."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.92
+      dtype: "bfloat16"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_expert_parallel: true
+      enforce_eager: true
+      speculative_config: '{"method":"mtp","num_speculative_tokens":1}'
+      enable_auto_tool_choice: true
+      tool_call_parser: "glm45"
+      reasoning_parser: "glm45"
+      trust_remote_code: true
+      disable_custom_all_reduce: true
+      server_env_vars: "FLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: glm_5_3_flash_8_h100
+    title: "GLM-5.3-Flash (8x H100)"
+    description: "Mirrors serve_glm_5.3_flash_8x_H100.sh: TP=8, expert parallel, fp8 kv, 1M-ish context, tool+reasoning parsers, CUDA graphs disabled."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.94
+      dtype: "bfloat16"
+      kv_cache_dtype: "fp8"
+      max_model_len: 131072
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_expert_parallel: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "glm45"
+      reasoning_parser: "glm45"
+      trust_remote_code: true
+      server_env_vars: "VLLM_DISABLE_CUDA_GRAPH=1\nFLASHINFER_DISABLE_VERSION_CHECK=1\nVLLM_RPC_TIMEOUT=600\nOMP_NUM_THREADS=4"
+
+  - id: deepseek_v4_1_flash_8_h100
+    title: "DeepSeek V4.1-Flash (8x H100)"
+    description: "Mirrors serve_DeepSeek-V4.1-Flash-*_8_H100.sh: TP=8, mistral-style tokenizer mode, reasoning+tool parsers, template kv."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.94
+      max_model_len: 131072
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "deepseek_v32"
+      reasoning_parser: "deepseek_r1"
+      tokenizer_mode: "mistral"
+      default_chat_template_kwargs: '{"enable_thinking": false}'
+      trust_remote_code: true
+      server_env_vars: "VLLM_ENGINE_READY_TIMEOUT_S=3600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: minimax_h3_a100
+    title: "MiniMax H3 (1x A100, vLLM-Omni)"
+    description: "Mirrors serve_minimax_H3_A100.sh: omni task type, layerwise offload, vae slicing/tiling, low GPU util."
+    parameters:
+      tensor_parallel_size: 1
+      gpu_memory_utilization: 0.80
+      max_model_len: 32768
+      trust_remote_code: true
+      extra_server_args: "--omni --enable-layerwise-offload --task-type minimax_h3 --vae-use-slicing --vae-use-tiling"
+      server_env_vars: "VLLM_RPC_TIMEOUT=600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=1\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: inkling_small_8_h100
+    title: "Inkling 2 Small (8x H100)"
+    description: "Mirrors serve_inkling_small2_8H100.sh / serve_inkling_2_mini_2A100.sh: TP=8, inkling tokenizer mode, reasoning+tool parsers, long engine ready timeout."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.94
+      max_model_len: 131072
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "inkling"
+      reasoning_parser: "inkling"
+      tokenizer_mode: "inkling"
+      default_chat_template_kwargs: '{"reasoning_effort": "low"}'
+      trust_remote_code: true
+      server_env_vars: "VLLM_ENGINE_READY_TIMEOUT_S=3600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: mistral_chonk_8_h100
+    title: "Mistral Chonk / Nemochonk (8x H100)"
+    description: "Mirrors serve_chonk_8_H100.sh and serve_nemochonk_8_H100.sh: mistral tokenizer/config/load format, tool+reasoning parsers, offline HF env."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.92
+      max_model_len: 131072
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "mistral"
+      reasoning_parser: "mistral"
+      tokenizer_mode: "mistral"
+      config_format: "mistral"
+      load_format: "mistral"
+      trust_remote_code: true
+      server_env_vars: "VLLM_ENGINE_READY_TIMEOUT_S=3600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: ripple_8_h100
+    title: "Ripple 2 (8x H100) — recursiveAI"
+    description: "Mirrors serve_ripple_8_H100.sh: TP=8, prefix caching, tool+reasoning parsers, trust_remote_code."
+    parameters:
+      tensor_parallel_size: 8
+      gpu_memory_utilization: 0.92
+      max_model_len: 131072
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "hermes"
+      reasoning_parser: "deepseek_r1"
+      trust_remote_code: true
+      server_env_vars: "VLLM_ENGINE_READY_TIMEOUT_S=3600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=4\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+
+  - id: qwen_3_8_flash_next_4_a100
+    title: "Qwen3.8-Flash-Next (4x A100)"
+    description: "Mirrors serve_qwen_3.8_4x_A100.sh (flash-next): TP=4, fp8 weights + kv, vision limit, auto tool choice."
+    parameters:
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.94
+      dtype: "bfloat16"
+      quantization: "fp8"
+      kv_cache_dtype: "fp8_e4m3"
+      max_model_len: 128000
+      max_num_seqs: 32
+      enable_prefix_caching: true
+      enable_auto_tool_choice: true
+      tool_call_parser: "qwen3_coder"
+      reasoning_parser: "qwen3"
+      limit_mm_per_prompt: '{"image": 4, "video": 1}'
+      default_chat_template_kwargs: '{"enable_thinking": false}'
+      disable_custom_all_reduce: true
+      trust_remote_code: true
+      server_env_vars: "VLLM_RPC_TIMEOUT=600\nFLASHINFER_DISABLE_VERSION_CHECK=1\nOMP_NUM_THREADS=1\nPYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
 
 commands:
   - name: pull_model
@@ -362,7 +633,7 @@ commands:
 
   - name: install_vllm
     title: Install vLLM
-    description: "Installs vLLM and optimal PyTorch dependencies using uv or pip."
+    description: "Installs vLLM and optimal PyTorch dependencies using uv or pip (or into the configured venv via pipmaster)."
     parameters:
       - name: force
         type: bool
@@ -381,6 +652,24 @@ commands:
       - name: message
         type: str
         description: "Message describing the operation result"
+    callback:
+      - name: status
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: Latest nightly (vLLM nightly wheels)
+        description: "Install the latest vLLM nightly build (recommended for brand-new model architectures)."
+        parameters:
+          force: false
+          cuda_version: "auto"
+      - name: CUDA 12.8
+        description: "Install against the CUDA 12.8 torch backend."
+        parameters:
+          force: false
+          cuda_version: "cu128"
 
   - name: update_vllm
     title: Update vLLM
@@ -393,3 +682,10 @@ commands:
       - name: message
         type: str
         description: "Result message"
+    callback:
+      - name: status
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
