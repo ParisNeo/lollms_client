@@ -376,6 +376,10 @@ A failing tool may be retried identically only if the workspace changed in betwe
 
 ## 8. Streaming Events
 
+> Full per-mode contract (all four `EventMode`s, chunk flags, event catalogue,
+> renderer skeleton): see [`docs/STREAMING_MODES.md`](STREAMING_MODES.md).
+> This section covers only the tool lifecycle part.
+
 Tool lifecycle is visible to host applications through structured events (in `EventMode.FULL_CALLBACK_MODE` or `MIXED_MODE`):
 
 | Event | Meta |

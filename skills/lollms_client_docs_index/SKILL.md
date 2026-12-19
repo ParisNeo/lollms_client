@@ -26,6 +26,7 @@ Every skill is dense and self-contained; load only the one you need.
 | Multi-turn conversation, branching, persistence | `lollms_discussion` |
 | Which `chat()` flag to flip, and its default | `lollms_chat_flags` |
 | Context overflow, token counting, compression | `lollms_context_and_tokens` |
+| Choose an `EventMode` and build a streaming renderer | `lollms_streaming_modes` |
 | Write/edit workspace files via artefact tags | `lollms_artefacts_and_workspace` |
 | Long-term memory, `mem_*` tags, dream cycles | `lollms_memory` |
 | Personas, handbags, `SOUL.md`, persona RAG | `lollms_personality_and_handbags` |

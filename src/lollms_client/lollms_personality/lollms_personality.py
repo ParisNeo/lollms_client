@@ -49,6 +49,7 @@ from .lollms_agent_state import (
     _collapse_stream_repetition,
     _sanitize_tool_result,
     _ToolsManager,
+    is_internal_artefact_title,
 )
 from .skills_manager import SkillsManager
 
@@ -10832,12 +10833,12 @@ JSON:"""
 
                                 if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                                     try:
-                                        if streaming_callback:
+                                        if streaming_callback and not is_internal_artefact_title(title):
                                             streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
-                                                "title": title, 
-                                                "art_type": "code", 
-                                                "language": lang, 
-                                                "is_patch": is_patch, 
+                                                "title": title,
+                                                "art_type": "code",
+                                                "language": lang,
+                                                "is_patch": is_patch,
                                                 "operation": "patch" if is_patch else ("append" if is_append else "full_rewrite"),
                                                 "execution_phase": True
                                             })
@@ -10937,7 +10938,7 @@ JSON:"""
                                     action_reports.append(f"✅ File {title} created/updated successfully.")
                                     actions_executed_count += 1
 
-                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback:
+                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback and not is_internal_artefact_title(title):
                                         try:
                                             streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END, {
                                                 "title": title,
@@ -11585,12 +11586,12 @@ JSON:"""
 
                             if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                                 try:
-                                    if streaming_callback:
+                                    if streaming_callback and not is_internal_artefact_title(title):
                                         streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
-                                            "title": title, 
-                                            "art_type": resolved_art_type, 
-                                            "language": lang, 
-                                            "is_patch": is_patch, 
+                                            "title": title,
+                                            "art_type": resolved_art_type,
+                                            "language": lang,
+                                            "is_patch": is_patch,
                                             "operation": "patch" if is_patch else ("append" if is_append else "full_rewrite"),
                                             "execution_phase": True
                                         })
@@ -11614,7 +11615,7 @@ JSON:"""
                                     action_reports.append(f"✅ SEARCH/REPLACE applied successfully to {title}.")
                                     if self._artefact_manager:
                                         self._artefact_manager.update(title=title, new_content=patched_content, language=lang, bump_version=True, active=True)
-                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback:
+                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback and not is_internal_artefact_title(title):
                                         try:
                                             streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END, {
                                                 "title": title,
@@ -11648,7 +11649,7 @@ JSON:"""
                                         f"</artifact>\n"
                                     )
                                     action_reports.append(fail_msg)
-                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback:
+                                    if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback and not is_internal_artefact_title(title):
                                         try:
                                             streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END, {
                                                 "title": title,
@@ -11706,7 +11707,7 @@ JSON:"""
                                 action_reports.append(f"✅ File {title} created/updated successfully.")
                                 actions_executed_count += 1
 
-                                if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE) and streaming_callback:
+                                if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE) and streaming_callback and not is_internal_artefact_title(title):
                                     try:
                                         streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END, {
                                             "title": title,
@@ -12645,12 +12646,12 @@ JSON:"""
 
                         if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                             try:
-                                if streaming_callback:
+                                if streaming_callback and not is_internal_artefact_title(title):
                                     streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
-                                        "title": title, 
-                                        "art_type": "code", 
-                                        "language": lang, 
-                                        "is_patch": is_patch, 
+                                        "title": title,
+                                        "art_type": "code",
+                                        "language": lang,
+                                        "is_patch": is_patch,
                                         "operation": "patch" if is_patch else ("append" if is_append else "full_rewrite"),
                                         "execution_phase": True
                                     })
@@ -12713,7 +12714,7 @@ JSON:"""
                             except Exception:
                                 pass
 
-                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE) and streaming_callback:
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE) and streaming_callback and not is_internal_artefact_title(title):
                             try:
                                 streaming_callback("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END, {"title": title, "art_type": "code", "success": True, "stream_complete": True})
                             except Exception:

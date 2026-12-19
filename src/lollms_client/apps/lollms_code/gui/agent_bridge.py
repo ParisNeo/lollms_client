@@ -29,6 +29,7 @@ try:
     from lollms_client import LollmsClient
     from lollms_client.lollms_personality import LollmsPersonality
     from lollms_client.lollms_personality.lollms_personality import CapabilityFlags
+    from lollms_client.lollms_personality.lollms_agent_state import is_internal_artefact_title
     from lollms_client.lollms_types import MSG_TYPE, EventMode
     from lollms_client.apps.lollms_code.user_profile import (
         build_user_profile_context,
@@ -44,6 +45,9 @@ except ImportError:
     EventMode = None
     build_user_profile_context = None
     seed_user_profile = None
+
+    def is_internal_artefact_title(title):  # type: ignore[misc]
+        return False
 
 # Point this at wherever CODING_SYSTEM_PROMPT actually lives in your project.
 # Simplest fix: `from lollms_code.cli import CODING_SYSTEM_PROMPT`
@@ -1134,6 +1138,17 @@ class QueueStreamingCallback:
             self.q.put(AgentEvent("effort_change", **meta))
             return True
         if msg_type in mapping:
+            # Harness-internal files (scratchpad, CURRENT.md, USER.md,
+            # turn_checkpoint.json) are bookkeeping — never surfaced as
+            # artefact cards or scratchpad notifications in the GUI.
+            if msg_type in (
+                MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START,
+                MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END,
+                MSG_TYPE.MSG_TYPE_ARTEFACT_SYMBOL_DETECTED,
+            ) and meta and is_internal_artefact_title(meta.get("title")):
+                return True
+            if msg_type == MSG_TYPE.MSG_TYPE_SCRATCHPAD_UPDATE:
+                return True
             self.q.put(AgentEvent(mapping[msg_type], **(meta or {})))
             return True
         if msg_type == MSG_TYPE.MSG_TYPE_CHUNK:
@@ -1144,6 +1159,9 @@ class QueueStreamingCallback:
             # If this is a live artifact streaming chunk, dispatch as a dedicated artefact_chunk event
             if meta and meta.get("live_artifact_chunk"):
                 title = meta.get("artifact_title", "artifact")
+                # Never stream harness-internal files (scratchpad, plan, …) to the UI.
+                if is_internal_artefact_title(title):
+                    return True
                 lang = meta.get("artifact_lang", "")
                 self.q.put(AgentEvent("artefact_chunk", text=chunk, title=title, language=lang))
                 return True

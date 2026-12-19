@@ -17,9 +17,9 @@
 
 Whether you're connecting to a remote LoLLMs server, an Ollama instance, the OpenAI API, or running models locally using GGUF (via `llama-cpp-python` or a managed `llama.cpp` server), Hugging Face Transformers, or vLLM, `lollms-client` offers a consistent and developer-friendly experience.
 
-> ### ⚡ TL;DR — Zero-Config Client in One Line
+> ### âš¡ TL;DR â€” Zero-Config Client in One Line
 >
-> Configure your machine **once** with the built-in wizard (`python -m lollms_client.lollms_config_cli_env`), then any app on that machine gets a **fully-armed client — text, images, audio, everything** — with a single line:
+> Configure your machine **once** with the built-in wizard (`python -m lollms_client.lollms_config_cli_env`), then any app on that machine gets a **fully-armed client â€” text, images, audio, everything** â€” with a single line:
 >
 > ```python
 > from lollms_client.lollms_config_cli_env import get_client_from_env
@@ -27,16 +27,16 @@ Whether you're connecting to a remote LoLLMs server, an Ollama instance, the Ope
 > client = get_client_from_env(create_tti=True, create_tts=True, create_stt=True)
 > ```
 >
-> One centralized config file (`~/.lollms_client/config.yaml`) is shared by **every** `lollms_client` application on that machine. **[→ Full story below](#-one-line-setup-the-centralized-configuration-system)**
+> One centralized config file (`~/.lollms_client/config.yaml`) is shared by **every** `lollms_client` application on that machine. **[â†’ Full story below](#-one-line-setup-the-centralized-configuration-system)**
 >
-> 🖥️ **Building your own UI?** The whole configuration engine is exposed as a **headless API** — drive it from PyQt, NiceGUI, Vue/React, or your own database. **[→ Embeddable Configuration Engine](#-embeddable-configuration-engine-build-your-own-configuration-ui)**
+> ðŸ–¥ï¸ **Building your own UI?** The whole configuration engine is exposed as a **headless API** â€” drive it from PyQt, NiceGUI, Vue/React, or your own database. **[â†’ Embeddable Configuration Engine](#-embeddable-configuration-engine-build-your-own-configuration-ui)**
 
-## 🧰 Per-Turn Builtin Tools API (No Tools Binding Required)
+## ðŸ§° Per-Turn Builtin Tools API (No Tools Binding Required)
 
 Native LCP tools (workspace file ops, document inspection, data query, office suites, and more) can be discovered and force-loaded for a single turn **even when the client has no tools binding configured**:
 
 ```python
-# 1. Discover the native catalog — no binding required, client state untouched
+# 1. Discover the native catalog â€” no binding required, client state untouched
 available = discussion.list_builtin_tools(category="workspace")
 
 # 2. Activate tools for this turn only
@@ -49,29 +49,29 @@ result = discussion.chat(
 The identical API exists on autonomous agents: `personality.list_builtin_tools()` and `personality.chat(..., builtin_tools_activation_list=[...])`.
 
 **Key behaviors:**
-- Activates **only when no LCP tools binding resolves** — LCP takes precedence; a suppressed list is debug-logged, never error-spammed.
-- Direct-callable dispatch with the standard `{success, error, output, file_name, context_files, ...}` result normalization — identical to binding-dispatched calls.
+- Activates **only when no LCP tools binding resolves** â€” LCP takes precedence; a suppressed list is debug-logged, never error-spammed.
+- Direct-callable dispatch with the standard `{success, error, output, file_name, context_files, ...}` result normalization â€” identical to binding-dispatched calls.
 - Validation: non-empty strings only; duplicates deduplicated order-preserved; unknown or uncallable names warn-and-skip, never raise.
-- **Per-turn only** — nothing is persisted to `client.tools`.
+- **Per-turn only** â€” nothing is persisted to `client.tools`.
 - Distinct from `chat(tools=[...])`, which resolves tool IDs *through* an active binding.
 
-📖 Reference: [LCP Toolset Docs](docs/lcp/00_OVERVIEW.md) · [Chat Mixin Integration](docs/lcp/06_CHAT_MIXIN_INTEGRATION.md) · [Chat Boolean Flags](docs/CHAT_BOOLEAN_FLAGS.md)
+ðŸ“– Reference: [LCP Toolset Docs](docs/lcp/00_OVERVIEW.md) Â· [Chat Mixin Integration](docs/lcp/06_CHAT_MIXIN_INTEGRATION.md) Â· [Chat Boolean Flags](docs/CHAT_BOOLEAN_FLAGS.md) | [Streaming Modes (EventMode)](docs/STREAMING_MODES.md)
 
-## 🧩 Embeddable Configuration Engine (Build Your Own Configuration UI)
+## ðŸ§© Embeddable Configuration Engine (Build Your Own Configuration UI)
 
-The wizard is just one frontend. The entire configuration engine — binding discovery, parameter schemas, the flat config map, and client reconstruction — is available as a **headless, UI-agnostic API** (`lollms_config_api`). Any application can embed it: build a settings page in PyQt/PySide, render auto-generated forms in NiceGUI, or expose it over REST to a Vue/React frontend.
+The wizard is just one frontend. The entire configuration engine â€” binding discovery, parameter schemas, the flat config map, and client reconstruction â€” is available as a **headless, UI-agnostic API** (`lollms_config_api`). Any application can embed it: build a settings page in PyQt/PySide, render auto-generated forms in NiceGUI, or expose it over REST to a Vue/React frontend.
 
 ### Why This Rocks
 
 | Benefit | Description |
 | :--- | :--- |
-| **Auto-generated forms** | `get_binding_schema()` returns the parameter schema (name, type, mandatory, default) for every binding — render dynamic settings forms without hand-coding fields. |
+| **Auto-generated forms** | `get_binding_schema()` returns the parameter schema (name, type, mandatory, default) for every binding â€” render dynamic settings forms without hand-coding fields. |
 | **Database-friendly** | The flat config map converts to/from a structured JSON dict (`config_map_to_dict` / `load_config_map`), so you can persist user settings in a DB column or user record as a sub-config. |
-| **UI-agnostic** | No terminal, no `input()` calls — pure functions returning plain dicts. PyQt, NiceGUI, Vue, React, Electron… all first-class citizens. |
+| **UI-agnostic** | No terminal, no `input()` calls â€” pure functions returning plain dicts. PyQt, NiceGUI, Vue, React, Electronâ€¦ all first-class citizens. |
 | **Zero duplication** | Your UI writes the exact same config format the wizard writes. Users configure once in your app; every other `lollms_client` app on the machine reads the same setup. |
 | **Per-app overrides** | Save to your app's own config file or DB, and `load_config_map()` layers it on top of the machine-wide global config. |
 
-### Python UI (NiceGUI / PyQt) — 20 lines
+### Python UI (NiceGUI / PyQt) â€” 20 lines
 
 ```python
 from lollms_client.lollms_config_api import discover_bindings, get_binding_schema, load_config_map, save_config_map
@@ -86,13 +86,13 @@ schema = get_binding_schema("ollama", "llm")
 # 3. Load the user's existing settings (global config + your app's overrides)
 user_map = load_config_map(conf_file="my_app_settings.yaml")
 
-# 4. On "Save" — persist to your app's file (or DB via config_map_to_dict)
+# 4. On "Save" â€” persist to your app's file (or DB via config_map_to_dict)
 save_config_map(user_map, "my_app_settings.yaml")
 ```
 
-### Node / Web (Vue / React) — REST Backend Pattern
+### Node / Web (Vue / React) â€” REST Backend Pattern
 
-The config map is a flat `Dict[str, str]` and the schemas are plain JSON — perfect for HTTP round-trips:
+The config map is a flat `Dict[str, str]` and the schemas are plain JSON â€” perfect for HTTP round-trips:
 
 ```
 GET  /api/config/bindings?modality=llm          -> [{"name": "ollama"}, ...]
@@ -101,7 +101,7 @@ GET  /api/config/map                             -> {"LLM_BINDINGS_LOCAL_HOST_AD
 POST /api/config/map      body: {config_map}    -> persists (file or DB)
 ```
 
-Persist the posted map as JSON in your user record (`config_map_to_dict`), then rebuild the client server-side with `build_client_config(config_map)` → `LollmsClient(**kwargs)`.
+Persist the posted map as JSON in your user record (`config_map_to_dict`), then rebuild the client server-side with `build_client_config(config_map)` â†’ `LollmsClient(**kwargs)`.
 
 ### Storing the Sub-Config in Your Own Database
 
@@ -120,29 +120,29 @@ structured = config_map_to_dict(config_map)
 save_user_field(user_id, "lollms_config", json.dumps(structured))
 ```
 
-> 💡 **One engine, many frontends.** The CLI wizard, your PyQt settings dialog, and your Vue admin panel all read and write the same format — so a user who configures their machine once (via the wizard) gets instant defaults in your app, and edits made in your app never break other tools.
+> ðŸ’¡ **One engine, many frontends.** The CLI wizard, your PyQt settings dialog, and your Vue admin panel all read and write the same format â€” so a user who configures their machine once (via the wizard) gets instant defaults in your app, and edits made in your app never break other tools.
 
-## ⚡ Why LoLLMs Client? Key Competitive Advantages
+## âš¡ Why LoLLMs Client? Key Competitive Advantages
 
 `lollms_client` is not just another API wrapper. It is a highly optimized, production-grade coordination engine built to grant Large Language Models true local and hybrid autonomy.
 
-### 🧠 Biological-Inspired 5-Tier Memory System (Memory Level 0-4)
+### ðŸ§  Biological-Inspired 5-Tier Memory System (Memory Level 0-4)
 *   **Persistent Multi-Level Storage**: Features an advanced, cognitive hierarchical storage system consisting of **Volatile Scratchpad** (single-turn intermediate reasoning), **Working Memory** (directly injected into prompt space), **Deep Memory** (stubbed as handles to prevent context bloating), **Archived Memory** (historical backup), and **Episodic Memory** (immutable step-by-step trace of interactions).
 *   **Memory Decay & Consolidation**: Memories decay logarithmically over time. Frequently referenced concepts are automatically reinforced.
 *   **AI-Assisted Dreaming (`dream()`)**: During idle cycles, an automated "dream consolidation pass" cleans up old data. Important rules and architecture patterns are maintained, while low-importance noise is forgotten.
 
-### 🤖 Sovereign Multi-Step Agency & MCP Integration
+### ðŸ¤– Sovereign Multi-Step Agency & MCP Integration
 *   **Deterministic State Control**: Uses a robust **Observe-Think-Act-Verify** state machine. If the model generates a thought process but fails to act, the parser detects the omission, restricts reasoning, and injects precise structural corrections to guide it back on track.
 *   **Multi-Source RAG Knowledge Bases (`RAGDataSource`)**: Register multiple named and described RAG data sources. Supports pre-hydration without arbitrary chunk slicing, signature inspection for custom query engines `(query, store, **kwargs)`, and on-demand querying via `tool_query_rag`.
 *   **Model Context Protocol (MCP)**: Native integration of local and remote MCP tool registries (e.g., File I/O, Web Search, Sandboxed Code Execution) giving agents direct hands-on power.
 *   **Real-Time Performance Metrics**: Tracks exact performance statistics per spinoff agent turn, capturing **Time to First Token (TTFT)**, **Average Generation Speed (TPS)**, and total token usage stored directly in the discussion database.
 
-### 💻 Aider-Style Structural Code Patching & Text Processor (`tp`)
+### ðŸ’» Aider-Style Structural Code Patching & Text Processor (`tp`)
 *   **Non-Destructive SEARCH/REPLACE Edits**: Features the **Lollms Text Processor** layer (`lc.llm.tp`). Instead of full document rewrites, it supports structural, aider-style Search/Replace code patches.
 *   **Schema & Pydantic Enforcement**: Easily output structured data with built-in schema validation and truncation-recovery algorithms. If the model's output gets cut off, the Text Processor reconstructs the JSON tree and repairs the output.
 *   **Yes/No & Multi-Choice Helpers**: Built-in helper primitives to perform discrete evaluations, ranking, and classification.
 
-### 🦅 Project Phenix: Shared Model Server Daemons & Continuous Micro-Batching
+### ðŸ¦… Project Phenix: Shared Model Server Daemons & Continuous Micro-Batching
 *   **Zero Port Drift & Multi-Worker Mutualization**: Multiple worker processes, CLI sessions, and asynchronous GUI applications connect seamlessly to background server daemons on canonical loopback ports without VRAM duplication.
 *   **Event-Driven Dynamic Micro-Batching**: Concurrent requests arriving across processes are pooled in adaptive micro-windows (e.g. 20ms) and executed in a single batched tensor pass, cutting inference latency.
 *   **Constant-Time HMAC Token Protection**: Inter-process communication is protected via cryptographically generated tokens (`0o600` permissions) validated with `hmac.compare_digest`.
@@ -154,22 +154,22 @@ save_user_field(user_id, "lollms_config", json.dumps(structured))
     - **`9636`**: TTS Generative Audio (`bark`)
     - **`9637`**: TTM Music & Songs (`diffusers` with MiniMax Music 3)
 
-### 🎵 Full Song & Text-to-Music Synthesis (`generate_song`)
+### ðŸŽµ Full Song & Text-to-Music Synthesis (`generate_song`)
 *   **MiniMax Music 3 Flagship Integration**: Complete song generation up to 5 minutes with expressive vocals and structured progression from structured lyrics (`[Verse]`, `[Chorus]`, `[Bridge]`).
 *   **First-Class Core APIs**: `client.generate_song(prompt, **kwargs)` and `client.generate_song_from_lyrics(prompt, lyrics, **kwargs)`.
 *   **Curated Model Zoo**: Instant download and serving for `MiniMaxAI/MiniMax-Music3`, `stabilityai/stable-audio-open-1.0`, and `cvssp/audioldm2-music`.
 
-### 🖼️ Multimodal Context Isolation, Video Comprehension & Multi-Image Fusion
+### ðŸ–¼ï¸ Multimodal Context Isolation, Video Comprehension & Multi-Image Fusion
 *   **Native Video Comprehension**: Full multimodal video ingestion (`videos=[...]` or `{"type": "video_url", ...}`) for models like Qwen2.5-VL and GLM-5.3-Flash, supporting local video files, base64 data URLs, and remote streams.
 *   **GLM-5.3-Flash Native Multimodal Format**: Support for sequential text-first multimodal payloads (`glm_image_embedding: True`) and suppression of incompatible chat template flags.
-*   **Fine-Grained Vision Controls**: Multi-image inputs can be selectively toggled active or inactive on each message turn without purging original databases—significantly reducing vision model token costs.
+*   **Fine-Grained Vision Controls**: Multi-image inputs can be selectively toggled active or inactive on each message turn without purging original databasesâ€”significantly reducing vision model token costs.
 *   **Qwen Multi-Image Fusion**: Diffusers integration supports cutting-edge local image-to-image engines capable of single-image semantic edits and advanced **multi-image fusion, character swaps, pose transfers, and background transplants**.
 
-### 🔌 Standardized, Multi-Provider Architecture
+### ðŸ”Œ Standardized, Multi-Provider Architecture
 *   **Unified Configuration**: Run local GGUFs (via llama.cpp/python), local Ollama instances, or scale to OpenAI, Anthropic, Gemini, Groq, and OpenRouter using a single, unified `llm_binding_config` block.
 *   **Automatic Context Compression**: Dynamically monitors context token sizes, summarizes old turns using targeted AI-synthesizers, and collapses long historical sequences into a clean, single-turn **Project State Synopsis** to keep models sharp and conversational context pristine.
 
-### 🧠 Universal Lazy Profiles & Multi-Model Routing
+### ðŸ§  Universal Lazy Profiles & Multi-Model Routing
 *   **Memory-Efficient Multi-Binding**: Define declarative registries of `LollmsBindingProfile` configurations for *any* modality (LLM, TTI, TTS, STT, TTV, TTM). Only the binding marked as `is_default` is eagerly loaded at startup. Other bindings are instantiated lazily *on-demand* when you switch to them, saving massive amounts of RAM and VRAM.
 *   **Cross-Model Reasoning Effort Translation**: Declare `supported_reasoning_efforts` per model profile (e.g. `["low", "medium", "high"]` for OpenAI vs `["low", "high", "max"]` for GLM). LoLLMS automatically translates incoming effort levels to the nearest supported level using distance projection.
 *   **Visible Thought Streams & Reprompt Hygiene**: Generates real-time thought events via `MSG_TYPE_THOUGHT_CHUNK` while preserving visible `<think>...</think>` tags in accumulated responses, guaranteeing clean stripping by `remove_thinking_blocks()` during multi-turn discussions.
@@ -189,30 +189,30 @@ pip install lollms-client[bot]      # Telegram/Discord/Slack bots + FastAPI serv
 pip install lollms-client[gui,bot]  # everything
 ```
 
-**Python**: 3.7+ (actively tested on 3.8 → 3.15).
+**Python**: 3.7+ (actively tested on 3.8 â†’ 3.15).
 
-Office toolsets (PowerPoint/Word/Excel) require `python-pptx`, `python-docx`, and `openpyxl` — installed on demand by `pipmaster`, or manually for GPU/pinned environments.
+Office toolsets (PowerPoint/Word/Excel) require `python-pptx`, `python-docx`, and `openpyxl` â€” installed on demand by `pipmaster`, or manually for GPU/pinned environments.
 ```
 
 This will install the core library. Some bindings may require additional dependencies (e.g., `llama-cpp-python`, `torch`, `transformers`, `ollama`, `vllm`, `Pillow` for image utilities, `docling` for document parsing). The library attempts to manage these using `pipmaster`, but for complex dependencies (especially those requiring compilation like `llama-cpp-python` with GPU support), manual installation might be preferred.
 
-## 🚀 One-Line Setup: The Centralized Configuration System
+## ðŸš€ One-Line Setup: The Centralized Configuration System
 
-Forget about writing binding configs, model names, and API keys in every script. `lollms_client` ships with a **PC-wide centralized configuration system**: you configure your machine *once*, and every application using `lollms_client` — on your PC, Mac, server, or even a Raspberry Pi — instantly reuses the exact same setup.
+Forget about writing binding configs, model names, and API keys in every script. `lollms_client` ships with a **PC-wide centralized configuration system**: you configure your machine *once*, and every application using `lollms_client` â€” on your PC, Mac, server, or even a Raspberry Pi â€” instantly reuses the exact same setup.
 
 ### Step 1: Configure Your Machine Once (Interactive Wizard)
 
-Run the built-in wizard from any terminal. It walks you through selecting bindings, entering credentials, and picking models — then saves everything to a single shared file (`~/.lollms_client/config.yaml`):
+Run the built-in wizard from any terminal. It walks you through selecting bindings, entering credentials, and picking models â€” then saves everything to a single shared file (`~/.lollms_client/config.yaml`):
 
 ```bash
 python -m lollms_client.lollms_config_cli_env
 ```
 
-That's the only setup you will ever do. The wizard covers every modality — LLM, text-to-image (TTI), text-to-speech (TTS), speech-to-text (STT), music (TTM), video (TTV), and external connections (webhooks/Discord/Slack) — so one run fully equips your machine for text, images, audio, and more.
+That's the only setup you will ever do. The wizard covers every modality â€” LLM, text-to-image (TTI), text-to-speech (TTS), speech-to-text (STT), music (TTM), video (TTV), and external connections (webhooks/Discord/Slack) â€” so one run fully equips your machine for text, images, audio, and more.
 
 ### Step 2: Get a Fully-Armed Client in One Line
 
-Any application on that machine can now spin up a complete client — text generation, image generation, and every other configured modality — with a single call:
+Any application on that machine can now spin up a complete client â€” text generation, image generation, and every other configured modality â€” with a single call:
 
 ```python
 from lollms_client.lollms_config_cli_env import get_client_from_env
@@ -231,13 +231,13 @@ image_bytes = client.generate_image("A cyberpunk city at sunset")
 
 | Benefit | Description |
 | :--- | :--- |
-| **One config, infinite apps** | Every `lollms_client` app on the machine reads the same `~/.lollms_client/config.yaml`. Update your API key once — all apps pick it up. |
+| **One config, infinite apps** | Every `lollms_client` app on the machine reads the same `~/.lollms_client/config.yaml`. Update your API key once â€” all apps pick it up. |
 | **Zero secrets in code** | Credentials live in a local config file (or environment variables), never hardcoded in your scripts. |
 | **Multi-tier profiles** | The wizard saves bindings (connections) and profiles (models) separately, so N models can share one server config. Switching models later is a one-liner: `client.switch_model("deep_coder")`. |
 | **Works everywhere** | The same pattern runs identically on Windows, macOS, Linux servers, and Raspberry Pi. |
-| **Overridable** | Need something app-specific? Pass `conf_file="my_app.yaml"` or a `conf_dict` to `get_client_from_env()` to layer local overrides on top of the shared config — without ever editing the global file. |
+| **Overridable** | Need something app-specific? Pass `conf_file="my_app.yaml"` or a `conf_dict` to `get_client_from_env()` to layer local overrides on top of the shared config â€” without ever editing the global file. |
 
-> 💡 **Behind the scenes:** `get_client_from_env()` merges your global config (`~/.lollms_client/`), local `.env` files, environment variables, and any explicit overrides into one resolution, then hands them to `LollmsClient` via the Two-Tier Profile System described later in this document. If you want the full details on profiles, lazy loading, and multi-model routing, jump to [Universal Lazy Profiles & Multi-Model Routing](#-universal-lazy-profiles--multi-model-routing).
+> ðŸ’¡ **Behind the scenes:** `get_client_from_env()` merges your global config (`~/.lollms_client/`), local `.env` files, environment variables, and any explicit overrides into one resolution, then hands them to `LollmsClient` via the Two-Tier Profile System described later in this document. If you want the full details on profiles, lazy loading, and multi-model routing, jump to [Universal Lazy Profiles & Multi-Model Routing](#-universal-lazy-profiles--multi-model-routing).
 
 ## Core Generation Methods
 
@@ -375,7 +375,7 @@ from pathlib import Path
 tool_content = '''
 TOOL_LIBRARY_NAME = 'Calculator'
 TOOL_LIBRARY_DESC = 'Basic arithmetic operations'
-TOOL_LIBRARY_ICON = '🧮'
+TOOL_LIBRARY_ICON = 'ðŸ§®'
 
 def tool_calculate(args: dict):
     """
@@ -496,7 +496,7 @@ except Exception as e:
 
 ---
 
-## 🧠 Lollms Text Processor
+## ðŸ§  Lollms Text Processor
 
 The **Lollms Text Processor** is a high-level utility designed to turn raw LLM generations into **production-ready workflows**. It handles long documents, structured outputs, robust code generation, intelligent editing, and reliable parsing.
 
@@ -506,7 +506,7 @@ It is directly accessible via:
 lc.llm.tp
 ```
 
-### 🔧 Initialization
+### ðŸ”§ Initialization
 
 ```python
 from lollms_client import LollmsClient
@@ -527,9 +527,9 @@ tp = lc.llm.tp
 * `llm` provides low-level text generation primitives
 * `tp` is the **Text Processor**, ready to use out of the box
 
-### 📚 1. Long Context Processing
+### ðŸ“š 1. Long Context Processing
 
-The Text Processor automatically handles documents that exceed the model’s context window by chunking, synthesizing intermediate results, and producing a final consolidated output.
+The Text Processor automatically handles documents that exceed the modelâ€™s context window by chunking, synthesizing intermediate results, and producing a final consolidated output.
 
 #### Text generation from a very long document
 
@@ -577,7 +577,7 @@ answer = tp.long_context_processing(
 )
 ```
 
-### 💻 2. Code Generation and Editing
+### ðŸ’» 2. Code Generation and Editing
 
 #### Single-file code generation
 
@@ -606,9 +606,9 @@ updated_code = tp.edit_code(
 )
 ```
 
-Unlike naïve prompting, edits are **structural**, not full rewrites.
+Unlike naÃ¯ve prompting, edits are **structural**, not full rewrites.
 
-### 🧩 3. Structured Content Generation
+### ðŸ§© 3. Structured Content Generation
 
 #### Using JSON Schema
 
@@ -642,11 +642,11 @@ person = tp.generate_structured_content_pydantic(
 )
 ```
 
-✔ Automatic validation
-✔ Truncation recovery
-✔ Agent-friendly outputs
+âœ” Automatic validation
+âœ” Truncation recovery
+âœ” Agent-friendly outputs
 
-### 🧠 4. LLM Helper Utilities
+### ðŸ§  4. LLM Helper Utilities
 
 #### Yes / No questions
 
@@ -682,7 +682,7 @@ keywords = tp.extract_keywords(
 )
 ```
 
-### 🧪 5. Response Parsing and Cleanup
+### ðŸ§ª 5. Response Parsing and Cleanup
 
 #### Extract reasoning / thinking blocks
 
@@ -705,19 +705,19 @@ blocks = tp.extract_code_blocks(
 )
 ```
 
-### ✨ Key Features
+### âœ¨ Key Features
 
-* ✅ Automatic **long-context handling**
-* ✅ XML-based code generation (no fragile backticks)
-* ✅ Truncation recovery for JSON and code
-* ✅ Non-destructive, structured code editing
-* ✅ JSON Schema & Pydantic support
-* ✅ Decision helpers (yes/no, multichoice, ranking)
-* ✅ Graceful fallback strategies
+* âœ… Automatic **long-context handling**
+* âœ… XML-based code generation (no fragile backticks)
+* âœ… Truncation recovery for JSON and code
+* âœ… Non-destructive, structured code editing
+* âœ… JSON Schema & Pydantic support
+* âœ… Decision helpers (yes/no, multichoice, ranking)
+* âœ… Graceful fallback strategies
 
 ---
 
-## 🧠 Universal Lazy Profiles & Multi-Model Routing
+## ðŸ§  Universal Lazy Profiles & Multi-Model Routing
 
 `lollms_client` features a powerful, memory-efficient multi-binding architecture via a **Two-Tier Profile System**. Instead of eagerly instantiating all models/engines at startup (which wastes RAM and VRAM), you declaratively separate your configuration into two layers:
 
@@ -728,7 +728,7 @@ Only the model profile marked as `is_default=True` is loaded at startup. Other m
 
 **100% Backward Compatible**: If you use the legacy `llm_binding_name` or `extra_llms` parameters, they are automatically registered as the `"master"` binding and model profiles and eagerly instantiated.
 
-### 🏗️ Production Scaling: Multi-User Concurrency & Resource Management
+### ðŸ—ï¸ Production Scaling: Multi-User Concurrency & Resource Management
 
 When deploying `lollms_client` in a multi-user application (e.g., a web backend serving multiple clients simultaneously), resource management is split into two distinct layers:
 
@@ -921,7 +921,7 @@ img_bytes = lc.generate_image("A hyperrealistic oil painting of a dog")
 
 ---
 
-### 🎵 4. Text-to-Music & Full Song Synthesis (Diffusers TTM)
+### ðŸŽµ 4. Text-to-Music & Full Song Synthesis (Diffusers TTM)
 The Two-Tier profile system fully supports text-to-music and complete song generation. Connect to our shared model daemon on port `9637` to generate complete songs with vocals using **MiniMax Music 3** or instrumental audio using **Stable Audio Open**:
 
 ```python
@@ -1017,7 +1017,7 @@ discussion.chat(
 
 ---
 
-## 👜 The Unified LollmsPersonality & Handbag System
+## ðŸ‘œ The Unified LollmsPersonality & Handbag System
 
 In `lollms_client`, the **`LollmsPersonality`** is the sovereign unit of execution. It replaces the legacy bifurcation between stateless "prompt wrappers" and stateful "autonomous agents". A single `LollmsPersonality` scales progressively from a simple 5-line `SOUL.md` to a fully-armed, stateful, multi-persona **Crew Handbag** with tools, memory, skills, and multimodal assets.
 
@@ -1073,11 +1073,11 @@ After `from_handbag()` returns, the app can recover **which skill belongs to whi
 
 | Member | Type | Meaning |
 | :--- | :--- | :--- |
-| `personality.builtin_skills` | `Dict[str, str]` | `{title: absolute SKILL.md path}` — skills shipped **natively** with the handbag (under `<handbag>/skills` plus any folder added via `register_skills_dir()`). |
-| `personality.extra_skills` | `Dict[str, str]` | Same shape — everything else: app-supplied `skills_dir=` / `extra_skills_dirs=` entries and any custom/global skill. |
+| `personality.builtin_skills` | `Dict[str, str]` | `{title: absolute SKILL.md path}` â€” skills shipped **natively** with the handbag (under `<handbag>/skills` plus any folder added via `register_skills_dir()`). |
+| `personality.extra_skills` | `Dict[str, str]` | Same shape â€” everything else: app-supplied `skills_dir=` / `extra_skills_dirs=` entries and any custom/global skill. |
 | `personality.get_skills_by_source()` | `Dict[str, Dict[str, str]]` | The full two-bucket partition: `{"builtin": {...}, "extra": {...}}`. Both keys are always present. |
 
-**The `"internal"` sentinel** — when a skill has **no physical backing file** (e.g. a skill created purely in memory without a handbag, or whose `file_path` is unresolvable), the string `"internal"` is stored as the path value. The skill still appears in its bucket — only the path is replaced.
+**The `"internal"` sentinel** â€” when a skill has **no physical backing file** (e.g. a skill created purely in memory without a handbag, or whose `file_path` is unresolvable), the string `"internal"` is stored as the path value. The skill still appears in its bucket â€” only the path is replaced.
 
 ```python
 from lollms_client.lollms_personality import LollmsPersonality
@@ -1110,15 +1110,15 @@ personality = LollmsPersonality.from_handbag(
 
 **Resolution order** (identical for both):
 
-1. **Explicit argument** passed to `from_handbag()` — highest priority.
+1. **Explicit argument** passed to `from_handbag()` â€” highest priority.
 2. **`handbag.yaml`** manifest keys `skills_output_path` / `tools_output_path`.
-3. **The handbag's own `skills/` / `tools/` folder** — legacy fallback.
+3. **The handbag's own `skills/` / `tools/` folder** â€” legacy fallback.
 
 The resolved absolute paths are exposed on the personality for tool-generation code paths:
 
 ```python
-personality.generated_skills_dir   # Path — absolute, created on demand
-personality.generated_tools_dir    # Path — absolute, created on demand
+personality.generated_skills_dir   # Path â€” absolute, created on demand
+personality.generated_tools_dir    # Path â€” absolute, created on demand
 ```
 
 #### Skill read/write contract (`modifiable:`)
@@ -1127,39 +1127,39 @@ A `SKILL.md` may declare in its YAML frontmatter whether it is safe to overwrite
 
 | Value | Behaviour |
 | :--- | :--- |
-| `modifiable: true` | **Read/write** — `tool_update_skill`, `tool_append_to_skill`, `tool_remove_skill` may rewrite the **actual** backing file in place. |
-| `modifiable: false` | **Read-only** — every mutation tool refuses. |
-| *(key absent)* | Treated as **read-only** (safe default). The loader performs a one-shot normalisation: it injects a literal `modifiable: false` line into the frontmatter on first load (metadata-only — the skill body is never touched). |
+| `modifiable: true` | **Read/write** â€” `tool_update_skill`, `tool_append_to_skill`, `tool_remove_skill` may rewrite the **actual** backing file in place. |
+| `modifiable: false` | **Read-only** â€” every mutation tool refuses. |
+| *(key absent)* | Treated as **read-only** (safe default). The loader performs a one-shot normalisation: it injects a literal `modifiable: false` line into the frontmatter on first load (metadata-only â€” the skill body is never touched). |
 
-Newly **generated** skills are emitted with `modifiable: true` so they remain overwritable across round-trips. `update_skill` rewrites the exact `skill.file_path`, wherever it lives — handbag, `extra_skills_dirs`, or the app-supplied `skills_dir`.
+Newly **generated** skills are emitted with `modifiable: true` so they remain overwritable across round-trips. `update_skill` rewrites the exact `skill.file_path`, wherever it lives â€” handbag, `extra_skills_dirs`, or the app-supplied `skills_dir`.
 
 #### Folder Structure
 
 ```text
 my_handbag/
-├── SOUL.md                   # Primary personality (YAML frontmatter + Markdown body)
-├── handbag.yaml              # Optional manifest (name, default_personality, skills_mode)
-├── coworkers/                # Multi-persona support (Crew Handbag)
-│   ├── researcher/
-│   │   └── SOUL.md
-│   └── coder/
-│       └── SOUL.md
-├── tools/                    # Shared LCP tools (.py files or subdirs)
-│   ├── my_custom_tool.py
-│   └── another_tool/
-│       └── another_tool.py
-├── skills/                   # SKILL.md files (personality creates/updates these)
-│   ├── python_patterns/
-│   │   └── SKILL.md
-│   └── ...
-├── rag/                      # RAG documents (text files for retrieval)
-│   ├── doc1.txt
-│   └── doc2.md
-├── memory/                   # Memory database
-│   └── memory.db
-└── assets/                   # Multimodal assets (icons, voice samples, 3D models)
-    ├── logo.png
-    └── voice.wav
+â”œâ”€â”€ SOUL.md                   # Primary personality (YAML frontmatter + Markdown body)
+â”œâ”€â”€ handbag.yaml              # Optional manifest (name, default_personality, skills_mode)
+â”œâ”€â”€ coworkers/                # Multi-persona support (Crew Handbag)
+â”‚   â”œâ”€â”€ researcher/
+â”‚   â”‚   â””â”€â”€ SOUL.md
+â”‚   â””â”€â”€ coder/
+â”‚       â””â”€â”€ SOUL.md
+â”œâ”€â”€ tools/                    # Shared LCP tools (.py files or subdirs)
+â”‚   â”œâ”€â”€ my_custom_tool.py
+â”‚   â””â”€â”€ another_tool/
+â”‚       â””â”€â”€ another_tool.py
+â”œâ”€â”€ skills/                   # SKILL.md files (personality creates/updates these)
+â”‚   â”œâ”€â”€ python_patterns/
+â”‚   â”‚   â””â”€â”€ SKILL.md
+â”‚   â””â”€â”€ ...
+â”œâ”€â”€ rag/                      # RAG documents (text files for retrieval)
+â”‚   â”œâ”€â”€ doc1.txt
+â”‚   â””â”€â”€ doc2.md
+â”œâ”€â”€ memory/                   # Memory database
+â”‚   â””â”€â”€ memory.db
+â””â”€â”€ assets/                   # Multimodal assets (icons, voice samples, 3D models)
+    â”œâ”€â”€ logo.png
+    â””â”€â”€ voice.wav
 ```
 
 #### Creating a Handbag
@@ -1240,7 +1240,7 @@ discussion.chat(
 
 ---
 
-## 🧠 LollmsDiscussion: Cognitive Sessions & Artefacts
+## ðŸ§  LollmsDiscussion: Cognitive Sessions & Artefacts
 
 `LollmsDiscussion` is a stateful, thread-safe conversational engine that bridges transient LLM tokens and permanent, versioned knowledge storage. It implements the **Agentic State Machine** and the **Dual-Stream Artefact System**. It is composed of nine orthogonal mixins:
 
@@ -1351,8 +1351,8 @@ def chat(
 
 *   **Core Conversation**: `user_message`, `personality`, `branch_tip_id`, `add_user_message`, `images`, `suppress_images` (set `True` for non-vision LLMs), `streaming_callback` (receives chunks, `MSG_TYPE` events, and metadata dicts).
 *   **Feature Flags**: `enable_artefacts`, `enable_inline_widgets`, `enable_notes`, `enable_skills`, `enable_forms`, `enable_books`, `enable_presentations`, `enable_image_generation`, `enable_image_editing`.
-*   **Agentic Loop**: `max_nb_rounds` (primary round budget, defaults to 20 if `None`), `max_reasoning_steps` (deprecated alias for `max_nb_rounds`), `orchestrator_mode` (runs the turn through the two-tier `AgenticRunner`: delegation-only Orchestrator spawning bounded Workers), `orchestrator_persona` (delegation-only persona inside the standard loop — no tool grammar, no artifact writes), `tolerance_level`, `forward_artefact_chunks`, `fast_artefact_replicas`.
-*   **Security Gates**: `allow_dynamic_tools` (LLM writes its own tools), `enable_code_execution` (arbitrary Python string execution), `enable_data_tools` (auto-mounts `semantic_data_engineer` if data files exist), `enable_vlm_query` (mounts `tool_vlm_query` vision fallback when the active model lacks vision), `enable_computer_use` (mounts the desktop automation toolset — requires a vision-capable model).
+*   **Agentic Loop**: `max_nb_rounds` (primary round budget, defaults to 20 if `None`), `max_reasoning_steps` (deprecated alias for `max_nb_rounds`), `orchestrator_mode` (runs the turn through the two-tier `AgenticRunner`: delegation-only Orchestrator spawning bounded Workers), `orchestrator_persona` (delegation-only persona inside the standard loop â€” no tool grammar, no artifact writes), `tolerance_level`, `forward_artefact_chunks`, `fast_artefact_replicas`.
+*   **Security Gates**: `allow_dynamic_tools` (LLM writes its own tools), `enable_code_execution` (arbitrary Python string execution), `enable_data_tools` (auto-mounts `semantic_data_engineer` if data files exist), `enable_vlm_query` (mounts `tool_vlm_query` vision fallback when the active model lacks vision), `enable_computer_use` (mounts the desktop automation toolset â€” requires a vision-capable model).
 *   **Human-in-the-Loop Autonomy**: `shell_autonomy_level` (`"safe"` / `"full_access"`), `python_autonomy_level` (`"safe"` / `"full_access"`), `auto_approve_python` (bypass confirmations for headless runs), `confirm_handler` (custom UI confirmation callback).
 *   **Memory & RAG**: `memory_manager`, `enable_memory`, `enable_episodic_memory` (set `False` to skip saving conversation turns as episodic memories), `enable_deep_memory_pulling`, `enable_auto_dream`, `prehydrate_rag`.
 *   **Reasoning Controls**: `think` (legacy flag; `True` maps to `reasoning_effort="high"`), `reasoning_effort` (`'low'` / `'medium'` / `'high'` / `'max'`), `reasoning_summary` (`'auto'` / `'concise'` / `'detailed'`).
@@ -1413,7 +1413,7 @@ LCP tools are strictly agnostic by default. They must **NEVER** accept `discussi
 
 ### Builtin Tool Discovery & Activation (Binding-Free Fallback)
 
-`list_builtin_tools()` enumerates the native LCP catalog without mutating client state — it builds a throwaway `LCPBinding()` probe (office session flags pre-enabled so the catalog is complete) and returns spec dicts:
+`list_builtin_tools()` enumerates the native LCP catalog without mutating client state â€” it builds a throwaway `LCPBinding()` probe (office session flags pre-enabled so the catalog is complete) and returns spec dicts:
 
 ```python
 def list_builtin_tools(self, category: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1433,7 +1433,7 @@ def list_builtin_tools(self, category: Optional[str] = None) -> List[Dict[str, A
 | On-demand bootstrap succeeded (office/data flags) | Ignored |
 | Bootstrap failed / no flags / `lcp_binding is None` | Names registered directly with `callable` into `active_tools`; dispatched via the existing seam |
 
-Entries are validated at `chat()` entry (non-empty strings, order-preserved dedup via `dict.fromkeys`); unknown or uncallable names warn-and-skip. Activation is per-turn — nothing is persisted to `client.tools`.
+Entries are validated at `chat()` entry (non-empty strings, order-preserved dedup via `dict.fromkeys`); unknown or uncallable names warn-and-skip. Activation is per-turn â€” nothing is persisted to `client.tools`.
 
 ```python
 # Binding-required convenience:  chat(tools=["pptx_tools.list_slides"])
@@ -1475,7 +1475,7 @@ if discussion.is_generation_cancelled():
 The loop checks the flag at four critical safe points: start of reasoning round, during streaming, post-generation, and tool cleanup. Partial messages are saved with a `"[Generation cancelled by user]"` marker.
 
 
-## ⚡ Dynamic Mode: Autonomous Reasoning Effort, Temperature & Token Budgeting
+## âš¡ Dynamic Mode: Autonomous Reasoning Effort, Temperature & Token Budgeting
 
 Dynamic Mode is a tri-fold autonomous control system available across `LollmsDiscussion`, `LollmsPersonality`, the `lollms_code` CLI, and the desktop GUI. It continuously adapts model compute, sampling temperature, and token budgets to match task complexity at runtime.
 
@@ -1555,8 +1555,8 @@ result = agent.chat(
 - **Fast Effort Level**: Use `/effort dynamic` to switch reasoning to dynamic mode, or `/effort none|low|medium|high` to pin a fixed tier.
 
 #### NiceGUI Desktop Interface
-- **1-Click Header Toggle**: Click the `⚡ Dynamic: ON / OFF` button in the top navigation strip.
-- **Fast Effort Selector**: Use the dropdown in the status strip to pick `🔄 Effort: Dynamic`.
+- **1-Click Header Toggle**: Click the `âš¡ Dynamic: ON / OFF` button in the top navigation strip.
+- **Fast Effort Selector**: Use the dropdown in the status strip to pick `ðŸ”„ Effort: Dynamic`.
 - **Settings Dialog**: Navigate to **Agent Behavior & Reasoning Controls** to enable `Dynamic Effort Scaling (<effort level='...'/>)`.
 
 ---
@@ -1611,7 +1611,7 @@ if script_path:
     result = subprocess.run(
         ["python", script_path],
         capture_output=True, text=True,
-        cwd=ws_data_path  # 🛡️ MANDATORY: Set CWD so relative paths resolve!
+        cwd=ws_data_path  # ðŸ›¡ï¸ MANDATORY: Set CWD so relative paths resolve!
     )
     # Sync new files created by the script back to the artefact system
     sync_report = discussion.sync_workspace_to_artefacts()
@@ -1627,7 +1627,7 @@ Forms allow the LLM to request structured data from the user mid-generation. Whe
 
 ---
 
-## 👜 Multi-Source RAG & Personality Bundles
+## ðŸ‘œ Multi-Source RAG & Personality Bundles
 
 Personalities support multiple named, described RAG data sources. Each data source can be pre-hydrated into context or queried on demand via `tool_query_rag`:
 
@@ -1919,11 +1919,11 @@ print(f"Auto-detected Context Size: {lc.get_ctx_size()}") # Output: 8192 (from h
 ### Human-Inspired Multi-Level Memory System
 
 `LollmsDiscussion` incorporates a biological-inspired persistent memory system (`LollmsMemoryManager`) consisting of five hierarchical layers (Levels 0-4):
-- **Level 0 — Volatile Scratchpad**: Appended before the last user prompt for single-turn intermediate reasoning. Cleared after the turn.
-- **Level 1 — Working Memory**: Active, high-importance facts currently in focus. Injected directly into the conversation context. Capped by a token budget; excess memories are automatically demoted to Deep Memory.
-- **Level 2 — Deep Memory**: Long-term memories that have faded due to lack of use. Not injected in full. Instead, compact *handles* (stubs) are displayed in the context so the LLM knows they exist and can call `<mem_load id="XXXXXXXX" />` to load them back to active Working Memory.
-- **Level 3 — Archived Memory**: Extremely old or low-importance memories. Never loaded automatically. Subject to automatic pruning or re-activation during the periodic dream consolidation pass.
-- **Level 4 — Episodic Memory**: Chronological, highly preserved event and conversation interaction logs of past turns. These provide permanent historical context of past conversations and are stable against decay.
+- **Level 0 â€” Volatile Scratchpad**: Appended before the last user prompt for single-turn intermediate reasoning. Cleared after the turn.
+- **Level 1 â€” Working Memory**: Active, high-importance facts currently in focus. Injected directly into the conversation context. Capped by a token budget; excess memories are automatically demoted to Deep Memory.
+- **Level 2 â€” Deep Memory**: Long-term memories that have faded due to lack of use. Not injected in full. Instead, compact *handles* (stubs) are displayed in the context so the LLM knows they exist and can call `<mem_load id="XXXXXXXX" />` to load them back to active Working Memory.
+- **Level 3 â€” Archived Memory**: Extremely old or low-importance memories. Never loaded automatically. Subject to automatic pruning or re-activation during the periodic dream consolidation pass.
+- **Level 4 â€” Episodic Memory**: Chronological, highly preserved event and conversation interaction logs of past turns. These provide permanent historical context of past conversations and are stable against decay.
 
 #### Memory XML Commands
 
@@ -1938,7 +1938,7 @@ The memory manager intercepts several XML tags emitted by the model during a cha
 
 To manage and organize its memories over time, the AI periodically executes a "dream cycle". You can trigger this at the end of chat turns or in a background worker:
 - **Reinforcement**: Memories that are frequently tagged/retrieved have their importance boosted logarithmically.
-- **Decay**: Unused memories decay over time and are automatically demoted (Working → Deep → Archived).
+- **Decay**: Unused memories decay over time and are automatically demoted (Working â†’ Deep â†’ Archived).
 - **LLM-Assisted Selective Forgetting**: Archive memories falling below the `forget_threshold` (e.g., 0.02) are evaluated by the subconscious "Dreamer" LLM. If the dreamer decides they contain critical architectural/preference rules, they are restored to active status; otherwise, they are permanently pruned.
 
 #### Logical vs. Physical Scoping
@@ -2103,13 +2103,13 @@ def agent_callback(chunk: str, msg_type: MSG_TYPE, params: dict = None, **kwargs
             result_str = str(result)[:150] + ("..." if len(str(result)) > 150 else "")
         ASCIIColors.green(f"<< Agent Step End: {chunk} -> Result: {result_str}")
     elif msg_type == MSG_TYPE.MSG_TYPE_THOUGHT_CONTENT:
-        ASCIIColors.magenta(f"🤔 Agent Thought: {chunk}")
+        ASCIIColors.magenta(f"ðŸ¤” Agent Thought: {chunk}")
     elif msg_type == MSG_TYPE.MSG_TYPE_TOOL_CALL:
         tool_name = params.get('name', 'unknown_tool')
         tool_params = params.get('parameters', {})
-        ASCIIColors.blue(f"🛠️  Agent Action: Called '{tool_name}' with {tool_params}")
+        ASCIIColors.blue(f"ðŸ› ï¸  Agent Action: Called '{tool_name}' with {tool_params}")
     elif msg_type == MSG_TYPE.MSG_TYPE_TOOL_OUTPUT:
-        ASCIIColors.cyan(f"👀 Agent Observation (Tool Output): {params.get('result', 'No result')}")
+        ASCIIColors.cyan(f"ðŸ‘€ Agent Observation (Tool Output): {params.get('result', 'No result')}")
     elif msg_type == MSG_TYPE.MSG_TYPE_CHUNK:
         print(chunk, end="", flush=True) # Final answer stream
     return True
@@ -2229,7 +2229,7 @@ The `Agent` class combines `LollmsClient`, `LollmsPersonality`, and tool executi
 This example demonstrates a **Research Agent** that:
 1. Uses a custom personality with research-focused system prompts
 2. Loads multiple tools (arXiv search + Wikipedia search)
-3. Performs multi-step reasoning: searches arXiv → searches Wikipedia → synthesizes findings
+3. Performs multi-step reasoning: searches arXiv â†’ searches Wikipedia â†’ synthesizes findings
 4. Uses `Agent.generate_with_tools()` for the full agentic loop
 
 ```python
@@ -2257,11 +2257,11 @@ from lollms_client.lollms_personality import LollmsPersonality
 from lollms_client.lollms_types import MSG_TYPE
 
 
-# ── Tool Definitions ─────────────────────────────────────────────────────────
+# â”€â”€ Tool Definitions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 ARXIV_TOOL = '''TOOL_LIBRARY_NAME = 'ArXiv Explorer'
 TOOL_LIBRARY_DESC = 'Search scientific papers on ArXiv.'
-TOOL_LIBRARY_ICON = '🔬'
+TOOL_LIBRARY_ICON = 'ðŸ”¬'
 
 def init_tools_library() -> None:
     import pipmaster as pm
@@ -2302,7 +2302,7 @@ def tool_search_papers(args: dict):
 
 WIKI_TOOL = '''TOOL_LIBRARY_NAME = 'Wikipedia Search'
 TOOL_LIBRARY_DESC = 'Search and retrieve article summaries from Wikipedia.'
-TOOL_LIBRARY_ICON = '📖'
+TOOL_LIBRARY_ICON = 'ðŸ“–'
 
 def init_tools_library() -> None:
     import pipmaster as pm
@@ -2353,14 +2353,14 @@ def setup_tools():
 
 def main():
     print("=" * 70)
-    print("🔬 Research Agent — Multi-Step Reasoning Demo")
+    print("ðŸ”¬ Research Agent â€” Multi-Step Reasoning Demo")
     print("=" * 70)
 
-    # ── 1. Setup tools ──────────────────────────────────────────────────
+    # â”€â”€ 1. Setup tools â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     arxiv_path, wiki_path = setup_tools()
-    print(f"📁 Tools ready: arxiv_search.py, wikipedia_search.py")
+    print(f"ðŸ“ Tools ready: arxiv_search.py, wikipedia_search.py")
 
-    # ── 2. Create LollmsClient ──────────────────────────────────────────
+    # â”€â”€ 2. Create LollmsClient â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     client = LollmsClient(
         llm_binding_name="llama_cpp_server",
         llm_binding_config={
@@ -2381,12 +2381,12 @@ def main():
 
     model_path = Path("data/models/llama_cpp_models") / model_file
     if not model_path.exists():
-        print(f"\n⬇️  Downloading {chosen['name']}...")
+        print(f"\nâ¬‡ï¸  Downloading {chosen['name']}...")
         client.llm.download_from_zoo(model_idx)
-    print(f"\n🔌 Loading {model_file}...")
+    print(f"\nðŸ”Œ Loading {model_file}...")
     client.llm.load_model(model_file)
 
-    # ── 3. Create Personality ───────────────────────────────────────────
+    # â”€â”€ 3. Create Personality â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     personality = LollmsPersonality(
         name="ResearchAgent",
         system_prompt=(
@@ -2396,11 +2396,11 @@ def main():
             "2. Search Wikipedia for foundational concepts and background\n"
             "3. Synthesize findings into a comprehensive, well-structured report\n"
             "4. Cite sources clearly and highlight key insights\n\n"
-            "Always use tools when available — never rely solely on training data."
+            "Always use tools when available â€” never rely solely on training data."
         ),
     )
 
-    # ── 4. Create Agent ────────────────────────────────────────────────
+    # â”€â”€ 4. Create Agent â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     agent = Agent(
         lc=client,
         personality=personality,
@@ -2409,9 +2409,9 @@ def main():
         model_params={"temperature": 0.7, "n_predict": 2048},
         max_tokens_per_turn=4096,
     )
-    print(f"\n🤖 Agent created: {agent}")
+    print(f"\nðŸ¤– Agent created: {agent}")
 
-    # ── 5. Multi-step research query ──────────────────────────────────
+    # â”€â”€ 5. Multi-step research query â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     query = (
         "I want to understand the current state of reasoning in large language models. "
         "Find recent papers from 2024-2025, then look up background on chain-of-thought "
@@ -2419,13 +2419,13 @@ def main():
     )
 
     print("\n" + "-" * 70)
-    print("📝 RESEARCH QUERY:")
+    print("ðŸ“ RESEARCH QUERY:")
     print("-" * 70)
     print(query)
     print("-" * 70)
 
-    # ── 6. Execute agentic generation ─────────────────────────────────
-    print("\n🔍 Starting multi-step research (this may take several rounds)...\n")
+    # â”€â”€ 6. Execute agentic generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    print("\nðŸ” Starting multi-step research (this may take several rounds)...\n")
 
     result = agent.generate_with_tools(
         prompt=query,
@@ -2437,35 +2437,35 @@ def main():
         auto_execute=True,
     )
 
-    # ── 7. Display results ────────────────────────────────────────────
+    # â”€â”€ 7. Display results â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     print("\n" + "=" * 70)
-    print("📊 EXECUTION METADATA")
+    print("ðŸ“Š EXECUTION METADATA")
     print("=" * 70)
     print(f"Total rounds:     {result['rounds']}")
     print(f"Tool calls made:  {len(result['tool_calls'])}")
     
     for i, tc in enumerate(result['tool_calls'], 1):
-        print(f"\n  Round {tc['round']} — {tc['name']}")
+        print(f"\n  Round {tc['round']} â€” {tc['name']}")
         print(f"    Parameters: {json.dumps(tc['parameters'], indent=2)}")
         # Show result summary
         tr = next((r for r in result['tool_results'] if r['round'] == tc['round']), None)
         if tr:
             res = tr['result']
-            status = "✅" if res.get('success') else "❌"
+            status = "âœ…" if res.get('success') else "âŒ"
             output = str(res.get('output', res))[:200]
             print(f"    Result: {status} {output}...")
 
     print("\n" + "=" * 70)
-    print("📝 FINAL SYNTHESIZED REPORT")
+    print("ðŸ“ FINAL SYNTHESIZED REPORT")
     print("=" * 70)
     print(result['response'])
 
-    # ── 8. Cleanup ─────────────────────────────────────────────────────
+    # â”€â”€ 8. Cleanup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     print("\n" + "=" * 70)
-    print("🧹 Cleanup")
+    print("ðŸ§¹ Cleanup")
     print("=" * 70)
     client.llm.unload_model()
-    print("✅ Done!")
+    print("âœ… Done!")
 
 
 if __name__ == "__main__":
@@ -3244,7 +3244,7 @@ else:
 
 This powerful feature allows for complex creative tasks like character swapping, background replacement, and style transfer directly through the `lollms_client` library.
 
-## 🛡️ Execution Autonomy & Human-in-the-Loop (HITL) Security Architecture
+## ðŸ›¡ï¸ Execution Autonomy & Human-in-the-Loop (HITL) Security Architecture
 
 `lollms_client` provides a secure, multi-tier execution sandbox for system shell commands and Python execution. The security / autonomy level governs all execution boundaries across CLI, GUI, and headless environments.
 
@@ -3332,7 +3332,7 @@ result = personality.chat(
 
 ---
 
-## 🔌 Tool Bindings: LCP & MCP
+## ðŸ”Œ Tool Bindings: LCP & MCP
 
 The library supports two primary tool execution frameworks:
 
@@ -3387,7 +3387,7 @@ result = mcp_binding.execute_tool(
 
 ---
 
-## 🧠 Cognitive Memory Architecture (`lollms_memory`)
+## ðŸ§  Cognitive Memory Architecture (`lollms_memory`)
 
 The memory system is a stateful, human-brain-inspired cognitive graph that persists across sessions. It combines mathematical decay with semantic graph traversal to manage context efficiently.
 
@@ -3441,7 +3441,7 @@ When a `shared_db_path` is provided, the manager executes `ATTACH DATABASE` and 
 
 ---
 
-## 👁️ Multi-Tier Artefact Visibility & Context Budget (`lollms_artefact`)
+## ðŸ‘ï¸ Multi-Tier Artefact Visibility & Context Budget (`lollms_artefact`)
 
 To prevent context window exhaustion, the Artefact System enforces a strict visibility state machine. **All newly registered or tool-generated files default to `TREE_UNLOCKABLE` (`[U]`)** to prevent automatic context pollution.
 
@@ -3453,7 +3453,7 @@ To prevent context window exhaustion, the Artefact System enforces a strict visi
 | **METADATA** | `[M]` | Only basic metadata (filename, size, type) is injected. |
 | **TREE_UNLOCKABLE** | `[U]` | Listed in the directory index, but excluded from context. **The default state.** |
 | **TREE_LOCKED** | `[L]` | Excluded from context. The LLM **cannot** unlock this. |
-| **HIDDEN** | — | Completely excluded from both context and the directory tree. |
+| **HIDDEN** | â€” | Completely excluded from both context and the directory tree. |
 
 ### State Transition Matrix
 
@@ -3502,11 +3502,11 @@ The system actively blocks the LLM from unlocking files >50,000 tokens, instruct
 
 ---
 
-## 📦 Artefact Management & As-Is Document Processing
+## ðŸ“¦ Artefact Management & As-Is Document Processing
 
 `lollms_client` integrates a full-featured Artefact Management Engine (`lollms_artefact`) paired with **As-Is Document Tools** (`as_is_document_tools` and `document_editor`). This architecture allows AI agents to inspect, read, search, edit, and annotate native documents (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.txt`, `.csv`) directly on disk without flooding the model's prompt context window.
 
-### 🏛️ Storage Strategies: Text vs. Data vs. As-Is Files
+### ðŸ›ï¸ Storage Strategies: Text vs. Data vs. As-Is Files
 
 | Storage Strategy | Target Formats | Mechanism | Context Impact |
 | :--- | :--- | :--- | :--- |
@@ -3516,7 +3516,7 @@ The system actively blocks the LLM from unlocking files >50,000 tokens, instruct
 
 ---
 
-### 🛠️ Artefact Lifecycle Management (CRUD & Versioning)
+### ðŸ› ï¸ Artefact Lifecycle Management (CRUD & Versioning)
 
 The `ArtefactManager` (`discussion.artefacts`) provides complete programmatic control over file artifacts:
 
@@ -3566,7 +3566,7 @@ discussion.artefacts.export_artefact_bundle(["data_processor.py"], "./bundle.lab
 
 ---
 
-### 📄 The "As-Is" Document Processing Workflow
+### ðŸ“„ The "As-Is" Document Processing Workflow
 
 #### The Problem: Context Window Explosion
 Converting massive multi-page PDFs, 100-page DOCX reports, or multi-sheet Excel workbooks entirely into Markdown and injecting them into the LLM's prompt leads to:
@@ -3584,7 +3584,7 @@ Converting massive multi-page PDFs, 100-page DOCX reports, or multi-sheet Excel 
 
 ---
 
-### 🔧 Complete As-Is Toolset Reference
+### ðŸ”§ Complete As-Is Toolset Reference
 
 #### 1. Inspection & Selective Reading (`as_is_document_tools`)
 
@@ -3607,7 +3607,7 @@ Converting massive multi-page PDFs, 100-page DOCX reports, or multi-sheet Excel 
 
 ---
 
-### 🚀 Complete Example: As-Is Document Ingestion, Proofreading & Annotation
+### ðŸš€ Complete Example: As-Is Document Ingestion, Proofreading & Annotation
 
 ```python
 from pathlib import Path
@@ -3667,7 +3667,7 @@ print(f"Workspace sync: {sync_report}")
 
 ---
 
-## 🧬 Advanced Agentic Loop Mechanics (`lollms_discussion`)
+## ðŸ§¬ Advanced Agentic Loop Mechanics (`lollms_discussion`)
 
 The `LollmsDiscussion.chat()` method is an **Agentic State Machine** that goes far beyond simple tool execution.
 
@@ -3682,7 +3682,7 @@ The loop does not rely on heuristics to decide when to stop.
 
 To prevent context bloat during long autonomous sessions, historical messages are sanitized using a three-view protocol:
 1.  **Recent View (Last 2 Functional Actions)**: Raw content is preserved **verbatim**, including `<tool>` tags and `<processing>` logs. This maintains perfect KV-cache alignment for multi-turn tool chaining.
-2.  **Reduced View (Older Turns)**: Functional XML is replaced with opaque placeholders (e.g., `[🔒SYSTEM_ARTIFACT_ANCHOR:main.py]`). Execution logs are scrubbed completely.
+2.  **Reduced View (Older Turns)**: Functional XML is replaced with opaque placeholders (e.g., `[ðŸ”’SYSTEM_ARTIFACT_ANCHOR:main.py]`). Execution logs are scrubbed completely.
 3.  **User View (Always Verbatim)**: User messages are **never** sanitized.
 
 ### Dual-Copy Virtual History Persistence
@@ -3695,10 +3695,10 @@ When building the context for the *next* turn, the sanitized UI content is disca
 
 ---
 
-## 🐚 lollms-shell — Talk to Your Computer. It Actually Does the Work.
+## ðŸš lollms-shell â€” Talk to Your Computer. It Actually Does the Work.
 
 **Your PC has an expert operator now.** `lollms-shell` is a self-contained, autonomous shell agent that
-turns plain English into real, verified work on your machine — no command syntax to memorize, no
+turns plain English into real, verified work on your machine â€” no command syntax to memorize, no
 Stack Overflow archaeology, no risk of fat-fingering `rm -rf`.
 
 ```bash
@@ -3707,16 +3707,16 @@ lollms-shell
 ```
 
 ```
-🤖 PS C:\Users\you> scan my memory for anything suspicious and tell me if I'm infected
+ðŸ¤– PS C:\Users\you> scan my memory for anything suspicious and tell me if I'm infected
 ```
 
 It figures out the right commands for **your** shell, checks that the tools exist, previews the risk,
 runs them in a *persistent* session, and explains the result in plain language.
 
-> ### 🛡️ Why a novice can actually trust it with a real machine
-> Every command is classified into one of **four risk tiers** — `read` / `write` / `destructive` /
-> `catastrophic` — by a dependency-free analyser that splits compound commands (`a && b`) and peels
-> interpreter escapes (`bash -c '…'`, `cmd /c …`) so nothing hides behind a wrapper. Anything above
+> ### ðŸ›¡ï¸ Why a novice can actually trust it with a real machine
+> Every command is classified into one of **four risk tiers** â€” `read` / `write` / `destructive` /
+> `catastrophic` â€” by a dependency-free analyser that splits compound commands (`a && b`) and peels
+> interpreter escapes (`bash -c 'â€¦'`, `cmd /c â€¦`) so nothing hides behind a wrapper. Anything above
 > `read` asks first. `rm -rf /` is refused outright. Failures are translated into a cause and a next step
 > instead of a wall of stderr.
 
@@ -3724,50 +3724,50 @@ runs them in a *persistent* session, and explains the result in plain language.
 
 | Task | What you type | What happens |
 | :--- | :--- | :--- |
-| 🔍 **Memory forensics** | *"scan my memory for malware"* | Enumerates processes, inspects loaded modules and network connections, flags anomalies, writes a report |
-| 🧹 **PC cleanup** | *"clean up my disk, I'm out of space"* | Finds large files, caches and temp dirs, shows what it will delete, then reclaims the space |
-| 📦 **Software install** | *"install ffmpeg and make sure it works"* | Detects the available package manager, installs, verifies the binary, reports the version |
-| 🌐 **Web research** | *"find the current stable Node LTS and upgrade me to it"* | Searches the web, cross-checks the version, plans the upgrade |
-| 🧾 **System audit** | *"is anything listening on a port it shouldn't be?"* | Maps listening sockets to owning processes and judges exposure |
-| 🛠️ **Dev setup** | *"set up a Python venv and install requirements"* | Creates the env, activates it, installs, verifies — and the `(venv)` shows in your prompt |
+| ðŸ” **Memory forensics** | *"scan my memory for malware"* | Enumerates processes, inspects loaded modules and network connections, flags anomalies, writes a report |
+| ðŸ§¹ **PC cleanup** | *"clean up my disk, I'm out of space"* | Finds large files, caches and temp dirs, shows what it will delete, then reclaims the space |
+| ðŸ“¦ **Software install** | *"install ffmpeg and make sure it works"* | Detects the available package manager, installs, verifies the binary, reports the version |
+| ðŸŒ **Web research** | *"find the current stable Node LTS and upgrade me to it"* | Searches the web, cross-checks the version, plans the upgrade |
+| ðŸ§¾ **System audit** | *"is anything listening on a port it shouldn't be?"* | Maps listening sockets to owning processes and judges exposure |
+| ðŸ› ï¸ **Dev setup** | *"set up a Python venv and install requirements"* | Creates the env, activates it, installs, verifies â€” and the `(venv)` shows in your prompt |
 
 ### The four tools behind every task
 
-The agent is deliberately constrained to a small, auditable set — it cannot invent capabilities you
+The agent is deliberately constrained to a small, auditable set â€” it cannot invent capabilities you
 didn't ship:
 
 | Tool | Purpose |
 | :--- | :--- |
 | `tool_shell_session_execute` | Runs a command in the **persistent** session. Returns `diagnosis` + `next_steps` on failure. |
-| `tool_shell_safety_check` | Dry risk preview — classifies a command **without executing it**. |
+| `tool_shell_safety_check` | Dry risk preview â€” classifies a command **without executing it**. |
 | `tool_shell_which` | Verifies a binary exists on the worker's own `PATH` before trusting it. |
-| `tool_shell_common_tasks` | Curated intent → native-command recipes, filtered to your shell family. |
+| `tool_shell_common_tasks` | Curated intent â†’ native-command recipes, filtered to your shell family. |
 
 ### A real terminal, not a simulation
 
 State persists across turns exactly like your shell does:
 
 ```
-🤖 (myproject-env) PS C:\Users\you\projects> cd ..     ← worker cwd really changes
-🤖 (myproject-env) PS C:\Users\you>            export MY_KEY=abc
-🤖 (myproject-env) PS C:\Users\you>            echo $env:MY_KEY
+ðŸ¤– (myproject-env) PS C:\Users\you\projects> cd ..     â† worker cwd really changes
+ðŸ¤– (myproject-env) PS C:\Users\you>            export MY_KEY=abc
+ðŸ¤– (myproject-env) PS C:\Users\you>            echo $env:MY_KEY
 abc
 ```
 
 `cd`, `export`/`set`, and `activate`/`deactivate` all survive between turns, and the prompt reflects
-the worker's **live** CWD and virtualenv — because the worker reports them in-band on every command
-rather than guessing from prompt text. The `🤖` marker means you always know you're talking to the
+the worker's **live** CWD and virtualenv â€” because the worker reports them in-band on every command
+rather than guessing from prompt text. The `ðŸ¤–` marker means you always know you're talking to the
 agent and not to raw `cmd` or `bash`.
 
-Works across **cmd, PowerShell, bash, zsh, fish, and WSL** — command recipes, quoting, env-var syntax
+Works across **cmd, PowerShell, bash, zsh, fish, and WSL** â€” command recipes, quoting, env-var syntax
 and prompt format are all resolved per shell family.
 
 ### Self-diagnosing by design
 
 ```
-🤖 PS C:\Users\you> /doctor
+ðŸ¤– PS C:\Users\you> /doctor
 ```
-Verifies worker liveness, real CWD, tool→session wiring, risk-classifier correctness and tool
+Verifies worker liveness, real CWD, toolâ†’session wiring, risk-classifier correctness and tool
 registration. When something is broken you get told *what*, not just an exception.
 
 ### Quiet by default, verbose when you want it
@@ -3779,10 +3779,10 @@ mangled.
 
 ---
 
-## 🛡️ Defending Yourself in the Age of AI-Assisted Attacks
+## ðŸ›¡ï¸ Defending Yourself in the Age of AI-Assisted Attacks
 
 AI has collapsed the cost of finding and exploiting weaknesses. Attacker tooling that once required
-a specialist — reconnaissance, payload crafting, scanning, social-engineering copy — is now
+a specialist â€” reconnaissance, payload crafting, scanning, social-engineering copy â€” is now
 generated in seconds. **The same leverage is available to defenders, and it should be.** A machine
 you understand and can audit is a machine you can harden; `lollms-shell` exists to make that
 defensive loop something a normal person can run on their own hardware.
@@ -3803,25 +3803,25 @@ Because every action is risk-classified and reversible-by-policy, you can safely
 *your own* posture:
 
 ```bash
-🤖 > what is exposed on this machine that shouldn't be?
-🤖 > list every process making an outbound connection and explain anything unfamiliar
-🤖 > which services start automatically, and do I need all of them?
-🤖 > check whether my firewall is actually blocking inbound traffic
-🤖 > find files with world-readable permissions that contain the word "password"
-🤖 > is anything running as admin that doesn't need to be?
+ðŸ¤– > what is exposed on this machine that shouldn't be?
+ðŸ¤– > list every process making an outbound connection and explain anything unfamiliar
+ðŸ¤– > which services start automatically, and do I need all of them?
+ðŸ¤– > check whether my firewall is actually blocking inbound traffic
+ðŸ¤– > find files with world-readable permissions that contain the word "password"
+ðŸ¤– > is anything running as admin that doesn't need to be?
 ```
 
-Each of these is a `read`-tier investigation — nothing is modified without your explicit approval —
+Each of these is a `read`-tier investigation â€” nothing is modified without your explicit approval â€”
 and the report is written in language you can act on.
 
 ### Closing a loophole is a four-step habit
 
-1. **Discover** — `tool_shell_common_tasks` gives the correct native audit command for your OS
+1. **Discover** â€” `tool_shell_common_tasks` gives the correct native audit command for your OS
    instead of a copied incantation that half-works.
-2. **Verify the tool is real** — `tool_shell_which` confirms the binary exists before anything runs.
-3. **Preview before you act** — `tool_shell_safety_check` states the risk tier for a remediation
+2. **Verify the tool is real** â€” `tool_shell_which` confirms the binary exists before anything runs.
+3. **Preview before you act** â€” `tool_shell_safety_check` states the risk tier for a remediation
    command *without executing it*. You decide.
-4. **Fix, then prove the fix** — the agent runs the change, then the verification, and reports the
+4. **Fix, then prove the fix** â€” the agent runs the change, then the verification, and reports the
    observed result rather than an optimistic assumption.
 
 ### Honest limits
@@ -3829,14 +3829,14 @@ and the report is written in language you can act on.
 `lollms-shell` is a **local operator, not a security product**. It reasons about what it observes and
 can be wrong. It is not a substitute for patch management, endpoint protection, backups, or a
 professional incident-response engagement. What it *does* give you is the same fast, concrete,
-machine-level feedback loop attackers use — applied defensively, on your own terms, with every
+machine-level feedback loop attackers use â€” applied defensively, on your own terms, with every
 destructive step gated behind a confirmation you control.
 
 The safest machine is one whose owner can see what is happening on it. That is the whole point.
 
 ---
 
-## 🏗️ Agent Application Build Guide
+## ðŸ—ï¸ Agent Application Build Guide
 
 To build a robust autonomous application using `lollms_client`, follow this architectural pattern:
 
@@ -3844,7 +3844,7 @@ To build a robust autonomous application using `lollms_client`, follow this arch
 2.  **Define the Personality**: Use `LollmsPersonality` or import a bundle via `PersonalityBundle.import_bundle()`. Include explicit autonomous instructions in the `system_prompt` (e.g., "NEVER ask the user for help", "Emit `<done/>` when finished").
 3.  **Set Capability Flags**: Use `CapabilityFlags` to strictly gate dangerous capabilities (`enable_code_execution=True`, `enable_sub_agents=True`).
 4.  **Configure the Workspace**: Point the `Agent` or `LollmsDiscussion` to an isolated `workspace_path`.
-5.  **Execute the Loop**: Call `agent.chat()` with a high `max_reasoning_steps` (80-150 for build→test→fix loops) and low `temperature` (0.1-0.3 for code).
+5.  **Execute the Loop**: Call `agent.chat()` with a high `max_reasoning_steps` (80-150 for buildâ†’testâ†’fix loops) and low `temperature` (0.1-0.3 for code).
 
 ### Listing Available Models
 

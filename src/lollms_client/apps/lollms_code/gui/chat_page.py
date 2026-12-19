@@ -2847,8 +2847,12 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 add_event_panel("📝 Scratchpad", action, message, "yellow-600", "edit_note")
 
             elif ev.kind == "artefact_start":
-                hide_thinking_indicator()
                 title = ev.data.get("title", "artifact")
+                # Safety net: harness-internal files (scratchpad, plan, …)
+                # are never surfaced as artefact cards in the transcript.
+                if agent_bridge.is_internal_artefact_title(title):
+                    continue
+                hide_thinking_indicator()
                 lang = ev.data.get("language", "")
                 op = ev.data.get("operation", "write")
                 is_patch = ev.data.get("is_patch", False) or (op == "patch")
@@ -2899,6 +2903,8 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
             elif ev.kind == "artefact_chunk":
                 title = ev.data.get("title", "artifact")
+                if agent_bridge.is_internal_artefact_title(title):
+                    continue
                 chunk_txt = ev.data.get("text", "")
                 item = find_active_artefact_item(title)
                 if item and chunk_txt:
@@ -2951,6 +2957,8 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
             elif ev.kind == "artefact_end":
                 title = ev.data.get("title", "artifact")
+                if agent_bridge.is_internal_artefact_title(title):
+                    continue
                 seal_current_text_block()
                 success = bool(ev.data.get("success", False))
                 version = ev.data.get("version", 1)

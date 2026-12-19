@@ -1,4 +1,4 @@
-﻿# lollms_discussion/_mixin_chat.py
+# lollms_discussion/_mixin_chat.py
 # ─────────────────────────────────────────────────────────────────────────────
 # ChatMixin — High-performance single-agent conversational turn loop with 
 #             dynamic in-process Spinoff Sub-Agent Tools.
@@ -2850,6 +2850,19 @@ class _StreamState:
             self._pending_buffer = ""
 
             close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
+            # lollms_form: the model may emit an HTML-ESCAPED closer
+            # ("&lt;/lollms_form&gt;"). If the literal closer is absent, also
+            # accept the escaped spelling so the block still closes cleanly.
+            if close_match is None and self._secondary_tag_name == "lollms_form":
+                _esc_closer = self._secondary_closing_tag.replace("<", "&lt;").replace(">", "&gt;")
+                close_match = re.search(re.escape(_esc_closer), self._secondary_buffer, re.IGNORECASE)
+                if close_match is not None:
+                    self._secondary_buffer = (
+                        self._secondary_buffer[:close_match.start()]
+                        + self._secondary_closing_tag
+                        + self._secondary_buffer[close_match.end():]
+                    )
+                    close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
             if close_match:
                 close_idx = close_match.start()
                 close_len = close_match.end() - close_match.start()
@@ -2910,7 +2923,20 @@ class _StreamState:
                     if end_of_tag_idx != -1:
                         opening_tag = self._pending_buffer[tag_start_idx:end_of_tag_idx+1]
 
-                        tag_name_match = re.match(r'<(\w+)', opening_tag)
+                        # The model is prompted to emit the form tag HTML-ESCAPED
+                        # ("&lt;lollms_form ...&gt;"). Normalize an escaped opener to
+                        # the canonical literal "<lollms_form ...>" BEFORE extracting
+                        # the tag name, otherwise re.match(r'<(\w+)') fails on the
+                        # leading "&" and the form is never captured (it leaks as
+                        # raw escaped text). Only lollms_form uses the escaped
+                        # spelling; other tags are matched literally.
+                        _tag_name_match = re.match(r'<(\w+)', opening_tag)
+                        if _tag_name_match is None and opening_tag.startswith("&lt;"):
+                            _norm_open = opening_tag.replace("&lt;", "<").replace("&gt;", ">")
+                            _tag_name_match = re.match(r'<(\w+)', _norm_open)
+                            if _tag_name_match is not None and _tag_name_match.group(1).lower() == "lollms_form":
+                                opening_tag = _norm_open
+                        tag_name_match = _tag_name_match
                         if tag_name_match:
                             self._secondary_tag_name = tag_name_match.group(1).lower()
                             self._secondary_closing_tag = f"</{self._secondary_tag_name}>"
@@ -2977,6 +3003,19 @@ class _StreamState:
             self._pending_buffer = ""
 
             close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
+            # lollms_form: the model may emit an HTML-ESCAPED closer
+            # ("&lt;/lollms_form&gt;"). If the literal closer is absent, also
+            # accept the escaped spelling so the block still closes cleanly.
+            if close_match is None and self._secondary_tag_name == "lollms_form":
+                _esc_closer = self._secondary_closing_tag.replace("<", "&lt;").replace(">", "&gt;")
+                close_match = re.search(re.escape(_esc_closer), self._secondary_buffer, re.IGNORECASE)
+                if close_match is not None:
+                    self._secondary_buffer = (
+                        self._secondary_buffer[:close_match.start()]
+                        + self._secondary_closing_tag
+                        + self._secondary_buffer[close_match.end():]
+                    )
+                    close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
             if close_match:
                 close_idx = close_match.start()
                 close_len = close_match.end() - close_match.start()
@@ -3943,13 +3982,29 @@ class _StreamState:
                 # Exact match (streamed chunk kept original whitespace == body).
                 self.ai_message.content = self.ai_message.content.replace(body, "", 1)
             elif body:
-                # Whitespace-tolerant match: streamed content may differ in
-                # leading/trailing whitespace from the stripped `body`.
-                _body_pattern = re.compile(
-                    r'[ \t]*' + re.escape(body).replace(r'\ ', r'[ \t]*') + r'[ \t]*',
-                    re.DOTALL,
-                )
-                self.ai_message.content = _body_pattern.sub("", self.ai_message.content, count=1)
+                # Whitespace-tolerant removal WITHOUT a backtracking regex.
+                # The former pattern turned every space in `body` into `[ \t]*`,
+                # producing runs of ADJACENT quantifiers (`[ \t]*[ \t]*...`) over
+                # the whole artefact body. On a real app file that backtracks
+                # exponentially inside C `re` while holding the GIL, freezing the
+                # whole process (the asyncio event loop starves and every HTTP
+                # request - including the UI boot splash - hangs).
+                # `\t` -> " " is length-preserving, so a plain substring search on
+                # the normalised strings maps back 1:1 to indices in O(n) time.
+                _norm_content = self.ai_message.content.replace("\t", " ")
+                _norm_body = body.replace("\t", " ")
+                _idx = _norm_content.find(_norm_body)
+                if _idx != -1:
+                    _start = _idx
+                    _end = _idx + len(body)
+                    # Swallow horizontal whitespace hugging the block so the
+                    # result matches the old pattern's `[ \t]*` edges.
+                    _content = self.ai_message.content
+                    while _start > 0 and _content[_start - 1] in " \t":
+                        _start -= 1
+                    while _end < len(_content) and _content[_end] in " \t":
+                        _end += 1
+                    self.ai_message.content = _content[:_start] + _content[_end:]
 
             # Fire an event update to the UI so it cleanly rebuilds and replaces the code block
             meta_info = _extract_artefact_meta(body, lang, atype)
@@ -6632,6 +6687,19 @@ class _StreamState:
             # Extract the body and closing tag precisely if the closing tag
             # already arrived inside the merged buffer.
             close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
+            # lollms_form: the model may emit an HTML-ESCAPED closer
+            # ("&lt;/lollms_form&gt;"). If the literal closer is absent, also
+            # accept the escaped spelling so the block still closes cleanly.
+            if close_match is None and self._secondary_tag_name == "lollms_form":
+                _esc_closer = self._secondary_closing_tag.replace("<", "&lt;").replace(">", "&gt;")
+                close_match = re.search(re.escape(_esc_closer), self._secondary_buffer, re.IGNORECASE)
+                if close_match is not None:
+                    self._secondary_buffer = (
+                        self._secondary_buffer[:close_match.start()]
+                        + self._secondary_closing_tag
+                        + self._secondary_buffer[close_match.end():]
+                    )
+                    close_match = re.search(re.escape(self._secondary_closing_tag), self._secondary_buffer, re.IGNORECASE)
             if close_match:
                 close_idx = close_match.start()
                 close_len = close_match.end() - close_match.start()

@@ -288,12 +288,38 @@ MSG_TYPE.CONTEXT_COMPRESSION = _ContextCompressionEvents
 
 class EventMode(Enum):
     """
-    Defines how the ChatMixin or LollmsPersonality reports execution events to the UI/callback.
+    Defines how the ChatMixin or LollmsPersonality reports execution events to
+    the UI/callback.
+
+    Renderer contract (per mode)
+    ----------------------------
+    MSG_TYPE_CHUNK is the ONLY event guaranteed in every mode. All other
+    MSG_TYPE_* events are callback-mode-only (FULL_CALLBACK_MODE / MIXED_MODE).
+    Feature properties (has_tags / has_callbacks / has_thought_tags /
+    has_thought_events / is_silent) are the supported way to branch on the mode;
+    never depend on raw integer values.
+
+        Mode                  | MSG_TYPE_CHUNK carries         | Dedicated MSG_TYPE_* events
+        ----------------------+--------------------------------+----------------------------
+        PROCESSING_TAG_MODE   | answer text + processing/think | none
+                              | tags (machinery = was_processed)|
+        FULL_CALLBACK_MODE    | plain answer text only         | yes (structured meta)
+        MIXED_MODE            | both tags and answer text      | yes (both channels fed)
+        SILENT_MODE           | plain answer text only         | none (all telemetry off)
+
+    Chunk meta flags worth knowing:
+      - was_processed=True        machinery text in a tag-mode stream (never answer)
+      - live_artifact_chunk=True  fragment of an artifact body during build
+      - live_tool_chunk=True      fragment of a raw tool-call tag (not for display)
+      - tool_progress=True        intermediate output from a running tool
+
+    Full contract, event catalogue and a renderer skeleton:
+    see docs/STREAMING_MODES.md.
     """
-    PROCESSING_TAG_MODE = 0  # Default: Injects <processing> tags into the message stream.
-    FULL_CALLBACK_MODE  = 1  # Emits specific MSG_TYPE_* events via callback. No <processing> tags in stream.
-    MIXED_MODE          = 2  # Emits both <processing> tags AND specific MSG_TYPE_* events.
-    SILENT_MODE         = 3  # Suppresses all event reporting. Only final conversational text is streamed.
+    PROCESSING_TAG_MODE = 0  # Default: injects processing/think tags into the message stream.
+    FULL_CALLBACK_MODE  = 1  # Emits dedicated MSG_TYPE_* events; no tags in the text stream.
+    MIXED_MODE          = 2  # Emits both tags AND dedicated MSG_TYPE_* events.
+    SILENT_MODE         = 3  # Suppresses all event reporting; only final answer text is streamed.
 
     @property
     def has_tags(self) -> bool:

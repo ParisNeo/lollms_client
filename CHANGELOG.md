@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-19 06:13]
+
+- feat: enhance tool calling streaming support and agent state handling
+
 ## [2026-12-19 02:56]
 
 - docs(skills): add `lollms_binding_commands` skill to indexes

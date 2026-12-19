@@ -66,6 +66,35 @@ def _calculate_dynamic_tool_char_limit(client: Optional[Any] = None) -> int:
 
 _MAX_TOOL_RESULT_CHARS = 12000
 
+# Harness-internal bookkeeping files that are never user-facing artefacts.
+# They live under <workspace>/.lollms_code/ and are managed by the agent
+# runtime (scratchpad, task plan, user profile, turn checkpoint). They must
+# never be streamed to the UI as an artefact card, nor produce patch notices.
+_INTERNAL_ARTEFACT_NAMES = frozenset({
+    "scratchpad.md",
+    "current.md",
+    "user.md",
+    "turn_checkpoint.json",
+})
+_INTERNAL_ARTEFACT_DIR = ".lollms_code"
+
+
+def is_internal_artefact_title(title: Optional[str]) -> bool:
+    """True when `title` designates a harness-internal file (scratchpad, plan, …).
+
+    Accepts plain names ("scratchpad.md"), workspace-relative paths
+    (".lollms_code/scratchpad.md") or Windows-style paths.
+    """
+    if not title or not isinstance(title, str):
+        return False
+    norm = title.replace("\\", "/").strip().lstrip("./")
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if _INTERNAL_ARTEFACT_DIR in parts:
+        return True
+    return parts[-1].lower() in _INTERNAL_ARTEFACT_NAMES
+
 
 def _repair_llm_tool_json(raw_text: str) -> str:
     """
@@ -827,6 +856,7 @@ class _AgentStreamState:
         self.live_artifact_meta: Optional[Dict[str, Any]] = None
         self._done_intercepted: bool = False
         self._seen_symbol_keys: set = set()
+        self._is_internal_artifact: bool = False
 
     @property
     def is_tag_mode(self) -> bool:
@@ -1158,8 +1188,16 @@ class _AgentStreamState:
             else:
                 streamable_chunk = incoming_chunk
 
+            # Harness-internal files (scratchpad, plan, …) are never streamed
+            # to the UI: no artefact card, no patch notice, no live chunks.
+            self._is_internal_artifact = is_internal_artefact_title(art_title)
+
             # ── 🔄 DYNAMIC PATCH DETECTION IN STREAM BUFFER ──
-            if self.live_artifact_meta and not self.live_artifact_meta.get("is_patch"):
+            if (
+                self.live_artifact_meta
+                and not self.live_artifact_meta.get("is_patch")
+                and not self._is_internal_artifact
+            ):
                 if (
                     "<<<<<<< SEARCH" in self._tool_buffer
                     or bool(re.search(r'^\s*<{5,10}\s*SEARCH\b', self._tool_buffer, re.MULTILINE | re.IGNORECASE))
@@ -1182,7 +1220,8 @@ class _AgentStreamState:
 
             # Stream whole generated content directly into content container
             # (only the sanitized body portion — never the closing tag/scaffolding)
-            if streamable_chunk:
+            # Internal harness files must never leak into the visible message text.
+            if streamable_chunk and not self._is_internal_artifact:
                 self.content += streamable_chunk
 
             # Parse structural symbols in active buffer
@@ -1194,7 +1233,7 @@ class _AgentStreamState:
                     self._seen_symbol_keys.add(sym_key)
                     new_symbols.append(sym)
 
-            if new_symbols:
+            if new_symbols and not self._is_internal_artifact:
                 for sym in new_symbols:
                     if self._event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                         self._cb("", getattr(MSG_TYPE, "MSG_TYPE_ARTEFACT_SYMBOL_DETECTED", MSG_TYPE.MSG_TYPE_CHUNK), {
@@ -1218,7 +1257,7 @@ class _AgentStreamState:
                             "artifact_title": art_title
                         })
 
-            if streamable_chunk:
+            if streamable_chunk and not self._is_internal_artifact:
                 if self._event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                     self._cb(streamable_chunk, MSG_TYPE.MSG_TYPE_CHUNK, {
                         "live_artifact_chunk": True,
@@ -1258,10 +1297,12 @@ class _AgentStreamState:
                     if updated and self.live_artifact_meta:
                         self.live_artifact_meta["title"] = new_title
                         self.live_artifact_meta["language"] = new_lang
-                        try:
-                            self._cb("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, self.live_artifact_meta)
-                        except Exception:
-                            pass
+                        self._is_internal_artifact = is_internal_artefact_title(new_title)
+                        if not self._is_internal_artifact:
+                            try:
+                                self._cb("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, self.live_artifact_meta)
+                            except Exception:
+                                pass
             return True
 
         if self._is_accumulating_context:
@@ -1573,39 +1614,41 @@ class _AgentStreamState:
                 operation_type = "patch" if is_patch_start else (parsed_operation or "full_rewrite")
 
                 self.live_artifact_meta = {
-                    "title": title, 
-                    "art_type": parsed_art_type, 
-                    "language": lang, 
+                    "title": title,
+                    "art_type": parsed_art_type,
+                    "language": lang,
                     "is_patch": is_patch_start,
                     "operation": operation_type
                 }
+                self._is_internal_artifact = is_internal_artefact_title(title)
 
                 if self._event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                     try:
-                        self._cb("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
-                            "title": title, 
-                            "art_type": parsed_art_type, 
-                            "language": lang, 
-                            "is_patch": is_patch_start,
-                            "operation": operation_type,
-                            "stream_complete": False,
-                            "line_count": 0,
-                            "size_chars": 0,
-                            "current_section": None,
-                            "sections": []
-                        })
-                        # Immediately emit any initial body content arriving with the opening tag
-                        initial_body = partial_tag_buffer[full_tag_match.end():]
-                        if initial_body:
-                            self._cb(initial_body, MSG_TYPE.MSG_TYPE_CHUNK, {
-                                "live_artifact_chunk": True,
-                                "artifact_title": title,
-                                "artifact_lang": lang
+                        if not self._is_internal_artifact:
+                            self._cb("", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
+                                "title": title,
+                                "art_type": parsed_art_type,
+                                "language": lang,
+                                "is_patch": is_patch_start,
+                                "operation": operation_type,
+                                "stream_complete": False,
+                                "line_count": 0,
+                                "size_chars": 0,
+                                "current_section": None,
+                                "sections": []
                             })
+                            # Immediately emit any initial body content arriving with the opening tag
+                            initial_body = partial_tag_buffer[full_tag_match.end():]
+                            if initial_body:
+                                self._cb(initial_body, MSG_TYPE.MSG_TYPE_CHUNK, {
+                                    "live_artifact_chunk": True,
+                                    "artifact_title": title,
+                                    "artifact_lang": lang
+                                })
                     except Exception:
                         pass
 
-                if self._event_mode == EventMode.PROCESSING_TAG_MODE:
+                if self._event_mode == EventMode.PROCESSING_TAG_MODE and not self._is_internal_artifact:
                     op_icon = "🔧" if operation_type == "patch" else "✍️"
                     op_label = "Patching" if operation_type == "patch" else "Writing"
                     start_status = f'\n{op_icon} {op_label} {parsed_art_type} artifact: {title} (operation: {operation_type})...\n'
@@ -2046,7 +2089,9 @@ class _AgentStreamState:
             except Exception as disk_err:
                 ASCIIColors.warning(f"[AgentStreamState] Real-time disk write failed for '{title_end}': {disk_err}")
 
-        if self.is_tag_mode:
+        is_internal_end = is_internal_artefact_title(title_end)
+
+        if self.is_tag_mode and not is_internal_end:
             self._cb('\n</processing>\n', MSG_TYPE.MSG_TYPE_CHUNK, {
                 "was_processed": True,
                 "event_type": "artifact_complete",
@@ -2056,7 +2101,7 @@ class _AgentStreamState:
                 "operation": operation_end
             })
 
-        if self.is_callback_mode:
+        if self.is_callback_mode and not is_internal_end:
             self._cb("", getattr(MSG_TYPE, "MSG_TYPE_ARTEFACT_BUILD_END", MSG_TYPE.MSG_TYPE_CHUNK), {
                 "title": title_end,
                 "art_type": art_type_end,
