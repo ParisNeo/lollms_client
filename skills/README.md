@@ -45,6 +45,7 @@ keep the prompt small.
 | `lollms_quickstart` | install, two-tier client, first generate, first chat, app skeleton |
 | `lollms_architecture` | module map, import cheat-sheet, where to add code |
 | `lollms_bindings_catalog` | every binding per modality + how to read `description.yaml` |
+| `lollms_binding_commands` | `description.yaml` tiers, command contract, wizard/GUI runners |
 | `lollms_models_and_servers` | GGUF install, shards, quant subfolders, mmproj, local servers |
 | `lollms_discussion` | message tree, branching, `chat()` result dict, workspaces, persistence |
 | `lollms_chat_flags` | every `chat()` boolean flag and its real default |

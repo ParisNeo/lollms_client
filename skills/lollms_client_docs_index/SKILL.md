@@ -21,6 +21,7 @@ Every skill is dense and self-contained; load only the one you need.
 | Install, build a client, first chat | `lollms_quickstart` |
 | Which module owns a capability, where to add code | `lollms_architecture` |
 | Choose a provider / find its config keys | `lollms_bindings_catalog` |
+| Read a binding's description.yaml, discover & run its commands | `lollms_binding_commands` |
 | Download GGUF models, run llama.cpp, bind vision projectors | `lollms_models_and_servers` |
 | Multi-turn conversation, branching, persistence | `lollms_discussion` |
 | Which `chat()` flag to flip, and its default | `lollms_chat_flags` |
