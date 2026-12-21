@@ -1742,7 +1742,7 @@ def format_user_view(text: str, event_mode: Any = None) -> str:
     cleaned = re.sub(r'<processing[^>]*>.*?(?:</processing>|$)', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r'</?processing[^>]*>', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'<!--\s*status:[^>]*-->', '', cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r'</*\s*(?:done|end)\s*/+>', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'</*\s*(?:done|end)\s*/?\s*>', '', cleaned, flags=re.IGNORECASE)
     # Strip any residual artefact wrappers or orphan closing tags that
     # slipped past _apply_artefact_xml (streaming split, malformed tag,
     # or a scratchpad body containing literal `</artefact` text).

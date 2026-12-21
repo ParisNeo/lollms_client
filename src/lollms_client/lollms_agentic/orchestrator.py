@@ -26,7 +26,7 @@ _VERIFY_RE = re.compile(
     r'<verify\b[^>]*step\s*=\s*["\']?(\d+)["\']?[^>]*>(.*?)</verify>',
     re.DOTALL | re.IGNORECASE,
 )
-_DONE_RE = re.compile(r'</*\s*(?:done|end)\s*/+>', re.IGNORECASE)
+_DONE_RE = re.compile(r'</*\s*(?:done|end)\s*/?\s*>', re.IGNORECASE)
 
 _PASS_RE = re.compile(r'\bPASS\b', re.IGNORECASE)
 _FAIL_RE = re.compile(r'\bFAIL(?:ED)?\b', re.IGNORECASE)

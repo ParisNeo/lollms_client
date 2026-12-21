@@ -992,7 +992,7 @@ class _AgentStreamState:
                 return True
 
         if not self._in_think_block and not self._is_accumulating_tool and not self._is_accumulating_artifact and not self._in_code_fence and not self._in_inline_code:
-            done_match = re.search(r'</*\s*(?:done|end)\s*/+>', self._pending_buffer, re.IGNORECASE)
+            done_match = re.search(r'</*\s*(?:done|end)\s*/?\s*>', self._pending_buffer, re.IGNORECASE)
             if done_match:
                 text_before = self._pending_buffer[:done_match.start()].strip()
                 if text_before:
@@ -2298,9 +2298,32 @@ class _AgentStreamState:
         self.content = re.sub(r'(?s)(?:```)?\{artifact\}[^\n]*.*?\}*(?:```)?', '', self.content)
         self.content = re.sub(r'```(?:xml|bash|json)?\s*\n?\s*```', '', self.content).strip()
 
+        # ── FLUSH THE HOLD-BACK BUFFER FIRST ───────────────────────────────
+        # The stream parser holds the last fragment back until it can rule out
+        # a partially-received functional tag. A trailing `<done/>`/`</end>` is
+        # EXACTLY the fragment that lands there when the stream ends right after
+        # it — so the pending buffer must be merged into `content` (and a
+        # trailing termination tag recognised) BEFORE the post-stream sweep
+        # below, which used to run on a `content` that did not contain it yet
+        # and let the turn end with no termination signal at all.
+        if self._pending_buffer:
+            trailing_done = re.search(r'</*\s*(?:done|end)\s*/?\s*>\s*$', self._pending_buffer, flags=re.IGNORECASE)
+            cleaned_buffer = re.sub(r'</*\s*(?:done|end)\s*/?\s*>', '', self._pending_buffer, flags=re.IGNORECASE).strip()
+            if trailing_done and not self._done_intercepted:
+                self._done_intercepted = True
+                ASCIIColors.info("[AgentStreamState] Trailing <done/> or <end/> found in the pending buffer. Setting termination flag.")
+                try:
+                    self._cb("", MSG_TYPE.MSG_TYPE_INFO, {"done_intercepted": True})
+                except Exception:
+                    pass
+            elif cleaned_buffer:
+                self.content += cleaned_buffer
+                self._cb(cleaned_buffer)
+            self._pending_buffer = ""
+
         # ── 🛑 POST-STREAM <done/> / <end/> SWEEP (DEFENSE-IN-DEPTH) ──
         if not self._done_intercepted:
-            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/+>')
+            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/?\s*>')
             if done_pattern.search(self.content):
                 ASCIIColors.info("[AgentStreamState] Post-stream sweep detected missed <done/> or <end/> tag. Setting termination flag.")
                 self._done_intercepted = True
@@ -2312,13 +2335,6 @@ class _AgentStreamState:
                     self._cb("", MSG_TYPE.MSG_TYPE_INFO, {"done_intercepted": True})
                 except Exception:
                     pass
-
-        if self._pending_buffer:
-            cleaned_buffer = re.sub(r'</*\s*(?:done|end)\s*/+>\s*$', '', self._pending_buffer, flags=re.IGNORECASE).strip()
-            if cleaned_buffer:
-                self.content += cleaned_buffer
-                self._cb(cleaned_buffer)
-            self._pending_buffer = ""
 
         # ── 🧹 POST-STREAM INTRA-CONTENT REPETITION COLLAPSE ──
         # The LLM sometimes emits the SAME paragraph or line-block two or more

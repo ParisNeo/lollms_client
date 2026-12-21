@@ -10948,7 +10948,7 @@ JSON:"""
                 break
 
             if ss.was_done_detected():
-                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
+                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text()).strip()
                 final_response = _collapse_stream_repetition(final_response, final=True)
 
                 if ss.completed_actions:
@@ -11540,7 +11540,7 @@ JSON:"""
                         )
                         continue
 
-                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text()).strip()
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                         try:
                             streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_END, {
@@ -12458,7 +12458,7 @@ JSON:"""
 
             # ── 🛑 TERTIARY <done/> / <end/> FALLBACK ──
             raw_round_text = ss.get_clean_text()
-            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/+>')
+            done_pattern = re.compile(r'(?i)</*\s*(?:done|end)\s*/?\s*>')
             done_match = done_pattern.search(raw_round_text)
             if done_match:
                 final_response = done_pattern.sub('', raw_round_text).strip()
@@ -12913,7 +12913,7 @@ JSON:"""
                     and not ss.tool_trigger
                     and stripped_round_text
                 ):
-                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', stripped_round_text).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', stripped_round_text).strip()
                     if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                         try:
                             streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_END, {
@@ -12932,7 +12932,7 @@ JSON:"""
                 object.__setattr__(self, '_consecutive_stall_count', consecutive_stall_count)
                 if consecutive_stall_count >= 5:
                     ASCIIColors.warning(f"[{self.name}] Terminating after {consecutive_stall_count} consecutive rounds without <done/> or <end/>.")
-                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
+                    final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text()).strip()
                     # Close the turn with an explicit termination signal: the
                     # model never emitted one, so without this the caller sees a
                     # turn that "stopped without issuing end tags".
@@ -12969,7 +12969,7 @@ JSON:"""
                 continue
 
             if not final_response:
-                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
+                final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text()).strip()
 
             if getattr(self, 'debug_mode', False):
                 ASCIIColors.info(f"[{self.name}] 🐛 === ROUND {round_count} END: Clean exit with <done/> or <end/> ===")

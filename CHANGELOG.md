@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-21 03:02]
+
+- refactor(agentic): sanitize functional tags and align view formatting across agentic, chat, and personality modules
+
 ## [2026-12-21 02:56]
 
 - refactor(personality): update chat mixin and agent state handling
