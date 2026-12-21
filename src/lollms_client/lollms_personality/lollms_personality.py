@@ -12933,6 +12933,15 @@ JSON:"""
                 if consecutive_stall_count >= 5:
                     ASCIIColors.warning(f"[{self.name}] Terminating after {consecutive_stall_count} consecutive rounds without <done/> or <end/>.")
                     final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/+>', '', ss.get_clean_text()).strip()
+                    # Close the turn with an explicit termination signal: the
+                    # model never emitted one, so without this the caller sees a
+                    # turn that "stopped without issuing end tags".
+                    try:
+                        object.__setattr__(ss, "_done_intercepted", True)
+                        if streaming_callback:
+                            streaming_callback("", MSG_TYPE.MSG_TYPE_INFO, {"done_intercepted": True})
+                    except Exception:
+                        pass
                     break
 
                 ASCIIColors.warning(f"[{self.name}] No <done/> or <end/> detected (Round {round_count}, streak {consecutive_stall_count}/5). Enforcing continuation.")

@@ -12316,7 +12316,62 @@ class ChatMixin:
                         "content": json.dumps({"success": False, "error": err}),
                     }]}
 
-                # ── ⟳ NATIVE-MODE IDENTICAL-CALL BREAKER ──
+                # ── MEMORY TAG AS TOOL INTERCEPTION (NATIVE PATH) ──
+                # Mirrors the XML <tool> guard: memory tags (memory_search,
+                # mem_new, …) are infrastructure tags, NEVER tools. The native
+                # tool-calling channel must not execute them via a registered
+                # callable (which may not exist / crash); intercept, emit a
+                # failure TOOL_END, and feed the correct inline-tag usage back
+                # so the model recovers on the next round.
+                if tool_name.lower() in _FORBIDDEN_TOOL_NAMES:
+                    ASCIIColors.error(
+                        f"[ChatMixin][native] LLM attempted to call memory tag "
+                        f"'{tool_name}' as a tool. Blocking and correcting."
+                    )
+                    _is_search_tag = "search" in tool_name.lower()
+                    if _is_search_tag:
+                        _q_hint = tool_params.get("query") if isinstance(tool_params, dict) else ""
+                        _search_query = str(_q_hint or "").strip()
+                        _usage = (
+                            f'<mem_search query="{_search_query}" />'
+                            if _search_query
+                            else '<mem_search query="your search terms" />'
+                        )
+                    else:
+                        _usage = f'<{tool_name if tool_name.startswith("mem_") else "mem_" + tool_name.split("memory_", 1)[-1]} ... />'
+                    _err = (
+                        f"'{tool_name}' is a MEMORY SYSTEM TAG, not a tool. "
+                        f"Use the XML tag directly instead: {_usage}"
+                    )
+                    if _is_tag_mode:
+                        _block = (
+                            f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
+                            f"* Tool call blocked: {_err}\n"
+                            f"<!-- status:failure -->\n</processing>\n\n"
+                        )
+                        ai_msg.content += _block
+                        _cb(callback, _block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                    if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                        _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                            "tool_name": tool_name,
+                            "success": False,
+                            "output": "",
+                            "error": _err,
+                        })
+                    return {"tool_results": [{
+                        "tool_call_id": tool_call_id,
+                        "content": json.dumps({
+                            "success": False,
+                            "error": _err,
+                            "hint": (
+                                "Memory tags are emitted directly as XML tags, "
+                                "not through the tool channel. Re-emit the correct "
+                                f"tag: {_usage}"
+                            ),
+                        }),
+                    }]}
+
+                # ── NATIVE-MODE IDENTICAL-CALL BREAKER ──
                 # The binding runs its own tool loop (`_run_tool_loop`) and calls
                 # back here per tool call. This path never reaches the XML
                 # dispatch guard block, so a model that re-emits the SAME call
@@ -12610,10 +12665,17 @@ class ChatMixin:
                             os.chdir(_old_cwd)
                 except Exception as exec_ex:
                     trace_exception(exec_ex)
+                    _tb = _sanitize_host_paths(traceback.format_exc())
+                    ASCIIColors.error(
+                        f"[LOLLMS_DEBUG][native-tool-crash] tool='{tool_name}' "
+                        f"params={json.dumps(tool_params, default=str)[:500]} "
+                        f"error={exec_ex!r}"
+                    )
+                    ASCIIColors.error(f"[LOLLMS_DEBUG][native-tool-crash] traceback:\n{_tb}")
                     tool_res = {
                         "success": False,
                         "error": _sanitize_host_paths(str(exec_ex)),
-                        "traceback": _sanitize_host_paths(traceback.format_exc()),
+                        "traceback": _tb,
                     }
 
                 # ── Normalize result ──
@@ -16162,19 +16224,62 @@ class ChatMixin:
                 # demand a syntax the model cannot produce, wedging the turn.
                 # Treat the round as a clean conversational finish instead.
                 if native_tools_enabled:
-                    _dbg(
-                        "[ChatMixin] Native tool-calling binding active — treating "
-                        "text-only round as a legitimate final answer (no intent-only forcing)."
-                    )
                     clean_history_text = scrub_processing_and_status_blocks(raw_round_text)
+                    if not enforce_end_tag:
+                        _dbg(
+                            "[ChatMixin] Native tool-calling binding active — treating "
+                            "text-only round as a legitimate final answer (no intent-only forcing)."
+                        )
+                        if clean_history_text.strip():
+                            virtual_history.append(SimpleNamespace(
+                                sender_type="assistant",
+                                content=clean_history_text.strip()
+                            ))
+                        _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="conversational")
+                        _persist_round_state()
+                        break
+
+                    # `enforce_end_tag=True`: the termination contract is binding for
+                    # native-tool bindings too. This fast path used to break here with
+                    # NO `<done/>`/`</end>` ever emitted, silently violating the
+                    # contract (the reported "turn stops without an end tag").
+                    # Native bindings cannot produce `<tool>` XML, so the corrective
+                    # envelope asks ONLY for the termination tag (never for XML tools).
                     if clean_history_text.strip():
                         virtual_history.append(SimpleNamespace(
                             sender_type="assistant",
                             content=clean_history_text.strip()
                         ))
-                    _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="conversational")
+                    noncompliance_streak += 1
+                    if noncompliance_streak >= 3:
+                        _dbg(
+                            "[ChatMixin] Native binding: no <done/> after corrective "
+                            "rounds — closing the turn with a synthesized termination."
+                        )
+                        _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="done")
+                        _persist_round_state()
+                        break
+                    _dbg(
+                        "[ChatMixin] Native binding: text-only round without <done/>. "
+                        "Enforcing the termination contract (tag-only correction)."
+                    )
+                    virtual_history.append(SimpleNamespace(
+                        sender_type="user",
+                        content=(
+                            "[SYSTEM: TERMINATION PROTOCOL]\n"
+                            "Your last message contained no `<done/>` tag.\n"
+                            "You have exactly two valid moves:\n"
+                            "1. CALL a tool through your native tool-calling interface "
+                            "if you still need to perform work.\n"
+                            "2. FINISH: if your previous message ALREADY contains your "
+                            "complete final answer, emit ONLY `<done/>` on a new line — "
+                            "do not repeat or rephrase your answer.\n"
+                            "Do not end the turn without `<done/>`."
+                        )
+                    ))
+                    _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="action")
                     _persist_round_state()
-                    break
+                    continue
 
                 _intent_only = _detect_intent_only_round(raw_round_text)
                 if _intent_only:

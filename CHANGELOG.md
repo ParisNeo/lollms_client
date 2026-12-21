@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-21 02:56]
+
+- refactor(personality): update chat mixin and agent state handling
+
 ## [2026-12-21 01:40]
 
 - `feat: lollms-client - update version to 1.24.1`

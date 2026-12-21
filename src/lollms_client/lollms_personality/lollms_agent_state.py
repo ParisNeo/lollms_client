@@ -2305,6 +2305,13 @@ class _AgentStreamState:
                 ASCIIColors.info("[AgentStreamState] Post-stream sweep detected missed <done/> or <end/> tag. Setting termination flag.")
                 self._done_intercepted = True
                 self.content = done_pattern.sub('', self.content).strip()
+                # Announce the termination the stream parser missed, so the UI /
+                # CLI renders the completion marker instead of appearing to stop
+                # silently without ever issuing an end tag.
+                try:
+                    self._cb("", MSG_TYPE.MSG_TYPE_INFO, {"done_intercepted": True})
+                except Exception:
+                    pass
 
         if self._pending_buffer:
             cleaned_buffer = re.sub(r'</*\s*(?:done|end)\s*/+>\s*$', '', self._pending_buffer, flags=re.IGNORECASE).strip()
