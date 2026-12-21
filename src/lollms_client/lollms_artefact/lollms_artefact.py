@@ -2281,8 +2281,23 @@ class ArtefactManager:
                     logical_content=active_art.get("logical_content")
                 )
 
-    def sync_to_workspace(self, title: Optional[str] = None) -> Tuple[Path, List[str]]:
-        if title:
+    def sync_to_workspace(
+        self,
+        title: Optional[str] = None,
+        activate: bool = False,
+    ) -> Tuple[Path, List[str]]:
+        """Sync artefacts to the on-disk workspace.
+
+        By default this is a pure, non-mutating operation: it heals missing or
+        stale physical twins for ACTIVE artefacts without promoting any
+        artefact into the LLM context or changing its visibility tier.
+
+        Pass ``activate=True`` for the legacy behaviour that promotes an
+        inactive target artefact before syncing (callers such as per-turn
+        downstream platforms must NOT do this, as it would silently undo user
+        visibility choices).
+        """
+        if activate and title:
             existing = self.get(title)
             if existing and not existing.get("active", False):
                 self.activate(title)
@@ -2343,11 +2358,17 @@ class ArtefactManager:
         return new_state
 
     def _set_active(self, title: str, version: Optional[int], state: bool):
+        """Toggle the ``active`` flag only.
+
+        The visibility tier is an explicit user choice and is deliberately NOT
+        touched here: activating must not force FULL, and deactivating must not
+        force HIDDEN (HIDDEN is its own distinct tier). Use ``set_visibility``
+        to change the tier.
+        """
         artefacts = self._get_all_raw()
         changed = False
         for a in artefacts:
             if a.get('title') == title and (version is None or a.get('version') == version):
-                a['visibility'] = ArtefactVisibility.FULL if state else ArtefactVisibility.HIDDEN
                 a['active'] = state
                 changed = True
         if changed:

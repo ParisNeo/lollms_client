@@ -35,6 +35,19 @@ description: |
   Exposes flash-attn, mmap/mlock, rope scaling, tensor-split, cache-type-k/v,
   and per-GPU settings through constructor kwargs.
 
+  **Capability-Aware Model Zoo:**
+  The bundled model zoo (``zoo.yaml``) carries a ``recommended_config`` per
+  model (context window, GPU layers, FlashAttention, KV-cache quantisation and
+  sampling defaults) plus an approximate ``min_vram_gb``. When a zoo model is
+  launched, the binding adapts that profile to the *detected* hardware
+  (VRAM/RAM tier via ``detect_system_capability``) — downscaling context and
+  KV-cache precision on tight GPUs, keeping the projector off-GPU below ~18 GB,
+  and setting ``n_gpu_layers`` to CPU on GPU-less hosts — while never overriding
+  knobs the caller explicitly set. ``list_models_zoo()`` exposes each row's
+  ``resolved_config`` and a ``fits`` flag; ``resolve_zoo_config()`` returns the
+  adapted launch config for a single entry so the wizard/UI can pre-fill a
+  profile for this exact machine.
+
 global_input_parameters:
   - name: host
     type: str

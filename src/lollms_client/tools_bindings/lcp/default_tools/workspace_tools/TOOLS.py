@@ -248,12 +248,14 @@ def tool_write_file(file_name: str, content: str) -> Dict[str, Any]:
         return {"success": False, "error": f"Failed to write file '{file_name}': {str(e)}", "traceback": traceback.format_exc()}
 
 
-def tool_read_file(file_name: str) -> Dict[str, Any]:
+def tool_read_file(file_name: str, start_line: Optional[int] = None, end_line: Optional[int] = None) -> Dict[str, Any]:
     """
-    Read content from a file in the workspace.
+    Read content from a file in the workspace (whole file, or a line range).
 
     Args:
         file_name (str): The path of the file to read.
+        start_line (int, optional): 1-based first line to return (inclusive). Omit for start of file.
+        end_line (int, optional): 1-based last line to return (inclusive). Omit for end of file.
     """
     try:
         target_path = _resolve_safe_path(file_name)
@@ -277,12 +279,52 @@ def tool_read_file(file_name: str) -> Dict[str, Any]:
             }
 
         content = target_path.read_text(encoding="utf-8", errors="ignore")
+
+        # Optional line-range slice (1-based, inclusive).
+        if start_line is not None or end_line is not None:
+            lines = content.splitlines()
+            try:
+                s = int(start_line) if start_line is not None else 1
+            except (TypeError, ValueError):
+                s = 1
+            try:
+                e = int(end_line) if end_line is not None else len(lines)
+            except (TypeError, ValueError):
+                e = len(lines)
+            s = max(1, s)
+            e = min(len(lines), e)
+            if e < s:
+                return {"success": False, "error": f"Invalid range: start_line={start_line} > end_line={end_line}."}
+            sliced = "\n".join(f"{n}: {lines[n - 1]}" for n in range(s, e + 1))
+            return {
+                "success": True,
+                "output": sliced,
+                "start_line": s,
+                "end_line": e,
+                "total_lines": len(lines),
+            }
+
         return {"success": True, "output": content}
     except PermissionError as pe:
         return {"success": False, "error": str(pe)}
     except Exception as e:
         import traceback
         return {"success": False, "error": f"Failed to read file '{file_name}': {str(e)}", "traceback": traceback.format_exc()}
+
+
+def tool_show_file(file_name: str, start_line: Optional[int] = None, end_line: Optional[int] = None, mode: str = "range") -> Dict[str, Any]:
+    """
+    Show a file's contents: the whole file, or a specific line range.
+
+    Args:
+        file_name (str): The path of the file to show.
+        start_line (int, optional): 1-based first line (inclusive).
+        end_line (int, optional): 1-based last line (inclusive).
+        mode (str, optional): 'full' to read the entire file, or 'range' (default) to honour start_line/end_line.
+    """
+    if str(mode).lower() == "full":
+        return tool_read_file(file_name)
+    return tool_read_file(file_name, start_line=start_line, end_line=end_line)
 
 
 def tool_list_files(directory: str = ".", recursive: bool = False) -> Dict[str, Any]:

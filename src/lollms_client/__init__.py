@@ -47,6 +47,26 @@ from lollms_client.lollms_personality.handbag import Handbag
 from lollms_client.lollms_utilities import PromptReshaper
 from lollms_client.lollms_tools_binding import LollmsToolBinding, LollmsTOOLBindingManager
 from lollms_client.lollms_llm_binding import LollmsLLMBinding, LollmsLLMBindingManager
+from lollms_client.lollms_model_installer import (
+    LocalModelInstaller,
+    ModelEntry,
+    ZooCapableMixin,
+)
+from lollms_client.lollms_tiered_memory import (
+    TieredMemory,
+    SCOPE_GLOBAL,
+    SCOPE_PERSONALITY,
+    SCOPE_PROJECT,
+    PUMP_TAGS,
+    PUMP_BOOST,
+    parse_finding_tags,
+    strip_finding_tags,
+    build_finding_instructions,
+    normalize_tag,
+    normalize_tags,
+    extract_hashtags,
+    is_pumped,
+)
 from lollms_client.lollms_connection_binding import (
     LollmsConnectionBinding,
     LollmsConnectionBindingManager,
@@ -113,7 +133,7 @@ def __dir__():
     return sorted(list(globals().keys()) + list(_WORKFLOW_EXPORTS))
 
 
-__version__ = "1.23.8"
+__version__ = "1.24.0"
 
 __all__ = [
     "LollmsClient",
@@ -140,6 +160,22 @@ __all__ = [
     "LollmsLLMBinding",
     "LollmsLLMBindingManager",
     "LollmsTOOLBindingManager",
+    "LocalModelInstaller",
+    "ModelEntry",
+    "ZooCapableMixin",
+    "TieredMemory",
+    "SCOPE_GLOBAL",
+    "SCOPE_PERSONALITY",
+    "SCOPE_PROJECT",
+    "PUMP_TAGS",
+    "PUMP_BOOST",
+    "parse_finding_tags",
+    "strip_finding_tags",
+    "build_finding_instructions",
+    "normalize_tag",
+    "normalize_tags",
+    "extract_hashtags",
+    "is_pumped",
     "list_bindings",
     "get_binding_desc",
     "CapabilityFlags",

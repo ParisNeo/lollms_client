@@ -425,13 +425,19 @@ def tool_query_database_sql(
     """
     PRIMARY DATA RETRIEVAL TOOL: Executes standard SQL queries directly against SQLite database files or local CSV/Excel table models.
 
+    Any tabular file (CSV, TSV, Excel, JSON) is loaded into an in-memory SQLite database as a single table, so it can be
+    queried with normal SQL exactly like a native .db/.sqlite file. The table name is the filename stem (without extension)
+    with spaces replaced by underscores, e.g. 'models_gguf.csv' -> table 'models_gguf'. For Excel workbooks every sheet
+    becomes its own table named after the sheet, and the first sheet is additionally aliased to the filename stem.
+
     This is the definitive method for recovering specific information from the database to answer user questions.
-    Use this tool to filter, join, aggregate, or slice data using precise SQL syntax when you need to enhance your 
+    Use this tool to filter, join, aggregate, or slice data using precise SQL syntax when you need to enhance your
     understanding of the dataset or retrieve exact values to respond to user inquiries.
 
     Args:
-        file_name (str): Filename of the .db, .sqlite, .csv, or .xlsx file in the workspace.
-        sql_query (str): Valid SQLite standard SQL query to execute (SELECT, JOIN, GROUP BY, etc.).
+        file_name (str): Filename of the .db, .sqlite, .csv, .tsv, .xlsx, or .json file in the workspace.
+        sql_query (str): Valid SQLite standard SQL query to execute (SELECT, JOIN, GROUP BY, etc.). For single-file
+            tables, query the table named after the file stem (e.g. SELECT * FROM models_gguf LIMIT 10).
     """
     import pandas as pd
     workspace_dir = Path(".")
@@ -446,39 +452,102 @@ def tool_query_database_sql(
         }
 
     ext = file_path.suffix.lower()
+    sqlite_exts = (".db", ".sqlite", ".sqlite3")
+    excel_exts = (".xlsx", ".xls", ".xlsm", ".ods")
+    is_sqlite_file = ext in sqlite_exts
 
-    try:
-        with open(file_path, "rb") as f:
-            header = f.read(16)
-        if header != b"SQLite format 3\x00":
+    # Only enforce the SQLite magic-header check on files that claim to be SQLite databases.
+    # Any other tabular format (CSV, TSV, Excel, JSON, ...) is transparently promoted
+    # into an in-memory SQLite database below so it can be queried like a single-table DB.
+    if is_sqlite_file:
+        try:
+            with open(file_path, "rb") as f:
+                header = f.read(16)
+            if header != b"SQLite format 3\x00":
+                from ascii_colors import ASCIIColors
+                ASCIIColors.error(f"[SemanticDataEngineer] File '{file_name}' is NOT a valid SQLite database. Header: {header!r}")
+                return {
+                    "success": False,
+                    "error": f"File '{file_name}' is not a valid SQLite database. The file header does not match the SQLite standard ('SQLite format 3'). It may be encrypted, corrupted, or a different binary format.",
+                    "prompt_injection": f"\n\n⚠️ **Invalid Database Format.**\nThe file '{file_name}' is not a valid SQLite database. It may be encrypted (e.g., SQLCipher) or in a proprietary format.\n\n**Action:** Please inform the user that the database cannot be read directly and might require decryption or conversion."
+                }
+        except Exception as header_err:
             from ascii_colors import ASCIIColors
-            ASCIIColors.error(f"[SemanticDataEngineer] File '{file_name}' is NOT a valid SQLite database. Header: {header!r}")
-            return {
-                "success": False,
-                "error": f"File '{file_name}' is not a valid SQLite database. The file header does not match the SQLite standard ('SQLite format 3'). It may be encrypted, corrupted, or a different binary format.",
-                "prompt_injection": f"\n\n⚠️ **Invalid Database Format.**\nThe file '{file_name}' is not a valid SQLite database. It may be encrypted (e.g., SQLCipher) or in a proprietary format.\n\n**Action:** Please inform the user that the database cannot be read directly and might require decryption or conversion."
-            }
-    except Exception as header_err:
-        from ascii_colors import ASCIIColors
-        ASCIIColors.warning(f"[SemanticDataEngineer] Failed to read file header for validation: {header_err}")
+            ASCIIColors.warning(f"[SemanticDataEngineer] Failed to read file header for validation: {header_err}")
 
     try:
         conn = sqlite3.connect(":memory:")
-        if ext in (".db", ".sqlite", ".sqlite3"):
+        loaded_tables: list = []
+
+        if is_sqlite_file:
             disk_conn = sqlite3.connect(str(file_path))
             disk_conn.backup(conn)
             disk_conn.close()
-        elif ext in (".xlsx", ".xls"):
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
+            loaded_tables = [row[0] for row in cur.fetchall() if row[0] != "sqlite_sequence"]
+        elif ext in excel_exts:
             xl = pd.ExcelFile(str(file_path))
             for sheet_name in xl.sheet_names:
-                table_name = sheet_name.replace(" ", "_")
+                table_name = str(sheet_name).strip().replace(" ", "_") or "Sheet1"
                 df = pd.read_excel(str(file_path), sheet_name=sheet_name)
+                if df.empty:
+                    continue
+                df.columns = [str(c).strip().replace("\ufeff", "") for c in df.columns]
                 df.to_sql(table_name, conn, index=False, if_exists="replace")
+                loaded_tables.append(table_name)
+            # Convenience: also expose the first non-empty sheet under the file stem so the
+            # model can query either the sheet name or the filename (e.g. SELECT ... FROM sales_data).
+            if loaded_tables:
+                stem_table = file_path.stem.strip().replace(" ", "_") or "data"
+                if stem_table not in loaded_tables:
+                    first_df = pd.read_excel(str(file_path), sheet_name=xl.sheet_names[0])
+                    first_df.columns = [str(c).strip().replace("\ufeff", "") for c in first_df.columns]
+                    first_df.to_sql(stem_table, conn, index=False, if_exists="replace")
+                    loaded_tables.append(stem_table)
+        elif ext in (".csv", ".tsv", ".txt"):
+            sep = "\t" if ext == ".tsv" else None
+            try:
+                # sep=None lets the python engine sniff the delimiter (',' ';' '|' '\t').
+                df = pd.read_csv(str(file_path), sep=sep, encoding="utf-8-sig", engine="python") if sep is None else pd.read_csv(
+                    str(file_path), sep=sep, encoding="utf-8-sig"
+                )
+            except Exception:
+                # Fallback: sniff the delimiter ourselves (common ';' or tab separated exports).
+                first_line = file_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines()[0] if file_path.stat().st_size else ""
+                sniffed = ";" if first_line.count(";") > first_line.count(",") else ("," if "," in first_line else "\t")
+                df = pd.read_csv(str(file_path), sep=sniffed, encoding="utf-8-sig")
+            if df.empty:
+                conn.close()
+                return {"success": False, "error": f"File '{file_name}' contains no readable rows."}
+            df.columns = [str(c).strip().replace("\ufeff", "") for c in df.columns]
+            table_name = file_path.stem.strip().replace(" ", "_") or "data"
+            df.to_sql(table_name, conn, index=False, if_exists="replace")
+            loaded_tables.append(table_name)
+        elif ext in (".json",):
+            df = pd.read_json(str(file_path))
+            df.columns = [str(c).strip().replace("\ufeff", "") for c in df.columns]
+            table_name = file_path.stem.strip().replace(" ", "_") or "data"
+            df.to_sql(table_name, conn, index=False, if_exists="replace")
+            loaded_tables.append(table_name)
         else:
-            sep = ";" if ext == ".csv" and ";" in file_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0] else ","
-            df = pd.read_csv(str(file_path), sep=sep)
-            df.to_sql(file_path.stem.replace(" ", "_"), conn, index=False, if_exists="replace")
+            # Last-resort generic tabular attempt: Excel first, then CSV.
+            try:
+                df, resolved = _load_data_source(file_path)
+                table_name = str(resolved).strip().replace(" ", "_") or file_path.stem
+                df.to_sql(table_name, conn, index=False, if_exists="replace")
+                loaded_tables.append(table_name)
+            except Exception:
+                conn.close()
+                return {
+                    "success": False,
+                    "error": f"Unsupported dataset format '{ext or '(no extension)'}'. Supported: SQLite (.db/.sqlite/.sqlite3), Excel (.xlsx/.xls), CSV/TSV, JSON.",
+                }
     except Exception as conn_err:
+        try:
+            conn.close()
+        except Exception:
+            pass
         return {"success": False, "error": f"Failed to assemble SQL connection: {conn_err}"}
 
     try:
@@ -493,11 +562,13 @@ def tool_query_database_sql(
 
             from lollms_client.lollms_artefact.data_files import _dataframe_to_markdown
             md_table = _dataframe_to_markdown(df_res)
+            tables_hint = ", ".join(f"`{t}`" for t in loaded_tables) or "(none)"
             return {
                 "success": True,
                 "rows_count": len(df_res),
+                "tables": loaded_tables,
                 "output": f"SQL Query returned {len(df_res)} row(s):\n\n{md_table}",
-                "prompt_injection": f"\n\n✅ **Data Retrieved Successfully.**\nExecuted SQL query on `{file_name}`.\nFound {len(df_res)} matching records.\n\nUse the table below to answer the user's specific question:\n\n{md_table}"
+                "prompt_injection": f"\n\n✅ **Data Retrieved Successfully.**\nExecuted SQL query on `{file_name}` (available table(s): {tables_hint}).\nFound {len(df_res)} matching records.\n\nUse the table below to answer the user's specific question:\n\n{md_table}"
             }
         else:
             conn.close()

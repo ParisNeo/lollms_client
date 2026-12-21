@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from ascii_colors import ASCIIColors
 
 from lollms_client.lollms_tti_binding import LollmsTTIBinding
+from lollms_client.lollms_model_installer import ZooCapableMixin
 from lollms_client.lollms_resource_manager import (
     ResourceFootprint,
     PRIORITY_NORMAL,
@@ -161,7 +162,9 @@ def _select_sdcpp_asset(
     return best
 
 
-class SDCppBinding(LollmsTTIBinding):
+class SDCppBinding(LollmsTTIBinding, ZooCapableMixin):
+    zoo_binding_name = "sdcpp"
+
     """stable-diffusion.cpp TTI binding (local, offline image generation)."""
 
     def __init__(

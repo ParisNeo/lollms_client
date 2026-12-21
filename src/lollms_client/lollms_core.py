@@ -2189,15 +2189,52 @@ class LollmsClient():
 
     # --- Wrappers for other Modality Bindings ---
     def install_model(self, model_name: str, modality: str = "tti", **kwargs) -> dict:
-        """
-        Installs/downloads a model from Hugging Face on the specified modality binding.
+        """Install/download a model on the specified modality.
+
+        Normalises the model identity across bindings: *model_name* may be a
+        canonical zoo id (``binding:repo/file``), a repo filename, a flat
+        index, or a legacy name. When no live binding is mounted the unified
+        :class:`~lollms_client.lollms_model_installer.LocalModelInstaller` is
+        used so "install model X" works identically from any app.
         """
         binding = getattr(self, modality, None)
-        if binding and hasattr(binding, "install_model"):
-            return binding.install_model(model_name, **kwargs)
-        elif binding and hasattr(binding, "pull_model"):
-            return binding.pull_model(model_name, **kwargs)
-        raise RuntimeError(f"Modality '{modality}' binding not initialized or does not support install_model.")
+        if binding is not None:
+            if hasattr(binding, "install_model"):
+                try:
+                    return binding.install_model(model_name, **kwargs)
+                except TypeError:
+                    pass
+            if hasattr(binding, "pull_model"):
+                return binding.pull_model(model_name, **kwargs)
+
+        # Fallback: unified installer (no binding mounted yet).
+        try:
+            from lollms_client.lollms_model_installer import LocalModelInstaller
+            installer = LocalModelInstaller()
+            entries = installer.list(modality=modality, only_fitting=False)
+            target = None
+            key = str(model_name)
+            for e in entries:
+                if e.id == key or e.title == key or e.family == key or any(
+                    a.filename == key for a in e.artifacts
+                ):
+                    target = e
+                    break
+            if target is None and isinstance(model_name, int) and 0 <= model_name < len(entries):
+                target = entries[model_name]
+            if target is None:
+                return {"status": False, "message": f"Model '{model_name}' not found in zoo."}
+            cfg = kwargs.get("config_map")
+            last = {}
+            for ev in installer.install(target, config_map=cfg, progress_callback=kwargs.get("progress_callback")):
+                last = ev
+            return {"status": last.get("error") is None,
+                    "message": last.get("message", ""), "entry": target.to_dict()}
+        except Exception as e:
+            raise RuntimeError(
+                f"Modality '{modality}' binding not initialized or does not support "
+                f"install_model ({e})."
+            )
 
     def pull_model(self, model_name: str, modality: str = "tti", **kwargs) -> dict:
         """Alias for install_model."""

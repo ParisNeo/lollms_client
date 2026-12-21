@@ -125,6 +125,7 @@ def build_environment_context(workspace_path: str) -> str:
 - OS: {os_name} | Python: {python_version} | Shell: `{shell_cmd}` | Separator: `{path_sep}`{git_branch_info}
 - Execution: Use `python script.py` to run scripts. All relative paths resolve from workspace root '.'.
 - Transient Scripts: Place temporary experiments in `.lollms_code{path_sep}scripts{path_sep}`.
+- Dev Tools (when mounted): `tool_dev_console_start/read/write/stop` watch a running app console; `tool_dev_tail_log`/`tool_dev_search_log` read existing logs; `tool_dev_screenshot` captures the screen/window/region (attached to your vision) to inspect visual output; `tool_dev_run_tests` and `tool_dev_lint` detect and run tests/linters across Python, Node, Go, Rust, .NET, PHP, Ruby, Java and C++.
 === END ENVIRONMENT CONTEXT ===
 """
 
@@ -286,6 +287,13 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
             client.tools.mount_tool_library("system_shell")
         except Exception:
             pass
+
+    # Dev-loop toolset: console watching, screenshots, multi-language tests/lint.
+    if getattr(prefs, "enable_dev_tools", True) and client.tools:
+        try:
+            client.tools.mount_tool_library("dev_tools")
+        except Exception as _dev_err:
+            ASCIIColors.info(f"[AgentBridge] dev_tools not mounted: {_dev_err}")
 
     if client.tools:
         try:

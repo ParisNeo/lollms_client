@@ -2895,6 +2895,31 @@ class LollmsPersonality:
         # deliberately SEPARATE from `self.memory_manager` (handbag-level,
         # session-associative) and both live under `<workspace>/.lollms_code/`.
         object.__setattr__(self, '_project_memory', None)
+        # Three-tier persistent memory (global / personality / project). It is
+        # the compression-proof layer: objectives + findings survive any context
+        # compression because they are re-injected from their stores on every
+        # round. The personality tier reuses the handbag DB when one is attached.
+        object.__setattr__(self, '_tiered_memory', None)
+        try:
+            from lollms_client.lollms_tiered_memory import TieredMemory
+            _hb_db = None
+            try:
+                _mm_for_db = getattr(self, 'memory_manager', None)
+                if _mm_for_db is not None:
+                    _hb_db = getattr(_mm_for_db, 'db_path', None)
+            except Exception:
+                _hb_db = None
+            object.__setattr__(
+                self,
+                '_tiered_memory',
+                TieredMemory(
+                    workspace_path=self._resolved_workspace,
+                    personality_db_path=_hb_db,
+                    owner_id=self.name,
+                ),
+            )
+        except Exception as tm_err:
+            ASCIIColors.warning(f"[{self.name}] TieredMemory init failed: {tm_err}")
         object.__setattr__(self, '_user_profile_path', None)
         object.__setattr__(self, '_user_profile_content', "")
         if self._resolved_workspace:
@@ -5679,6 +5704,13 @@ class LollmsPersonality:
         return decayed
 
     def _apply_graduated_history_decay(self, virtual_history: List) -> None:
+        """In-place truncation of older history entries.
+
+        MUTATING operation (it rewrites ``vh.content``). Per the append-only
+        doctrine it must NOT run on every round of the sparse path: it is only
+        invoked at the compression gate (compression being the one allowed
+        context mutation).
+        """
         if len(virtual_history) <= _HISTORY_DECAY_MIN_LEN:
             return
 
@@ -6006,6 +6038,14 @@ class LollmsPersonality:
                 conn.close()
 
     def _build_workspace_context_block(self) -> str:
+        # SPARSE MODE (default): the personality path is KV-cache friendly and
+        # append-only — it does NOT inline a workspace tree or loaded-file dump
+        # into the prompt every round. The model discovers files on demand via
+        # scouting tools (tool_show_workspace_tree / tool_grep_files /
+        # tool_show_file / tool_read_file), whose results are appended to the
+        # history rather than mutating the prompt prefix.
+        if getattr(self, 'sparse_workspace_context', True):
+            return ""
         if not self._resolved_workspace:
             return ""
 
@@ -6101,6 +6141,9 @@ class LollmsPersonality:
         return "\n\n".join(parts)
 
     def _refresh_workspace_context_in_prompt(self, current_prompt: str, new_ws_block: str) -> str:
+        # SPARSE MODE: never rewrite an already-built prompt (KV-cache safety).
+        if getattr(self, 'sparse_workspace_context', True):
+            return current_prompt
         ws_boundary = "=== WORKSPACE CONTEXT BOUNDARY ==="
         boundary_idx = current_prompt.find(ws_boundary)
 
@@ -6786,7 +6829,13 @@ JSON:"""
         """
         Rebuilds the Base Context (initial user message) by injecting the latest workspace tree.
         This ensures the LLM sees the full content of recently evicted artifacts.
+
+        In SPARSE MODE this is a no-op: rewriting an already-sent message would
+        invalidate the KV cache. The sparse path is append-only — it relies on
+        tool results (scouting tools) and explicit context compression instead.
         """
+        if getattr(self, 'sparse_workspace_context', True):
+            return
         if not base_conversation:
             return
 
@@ -7817,8 +7866,9 @@ JSON:"""
             removed = []
             for k in list(active_tools.keys()):
                 if k == target or target in k:
-                    # Do not allow unloading the strict core minimum
-                    if k in ("tool_find_files", "tool_grep_files", "tool_list_files", "tool_read_file", "tool_write_file", "tool_execute_python_code", "tool_execute_python_file", "tool_execute_shell_command", "tool_load_tool", "tool_load_skill"):
+                    # Do not allow unloading the strict core minimum (incl. the
+                    # append-only scouting tools that keep the sparse path healthy)
+                    if k in ("tool_find_files", "tool_grep_files", "tool_list_files", "tool_read_file", "tool_show_file", "tool_show_workspace_tree", "tool_write_file", "tool_execute_python_code", "tool_execute_python_file", "tool_execute_shell_command", "tool_load_tool", "tool_load_skill"):
                         continue
                     del active_tools[k]
                     removed.append(k)
@@ -7963,6 +8013,234 @@ JSON:"""
             ],
             "callable": tool_show_workspace_tree,
         }
+        # `tool_show_file` — read a file whole or by line range (append-only
+        # scouting counterpart to `tool_read_file`, which it delegates to).
+        #
+        # APPEND-ONLY CONTRACT: this tool ONLY returns content; the loop appends
+        # that content to the current discussion as a regular tool-result
+        # message. It mutates NOTHING in the existing context — no lock/unlock,
+        # no visibility change, no artefact registration, no earlier-message
+        # rewrite. Context may only change later, when compression happens.
+        def tool_show_file(file_name: str, start_line: Optional[int] = None, end_line: Optional[int] = None, mode: str = "range") -> dict:
+            """
+            Show a file's contents: the whole file or a specific line range.
+
+            Append-only: the shown content is appended to the current discussion
+            as a tool result; nothing already in the context is ever mutated.
+
+            Args:
+                file_name (str): Path of the file (workspace-relative or absolute within the workspace).
+                start_line (int, optional): 1-based first line (inclusive).
+                end_line (int, optional): 1-based last line (inclusive).
+                mode (str, optional): 'full' to read the entire file, or 'range' (default) to honour start_line/end_line.
+            """
+            ws = self._resolved_workspace
+            if not ws:
+                return {"success": False, "error": "No workspace configured."}
+            try:
+                target = (Path(file_name) if Path(file_name).is_absolute() else ws / file_name).resolve()
+                target.relative_to(ws.resolve())
+            except Exception:
+                return {"success": False, "error": f"'{file_name}' is outside the workspace or invalid."}
+            if not target.exists():
+                return {"success": False, "error": f"File '{file_name}' not found."}
+            if not target.is_file():
+                return {"success": False, "error": f"'{file_name}' is not a file."}
+            try:
+                content = target.read_text(encoding="utf-8", errors="ignore")
+            except Exception as e:
+                return {"success": False, "error": f"Failed to read '{file_name}': {e}"}
+            if str(mode).lower() == "full" or (start_line is None and end_line is None):
+                return {"success": True, "output": content}
+            lines = content.splitlines()
+            try:
+                s = int(start_line) if start_line is not None else 1
+                e = int(end_line) if end_line is not None else len(lines)
+            except (TypeError, ValueError):
+                return {"success": False, "error": "start_line/end_line must be integers."}
+            s = max(1, s)
+            e = min(len(lines), e)
+            if e < s:
+                return {"success": False, "error": f"Invalid range: start_line={start_line} > end_line={end_line}."}
+            sliced = "\n".join(f"{n}: {lines[n - 1]}" for n in range(s, e + 1))
+            return {"success": True, "output": sliced, "start_line": s, "end_line": e, "total_lines": len(lines)}
+
+        active_tools["tool_show_file"] = {
+            "name": "tool_show_file",
+            "description": (
+                "Show a file's contents — whole file or a specific line range "
+                "(1-based inclusive). Prefer a range for large files to keep the "
+                "context small and the KV cache healthy."
+            ),
+            "parameters": [
+                {"name": "file_name", "type": "str", "description": "Path of the file to show (workspace-relative)."},
+                {"name": "start_line", "type": "int", "description": "1-based first line (inclusive).", "optional": True},
+                {"name": "end_line", "type": "int", "description": "1-based last line (inclusive).", "optional": True},
+                {"name": "mode", "type": "str", "description": "'full' or 'range' (default 'range').", "optional": True},
+            ],
+            "callable": tool_show_file,
+        }
+        # ── TIERED MEMORY TOOLS (global / personality / project) ──
+        def tool_save_finding(content: str, scope: str = "project", tags: str = "", importance: float = 0.85) -> dict:
+            """
+            Persist an important finding — or the current task objective — in the
+            tiered memory so it survives context compression and future sessions.
+
+            Args:
+                content (str): The finding text (concise, factual).
+                scope (str, optional): 'project' (default), 'personality', or 'global'.
+                tags (str, optional): Comma/space separated tags. Use 'objective' to store the current task objective.
+                importance (float, optional): 0.0-1.0 (default 0.85).
+            """
+            _tm = getattr(self, '_tiered_memory', None)
+            if _tm is None:
+                return {"success": False, "error": "Tiered memory is not initialized."}
+            tag_list = [t.strip() for t in str(tags or "").replace(",", " ").split() if t.strip()]
+            try:
+                if "objective" in [t.lower() for t in tag_list]:
+                    mid = _tm.set_objectives(content, scope=scope)
+                else:
+                    mid = _tm.save_finding(content, scope=scope, tags=tag_list, importance=importance)
+                if mid:
+                    return {"success": True, "output": f"Saved to {scope} memory (id={mid})."}
+                return {"success": False, "error": "Memory could not be saved."}
+            except Exception as ex:
+                return {"success": False, "error": str(ex)}
+
+        def tool_recall_memory(query: str = "", scope: str = "all", top_k: int = 5, mode: str = "semantic") -> dict:
+            """
+            Search the tiered memory (global / personality / project).
+
+            Supports three recall modes:
+              - 'semantic' (default): keyword search, pumped (#pinned / #user_name / #coding_style …) memories ranked first.
+              - 'graph': semantic hits expanded through graph links (neighbors).
+              - 'sparql': run a SPARQL subset (also triggered by a 'sparql:' query prefix).
+            A query prefixed with 'graph:' or 'sparql:' selects that mode automatically.
+
+            Args:
+                query (str, optional): Search text (SPARQL text in sparql mode). Empty = most important memories.
+                scope (str, optional): 'all' (default), 'global', 'personality', or 'project'.
+                top_k (int, optional): Maximum results (default 5).
+                mode (str, optional): 'semantic' (default), 'graph', or 'sparql'.
+            """
+            _tm = getattr(self, '_tiered_memory', None)
+            if _tm is None:
+                return {"success": False, "error": "Tiered memory is not initialized."}
+            try:
+                q = str(query or "").strip()
+                m = str(mode or "semantic").strip().lower()
+                if q.lower().startswith("sparql:"):
+                    m, q = "sparql", q[len("sparql:"):].strip()
+                elif q.lower().startswith("graph:"):
+                    m, q = "graph", q[len("graph:"):].strip()
+                if m == "sparql":
+                    rows = _tm.sparql(q, scope=scope, limit=max(top_k * 5, 20))
+                    if not rows:
+                        return {"success": True, "output": "(no matching triples)"}
+                    lines = [f"- [{r.get('scope','?')}] {r.get('s')} --{r.get('p')}--> {r.get('o')} :: {str(r.get('content',''))[:160]}" for r in rows]
+                    return {"success": True, "output": "\n".join(lines)}
+                if m == "graph":
+                    hits = _tm.search_graph(q, scope=scope, top_k=top_k, hops=1)
+                    if not hits:
+                        return {"success": True, "output": "(no matching memories)"}
+                    lines = [
+                        f"- [{h.get('scope','?')}] (depth {h.get('_depth',0)}, score {h.get('_score',0)}) {h.get('content','')}"
+                        for h in hits
+                    ]
+                    return {"success": True, "output": "\n".join(lines)}
+                hits = _tm.search(q, scope=scope, top_k=top_k) if q else _tm.search("", scope=scope, top_k=top_k)
+                if not hits:
+                    return {"success": True, "output": "(no matching memories)"}
+                lines = [f"- [{h.get('scope','?')}] {h.get('content','')}" for h in hits]
+                return {"success": True, "output": "\n".join(lines)}
+            except Exception as ex:
+                return {"success": False, "error": str(ex)}
+
+        def tool_memory_link(source_id: str, target_id: str, relationship_type: str = "RELATED_TO", scope: str = "project", weight: float = 1.0) -> dict:
+            """
+            Create a graph edge between two memories (for graph-crossing recall).
+
+            Args:
+                source_id (str): Source memory id.
+                target_id (str): Target memory id.
+                relationship_type (str, optional): Predicate, e.g. RELATED_TO, DEPENDS_ON, PART_OF.
+                scope (str, optional): Scope holding both memories ('project' default).
+                weight (float, optional): Edge weight 0-10 (default 1.0).
+            """
+            _tm = getattr(self, '_tiered_memory', None)
+            if _tm is None:
+                return {"success": False, "error": "Tiered memory is not initialized."}
+            ok = _tm.link(source_id, target_id, relationship_type=relationship_type, weight=weight, scope=scope)
+            return {"success": bool(ok), "output": "Linked." if ok else "Link failed."}
+
+        def tool_pump_memory(memory_id: str, scope: str = "project", unpump: bool = False) -> dict:
+            """
+            Pump a memory so it is ALWAYS relevant (rank-boosted on every search), or unpump it.
+
+            Args:
+                memory_id (str): The memory id.
+                scope (str, optional): 'project' (default), 'personality', 'global'.
+                unpump (bool, optional): True to remove the pump.
+            """
+            _tm = getattr(self, '_tiered_memory', None)
+            if _tm is None:
+                return {"success": False, "error": "Tiered memory is not initialized."}
+            ok = _tm.unpump(memory_id, scope=scope) if unpump else _tm.pump(memory_id, scope=scope)
+            return {"success": bool(ok), "output": "Unpumped." if unpump else "Pumped."}
+
+        active_tools["tool_save_finding"] = {
+            "name": "tool_save_finding",
+            "description": (
+                "Persist an important finding or the current task objective to the "
+                "tiered memory (scope: project/personality/global). It survives context "
+                "compression and future sessions. Tag 'objective' to store the current task objective."
+            ),
+            "parameters": [
+                {"name": "content", "type": "str", "description": "The finding text."},
+                {"name": "scope", "type": "str", "description": "'project' (default), 'personality', 'global'.", "optional": True},
+                {"name": "tags", "type": "str", "description": "Comma/space separated tags (use 'objective' for task objectives).", "optional": True},
+                {"name": "importance", "type": "float", "description": "0.0-1.0 (default 0.85).", "optional": True},
+            ],
+            "callable": tool_save_finding,
+        }
+        active_tools["tool_recall_memory"] = {
+            "name": "tool_recall_memory",
+            "description": (
+                "Search the tiered memory (global/personality/project). Modes: 'semantic' (default, "
+                "pumped/#pinned memories ranked first), 'graph' (semantic hits + linked neighbors), "
+                "'sparql' (SPARQL subset). Query prefixes 'graph:' / 'sparql:' select the mode."
+            ),
+            "parameters": [
+                {"name": "query", "type": "str", "description": "Search text, or SPARQL text in sparql mode (empty = most important).", "optional": True},
+                {"name": "scope", "type": "str", "description": "'all' (default), 'global', 'personality', 'project'.", "optional": True},
+                {"name": "top_k", "type": "int", "description": "Max results (default 5).", "optional": True},
+                {"name": "mode", "type": "str", "description": "'semantic' (default), 'graph', or 'sparql'.", "optional": True},
+            ],
+            "callable": tool_recall_memory,
+        }
+        active_tools["tool_memory_link"] = {
+            "name": "tool_memory_link",
+            "description": "Create a graph edge between two memories so graph-crossing recall can reach them.",
+            "parameters": [
+                {"name": "source_id", "type": "str", "description": "Source memory id."},
+                {"name": "target_id", "type": "str", "description": "Target memory id."},
+                {"name": "relationship_type", "type": "str", "description": "Predicate (RELATED_TO, DEPENDS_ON, PART_OF, …).", "optional": True},
+                {"name": "scope", "type": "str", "description": "'project' (default), 'personality', 'global'.", "optional": True},
+                {"name": "weight", "type": "float", "description": "Edge weight 0-10 (default 1.0).", "optional": True},
+            ],
+            "callable": tool_memory_link,
+        }
+        active_tools["tool_pump_memory"] = {
+            "name": "tool_pump_memory",
+            "description": "Pump a memory so it is ALWAYS relevant (rank-boosted on every search), or unpump it.",
+            "parameters": [
+                {"name": "memory_id", "type": "str", "description": "The memory id."},
+                {"name": "scope", "type": "str", "description": "'project' (default), 'personality', 'global'.", "optional": True},
+                {"name": "unpump", "type": "bool", "description": "True to remove the pump.", "optional": True},
+            ],
+            "callable": tool_pump_memory,
+        }
+
         active_tools["tool_describe_tools"] = {
             "name": "tool_describe_tools",
             "description": (
@@ -8826,9 +9104,28 @@ JSON:"""
             )
 
         memory_instructions = ""
+        # Tiered (global / personality / project) memory. HYDRATE-ONCE per
+        # conversation: the block is built from the FIRST user prompt (see
+        # hydrate_tiered_memory_once at chat start) and then frozen — later
+        # rounds reuse the snapshot verbatim (KV-cache-stable) instead of
+        # re-searching. The model recalls more on demand via tool_recall_memory
+        # / <mem_search>. Before hydration, show only the top-importance view.
+        try:
+            _tm = getattr(self, '_tiered_memory', None)
+            if _tm is not None:
+                from lollms_client.lollms_tiered_memory import build_finding_instructions
+                if getattr(self, '_tiered_hydrated', False):
+                    _tier_block = getattr(self, '_tiered_hydrated_block', '') or ''
+                else:
+                    _tier_block = _tm.build_context_blocks('')
+                memory_instructions += build_finding_instructions()
+                if _tier_block:
+                    memory_instructions += "\n" + _tier_block + "\n"
+        except Exception as _tm_err:
+            ASCIIColors.warning(f"[{self.name}] Tiered memory context build failed: {_tm_err}")
         if self.memory_manager:
             if hasattr(self.memory_manager, "build_system_instructions"):
-                memory_instructions = self.memory_manager.build_system_instructions()
+                memory_instructions += self.memory_manager.build_system_instructions()
             else:
                 memory_instructions = (
                     "\n=== PERSISTENT COGNITIVE MEMORY ===\n"
@@ -9868,6 +10165,35 @@ JSON:"""
         dynamic_suffix_parts = []
 
         object.__setattr__(self, '_current_chat_prompt', cleaned_prompt)
+
+        # ── TIERED MEMORY: HYDRATE ONCE PER CONVERSATION ──────────────────
+        # On the first turn of a conversation, hydrate the tiered memory from
+        # the user's prompt and freeze the resulting block for the whole
+        # conversation. Afterwards no automatic query-based retrieval happens;
+        # the model recalls on demand (tool_recall_memory / <mem_search>).
+        try:
+            _tm_h = getattr(self, '_tiered_memory', None)
+            if _tm_h is not None:
+                _is_fresh_conversation = not (getattr(self, '_conversation', None) or [])
+                if _is_fresh_conversation:
+                    object.__setattr__(self, '_tiered_hydrated', False)
+                    object.__setattr__(self, '_tiered_hydrated_block', '')
+                if not getattr(self, '_tiered_hydrated', False):
+                    try:
+                        _frozen = _tm_h.build_context_blocks(cleaned_prompt or '')
+                    except Exception as _h_err:
+                        _frozen = ''
+                        ASCIIColors.warning(f"[{self.name}] Tiered initial hydration failed: {_h_err}")
+                    object.__setattr__(self, '_tiered_hydrated', True)
+                    object.__setattr__(self, '_tiered_hydrated_block', _frozen or '')
+                    # The system prompt was already built above (before the
+                    # prompt was known) — attach the frozen block now so the
+                    # very first round sees the hydrated memories.
+                    if _frozen and _frozen not in stable_system_prompt:
+                        stable_system_prompt += "\n" + _frozen + "\n"
+        except Exception as _tau_h_err:
+            ASCIIColors.warning(f"[{self.name}] Tiered hydrate-once hook failed: {_tau_h_err}")
+
         clean_input = cleaned_prompt.strip().lower()
         words = set(re.findall(r'\b[a-zA-Z]+\b', clean_input))
         GREETING_WORDS = {"hi", "hello", "hey", "salut", "bonjour", "coucou", "yo", "greetings", "sup"}
@@ -10055,8 +10381,46 @@ JSON:"""
                 except Exception:
                     pass
 
-            if len(virtual_history) > _HISTORY_DECAY_MIN_LEN:
-                self._apply_graduated_history_decay(virtual_history)
+            # SPARSE / APPEND-ONLY DOCTRINE: never mutate already-appended history
+            # (truncating tool results, collapsing artifacts, …) while the turn
+            # is still running — the KV cache must stay byte-identical. Graduated
+            # decay is deferred to the compression gate below (compression is the
+            # ONE allowed context mutation).
+            if not getattr(self, 'sparse_workspace_context', True):
+                if len(virtual_history) > _HISTORY_DECAY_MIN_LEN:
+                    self._apply_graduated_history_decay(virtual_history)
+
+            # ── TIERED MEMORY: <finding> TAGS ──────────────────────────────
+            # Scan assistant text for <finding scope="...">…</finding> tags and
+            # persist them immediately (idempotent via a hash set) so a later
+            # compression can never lose a finding or the current objective.
+            try:
+                _tm = getattr(self, '_tiered_memory', None)
+                _seen = getattr(self, '_processed_finding_hashes', None)
+                if _seen is None:
+                    _seen = set()
+                    object.__setattr__(self, '_processed_finding_hashes', _seen)
+                if _tm is not None:
+                    import hashlib as _hl
+                    for _vh in virtual_history:
+                        if getattr(_vh, "sender_type", "") != "assistant":
+                            continue
+                        _c = getattr(_vh, "content", "") or ""
+                        if "<finding" not in _c.lower():
+                            continue
+                        _h = _hl.md5(_c.encode("utf-8", "ignore")).hexdigest()
+                        if _h in _seen:
+                            continue
+                        _seen.add(_h)
+                        try:
+                            from lollms_client.lollms_tiered_memory import parse_finding_tags
+                            for _f in parse_finding_tags(_c):
+                                _tm.save_finding(_f["content"], scope=_f["scope"], tags=_f["tags"], importance=_f["importance"])
+                                ASCIIColors.success(f"[{self.name}] 📌 Saving finding to {_f['scope']} memory: {_f['content'][:80]}")
+                        except Exception as _fe:
+                            ASCIIColors.warning(f"[{self.name}] Finding parse/save failed: {_fe}")
+            except Exception:
+                pass
 
             pre_gen_telemetry = self._calculate_context_telemetry(
                 stable_system_prompt, base_conversation,
@@ -10074,6 +10438,14 @@ JSON:"""
                     f"[{self.name}] 🚨 Context fill at {pre_gen_fill:.1f}% (>= {threshold_pct:.0f}% threshold). "
                     "Running Fast Context Compaction Agent to lock non-essential files and compact history before generation..."
                 )
+                # Compression is the ONE moment the append-only doctrine permits
+                # mutating history — run the deferred graduated decay here so the
+                # summariser sees a leaner transcript.
+                if getattr(self, 'sparse_workspace_context', True) and len(virtual_history) > _HISTORY_DECAY_MIN_LEN:
+                    try:
+                        self._apply_graduated_history_decay(virtual_history)
+                    except Exception as decay_err:
+                        ASCIIColors.warning(f"[{self.name}] Deferred history decay failed: {decay_err}")
 
                 all_raw_arts = self._artefact_manager._get_all_raw() if getattr(self, "_artefact_manager", None) else []
                 loaded_arts = [
@@ -10109,17 +10481,46 @@ JSON:"""
                     ASCIIColors.success(f"[{self.name}] 🔒 Locked {len(files_to_lock)} non-essential file(s): {', '.join(files_to_lock)}")
 
                 if history_summary and len(virtual_history) > 1:
+                    # COMPRESSION MUST NEVER LOSE THE OBJECTIVES / FINDINGS: pull
+                    # the persisted objectives + durable memory back out of the
+                    # tiered store and re-attach them to the post-compression
+                    # summary (and to the system prompt below).
+                    _persisted_obj_block = ""
+                    _tiered_after = ""
+                    try:
+                        # Reuse the FROZEN hydrated snapshot (hydrate-once contract)
+                        # so compression never re-queries memory, while still
+                        # preserving the objectives verbatim across compaction.
+                        if getattr(self, '_tiered_hydrated', False):
+                            _persisted_obj_block = getattr(self, '_tiered_hydrated_block', '') or ''
+                        else:
+                            _tm_c = getattr(self, '_tiered_memory', None)
+                            if _tm_c is not None:
+                                _persisted_obj_block = _tm_c.build_context_blocks('', include_objectives=True)
+                    except Exception as _tc_err:
+                        ASCIIColors.warning(f"[{self.name}] Objective re-injection after compaction failed: {_tc_err}")
                     virtual_history.clear()
+                    _compact_parts = [
+                        f"[SYSTEM: CONTEXT AUTO-COMPACTED ({pre_gen_fill:.1f}% >= {threshold_pct:.0f}%)]",
+                        "Previous conversation and tool executions were summarized to prevent server disconnect:",
+                        "",
+                        history_summary,
+                    ]
+                    if _persisted_obj_block:
+                        _compact_parts += ["", _persisted_obj_block]
+                    _compact_parts += ["", "Continue your task based on this summary. If finished, output <done/>."]
                     virtual_history.append(SimpleNamespace(
                         sender_type="user",
-                        content=(
-                            f"[SYSTEM: CONTEXT AUTO-COMPACTED ({pre_gen_fill:.1f}% >= {threshold_pct:.0f}%)]\n"
-                            f"Previous conversation and tool executions were summarized to prevent server disconnect:\n\n"
-                            f"{history_summary}\n\n"
-                            f"Continue your task based on this summary. If finished, output <done/>."
-                        )
+                        content="\n".join(_compact_parts),
                     ))
                     ASCIIColors.success(f"[{self.name}] 📝 Compacted virtual history into concise state summary.")
+                    # Also refresh the system prompt so the tiered blocks reflect
+                    # the post-compression state (objectives survive verbatim).
+                    try:
+                        if _persisted_obj_block and _persisted_obj_block not in stable_system_prompt:
+                            stable_system_prompt = stable_system_prompt + "\n\n" + _persisted_obj_block
+                    except Exception:
+                        pass
 
                 if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                     try:

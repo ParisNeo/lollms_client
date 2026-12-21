@@ -1,0 +1,23 @@
+
+name: dev_tools
+title: Dev Tools (coding & debugging)
+description: >
+  Developer-loop tools for coding with the user: watch an application console
+  (live process output and log files), take screenshots to inspect visual
+  output, and run tests or linters across Python, Node, Go, Rust, .NET, PHP,
+  Ruby, Java and C++ projects.
+icon: "🛠️"
+category: development
+visibility: builtin
+tools:
+  - tool_dev_console_start
+  - tool_dev_console_read
+  - tool_dev_console_write
+  - tool_dev_console_search
+  - tool_dev_console_stop
+  - tool_dev_console_list
+  - tool_dev_tail_log
+  - tool_dev_search_log
+  - tool_dev_screenshot
+  - tool_dev_run_tests
+  - tool_dev_lint

@@ -21,6 +21,7 @@ from typing import Optional, List, Dict, Any, Union, Callable, Tuple
 import pipmaster as pm
 from ascii_colors import ASCIIColors, trace_exception
 from lollms_client.lollms_llm_binding import LollmsLLMBinding
+from lollms_client.lollms_model_installer import ZooCapableMixin
 from lollms_client.lollms_types import MSG_TYPE
 from lollms_client.lollms_discussion import LollmsDiscussion
 from lollms_client.lollms_utilities import to_int, to_float, _convert_to_bool
@@ -117,6 +118,142 @@ def get_zoo(force_reload: bool = False) -> Dict[str, Any]:
         except Exception:
             _ZOO_CACHE = {}
         return _ZOO_CACHE
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# System capability detection (VRAM / RAM aware model configuration)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def detect_system_capability() -> Dict[str, Any]:
+    """Return a JSON-friendly snapshot of the host's deployment capability.
+
+    Delegates to :func:`lollms_client.lollms_config_simple.detect_hardware`
+    (which queries NVIDIA VRAM via ``nvidia-smi`` and total RAM) so the zoo and
+    the "simple setup" wizard share one source of truth. Falls back to a
+    conservative CPU profile if that module is unavailable.
+
+    Returns a dict with: ``platform``, ``has_cuda``, ``gpu_name``,
+    ``vram_gb``, ``unified_memory``, ``system_ram_gb``,
+    ``effective_gpu_budget_gb`` and ``tier`` (``cpu|8gb|16gb|24gb|32gb+``).
+    """
+    try:
+        from lollms_client.lollms_config_simple import detect_hardware
+        hw = detect_hardware()
+        return {
+            "platform": hw.platform,
+            "has_cuda": bool(hw.has_cuda),
+            "gpu_name": hw.gpu_name,
+            "vram_gb": round(float(hw.vram_gb), 2),
+            "unified_memory": bool(hw.unified_memory),
+            "system_ram_gb": round(float(hw.system_ram_gb), 2),
+            "effective_gpu_budget_gb": round(float(hw.effective_gpu_budget_gb), 2),
+            "tier": hw.tier_label(),
+        }
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        ASCIIColors.warning(
+            f"[llama_cpp_server] Hardware detection unavailable ({exc}); "
+            "falling back to CPU profile."
+        )
+        return {
+            "platform": platform.system().lower(),
+            "has_cuda": False,
+            "gpu_name": "",
+            "vram_gb": 0.0,
+            "unified_memory": False,
+            "system_ram_gb": 0.0,
+            "effective_gpu_budget_gb": 0.0,
+            "tier": "cpu",
+        }
+
+
+def adapt_config_to_hardware(
+    recommended: Optional[Dict[str, Any]],
+    hardware: Optional[Dict[str, Any]] = None,
+    size_gb: Optional[float] = None,
+    has_mmproj: bool = False,
+) -> Dict[str, Any]:
+    """Adapt a model's recommended launch config to the detected hardware.
+
+    The zoo's ``recommended_config`` blocks are tuned for ~16 GB VRAM. When the
+    host has less headroom this downscales context, KV-cache precision and (for
+    tight budgets) offloads fewer layers; when it has plenty it can raise the
+    context window. This is a pure function so it is easy to test and reuse.
+
+    Args:
+        recommended: The model's raw ``recommended_config`` (may be None/partial).
+        hardware: Result of :func:`detect_system_capability` (None → detect now).
+        size_gb: Approximate weights size of the chosen variant (for fit checks).
+        has_mmproj: True when the model carries a vision projector.
+
+    Returns:
+        A launch-config dict (binding kwargs + ``sampling`` + ``fits`` +
+        ``adaptations`` notes) ready to merge into a model profile.
+    """
+    cfg = dict(recommended or {})
+    if hardware is None:
+        hardware = detect_system_capability()
+
+    budget = float(hardware.get("effective_gpu_budget_gb") or 0.0)
+    adaptations: List[str] = []
+
+    # ── Context window scaling ────────────────────────────────────────────────
+    ctx = int(cfg.get("ctx_size") or 32768)
+    if budget <= 0:
+        # CPU-only: keep context modest to avoid swapping.
+        max_ctx = 8192
+    elif budget < 9:
+        max_ctx = 8192
+    elif budget < 16:
+        max_ctx = 16384
+    elif budget < 24:
+        max_ctx = 32768
+    else:
+        max_ctx = ctx
+    if ctx > max_ctx:
+        cfg["ctx_size"] = max_ctx
+        adaptations.append(f"context {ctx}→{max_ctx} to fit {budget:.0f} GiB budget")
+    else:
+        cfg["ctx_size"] = ctx
+
+    # ── GPU offload / KV-cache precision ──────────────────────────────────────
+    if budget <= 0:
+        cfg["n_gpu_layers"] = 0
+        adaptations.append("CPU-only: n_gpu_layers=0")
+    else:
+        cfg.setdefault("n_gpu_layers", -1)
+        # If the model roughly exceeds the VRAM budget, keep the KV cache compact
+        # and let mmap/CPU spill handle the overflow rather than crashing.
+        if size_gb is not None and size_gb + 2.0 > budget:
+            cfg["cache_type_k"] = "q4_0"
+            cfg["cache_type_v"] = "q4_0"
+            adaptations.append("tight VRAM: q4_0 KV cache to reduce footprint")
+        else:
+            cfg.setdefault("cache_type_k", "q8_0")
+            cfg.setdefault("cache_type_v", "q8_0")
+
+    cfg.setdefault("flash_attn", True)
+    cfg.setdefault("n_parallel", 1)
+
+    # ── Multimodal projector offload ──────────────────────────────────────────
+    extra_args = list(cfg.get("extra_args") or [])
+    if has_mmproj and budget and budget < 18:
+        # On ≤16 GB cards keep the projector off the GPU unless already decided.
+        if "--no-mmproj-offload" not in extra_args and cfg.get("mmproj_offload") is not True:
+            extra_args.append("--no-mmproj-offload")
+            adaptations.append("--no-mmproj-offload to preserve VRAM for weights")
+    cfg["extra_args"] = extra_args
+
+    # ── Fit verdict ───────────────────────────────────────────────────────────
+    if budget <= 0:
+        fits = False
+    elif size_gb is None:
+        fits = budget >= 8
+    else:
+        fits = (size_gb + 1.5) <= budget
+    cfg["fits"] = fits
+    cfg["adaptations"] = adaptations
+    cfg["hardware_tier"] = hardware.get("tier", "cpu")
+    return cfg
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -443,7 +580,9 @@ def _collect_runtime_pack_urls(assets: List[Dict[str, Any]], system: str) -> Lis
 # Main Binding
 # ─────────────────────────────────────────────────────────────────────────────
 
-class LlamaCppServerBinding(LollmsLLMBinding):
+class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
+    zoo_binding_name = "llama_cpp_server"
+
     """
     A fully-featured, process-safe lollms binding for llama.cpp server.
 
@@ -557,6 +696,23 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         self.main_gpu: Optional[int] = to_int(kwargs.get("main_gpu"), None)
         self.cache_type_k: Optional[str] = _clean(kwargs.get("cache_type_k"))  # "f16", "q8_0" …
         self.cache_type_v: Optional[str] = _clean(kwargs.get("cache_type_v"))
+
+        # Track which launch knobs the caller explicitly supplied so the
+        # capability-aware zoo config can fill in the rest without ever
+        # overriding a deliberate user choice.
+        self._explicit_launch: set = {
+            k for k, attr in (
+                ("ctx_size", "n_ctx"),
+                ("n_gpu_layers", "n_gpu_layers"),
+                ("flash_attn", "flash_attn"),
+                ("cache_type_k", "cache_type_k"),
+                ("cache_type_v", "cache_type_v"),
+                ("n_parallel", "n_parallel"),
+            )
+            if getattr(self, attr, None) not in (None, "", False)
+            and not (k == "n_gpu_layers" and getattr(self, attr, None) == -1
+                     and kwargs.get("n_gpu_layers") is None)
+        }
 
         # ── Capacity / lifecycle ──────────────────────────────────────────────
         self.max_active_models: int = to_int(kwargs.get("max_active_models"), 1)
@@ -678,16 +834,47 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 fuzzy = path
         return exact or fuzzy
 
-    def _download_to(self, url: str, dest_file: Path) -> None:
+    def _download_to(
+        self,
+        url: str,
+        dest_file: Path,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+        stage_label: str = "",
+    ) -> None:
         """Streams *url* to *dest_file* with a progress bar and size validation.
 
         ``tqdm`` is optional: when it is unavailable the download proceeds
         silently so the ``update`` command keeps working on minimal installs.
+
+        When *progress_callback* is given, a progress dict
+        ``{"status": "running", "message": ..., "completed": bytes_done,
+        "total": total_bytes}`` is emitted (throttled to ~0.25 s / 1 %) so a
+        UI can render a live progress bar.
         """
         ASCIIColors.info(f"Downloading {dest_file.name} …")
+        label = stage_label or dest_file.name
+
+        def _emit(completed: int, total: int, final: bool = False) -> None:
+            if not progress_callback:
+                return
+            pct = int((completed / total) * 100) if total else 0
+            try:
+                progress_callback({
+                    "status": "running",
+                    "message": f"Downloading {label}… {pct}%",
+                    "completed": completed,
+                    "total": total if total else (completed if final else 0),
+                })
+            except Exception:
+                pass
+
         with requests.get(url, stream=True, timeout=120) as r:
             r.raise_for_status()
             total = int(r.headers.get("content-length", 0))
+            downloaded = 0
+            last_emit_t = 0.0
+            last_pct = -1
+            _emit(0, total)
             with open(dest_file, "wb") as f:
                 if tqdm is not None:
                     bar = tqdm(
@@ -697,9 +884,19 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     bar = None
                 try:
                     for chunk in r.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
                         f.write(chunk)
+                        downloaded += len(chunk)
                         if bar is not None:
                             bar.update(len(chunk))
+                        if progress_callback:
+                            now = time.monotonic()
+                            pct = int((downloaded / total) * 100) if total else 0
+                            if now - last_emit_t >= 0.25 or pct != last_pct:
+                                last_emit_t = now
+                                last_pct = pct
+                                _emit(downloaded, total)
                 finally:
                     if bar is not None:
                         bar.close()
@@ -711,6 +908,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 f"Incomplete download for {dest_file.name} "
                 f"({written}/{total} bytes)."
             )
+        _emit(written, total, final=True)
 
     @staticmethod
     def _extract_archive(archive: Path, target_dir: Path) -> List[str]:
@@ -789,11 +987,23 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 return (True, combined.strip()[:500])
         return (False, "binary did not respond to --version/--help")
 
-    def _install_into(self, staging_dir: Path, assets: List[Dict[str, Any]]) -> None:
+    def _install_into(
+        self,
+        staging_dir: Path,
+        assets: List[Dict[str, Any]],
+        progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> None:
         """Downloads, extracts and validates the release into *staging_dir*.
 
         Raises on any failure so the caller can keep the existing installation.
         """
+        def _stage(msg: str, completed: int = 0, total: int = 100) -> None:
+            if progress_callback:
+                try:
+                    progress_callback({"status": "running", "message": msg, "completed": completed, "total": total})
+                except Exception:
+                    pass
+
         asset = _select_llama_asset(
             assets,
             system=platform.system(),
@@ -812,7 +1022,9 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         filename = asset["name"]
         archive_path = staging_dir / filename
         try:
-            self._download_to(asset["browser_download_url"], archive_path)
+            _stage(f"Downloading {filename}…", 0, 100)
+            self._download_to(asset["browser_download_url"], archive_path, progress_callback=progress_callback, stage_label=filename)
+            _stage(f"Extracting {filename}…", 100, 100)
             self._extract_archive(archive_path, staging_dir)
         finally:
             archive_path.unlink(missing_ok=True)
@@ -822,7 +1034,9 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             pack_name = pack_url.rsplit("/", 1)[-1] or "runtime-pack.zip"
             pack_path = staging_dir / pack_name
             try:
-                self._download_to(pack_url, pack_path)
+                _stage(f"Downloading runtime pack {pack_name}…", 0, 100)
+                self._download_to(pack_url, pack_path, progress_callback=progress_callback, stage_label=pack_name)
+                _stage(f"Extracting runtime pack {pack_name}…", 100, 100)
                 self._extract_archive(pack_path, staging_dir)
             except Exception as exc:
                 ASCIIColors.warning(f"Optional runtime pack '{pack_name}' skipped: {exc}")
@@ -860,6 +1074,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         # start on this host (e.g. a GLIBC/GLIBCXX or missing-runtime mismatch).
         # This is what prevents an "update" from installing a dead binary over
         # a working one.
+        _stage(f"Validating {canonical}…", 100, 100)
         ok, detail = self._validate_binary_runs(normalised)
         if not ok:
             glibc = self._get_host_glibc_version()
@@ -884,6 +1099,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         self,
         force: bool = False,
         request_input: Optional[Callable[..., Optional[dict]]] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
         **kwargs,
     ) -> dict:
         """Downloads and installs the latest llama.cpp server binaries.
@@ -917,6 +1133,11 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 timeout=30,
             )
             resp.raise_for_status()
+            if progress_callback:
+                try:
+                    progress_callback({"status": "running", "message": "Resolving latest llama.cpp release…", "completed": 0, "total": 100})
+                except Exception:
+                    pass
             assets = resp.json().get("assets", [])
             # Newer llama.cpp tags can be source-only (only ``nightly-tag.txt``)
             # or ship archives without a runtime bundle. Fall back to the most
@@ -937,7 +1158,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
 
             staging_dir.mkdir(parents=True, exist_ok=True)
             try:
-                self._install_into(staging_dir, assets)
+                self._install_into(staging_dir, assets, progress_callback=progress_callback)
             except RuntimeError as install_err:
                 # On Linux, when the prebuilt binary cannot start because the
                 # host glibc/glibc++ is older than what the official builds
@@ -1008,7 +1229,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     "Prebuilt llama.cpp binary is incompatible with this host "
                     f"({msg[:200]}). Building from source?"
                 )
-                source_result = self.build_from_source()
+                source_result = self.build_from_source(progress_callback=progress_callback)
                 if source_result.get("status"):
                     return {
                         "status": True,
@@ -1022,7 +1243,17 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                     ),
                 }
 
+            if progress_callback:
+                try:
+                    progress_callback({"status": "running", "message": "Installing binaries…", "completed": 100, "total": 100})
+                except Exception:
+                    pass
             self._promote_staging(staging_dir)
+            if progress_callback:
+                try:
+                    progress_callback({"status": "success", "message": "llama.cpp updated successfully.", "completed": 100, "total": 100})
+                except Exception:
+                    pass
 
             ASCIIColors.success("llama.cpp installed successfully.")
             return {"status": True, "message": "llama.cpp updated successfully."}
@@ -1191,6 +1422,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         self,
         version: Optional[str] = None,
         request_input: Optional[Callable[..., Optional[dict]]] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
         **kwargs,
     ) -> dict:
         """Command entry: installs a *specific* llama.cpp release tag.
@@ -1282,7 +1514,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             staging_dir = self.bin_dir / f".staging_{int(time.time() * 1000)}"
             staging_dir.mkdir(parents=True, exist_ok=True)
             try:
-                self._install_into(staging_dir, assets)
+                self._install_into(staging_dir, assets, progress_callback=progress_callback)
             except RuntimeError as install_err:
                 msg = str(install_err)
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1322,7 +1554,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                             f"({msg[:200]}); the user declined the source build."
                         ),
                     }
-                return self.build_from_source()
+                return self.build_from_source(progress_callback=progress_callback)
 
             self._promote_staging(staging_dir)
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1364,6 +1596,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
     def update(
         self,
         request_input: Optional[Callable[..., Optional[dict]]] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
         **kwargs,
     ) -> dict:
         """Downloads and reinstalls the latest llama.cpp server binaries.
@@ -1378,6 +1611,11 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         """
         try:
             ASCIIColors.info("Starting llama.cpp update procedure...")
+            if progress_callback:
+                try:
+                    progress_callback({"status": "running", "message": "Stopping running llama.cpp servers…", "completed": 0, "total": 100})
+                except Exception:
+                    pass
 
             # Stop every server managed by this binding so files are not locked.
             for rf in list(self.servers_dir.glob("*.json")):
@@ -1391,7 +1629,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             time.sleep(1)
 
             ASCIIColors.info("Downloading and installing latest llama.cpp binaries...")
-            result = self.install_llama_cpp(force=True, request_input=request_input)
+            result = self.install_llama_cpp(force=True, request_input=request_input, progress_callback=progress_callback)
 
             if result.get("status", False):
                 ASCIIColors.success("llama.cpp update completed successfully.")
@@ -1414,10 +1652,11 @@ class LlamaCppServerBinding(LollmsLLMBinding):
     def update_binaries(
         self,
         request_input: Optional[Callable[..., Optional[dict]]] = None,
+        progress_callback: Optional[Callable[[dict], None]] = None,
         **kwargs,
     ) -> dict:
         """Alias of :meth:`update` for command dispatchers."""
-        return self.update(request_input=request_input)
+        return self.update(request_input=request_input, progress_callback=progress_callback)
 
     # ──────────────────────────────────────────────────────────────────────────
     # Registry helpers
@@ -1757,16 +1996,66 @@ class LlamaCppServerBinding(LollmsLLMBinding):
     # Server lifecycle
     # ──────────────────────────────────────────────────────────────────────────
 
+    def _effective_launch_config(self, model_path: Path) -> Dict[str, Any]:
+        """Merge the zoo's capability-adapted config for *model_path* with the
+        caller's explicit launch overrides.
+
+        Looks up the model file in the zoo catalog by basename. If found, the
+        model's ``recommended_config`` is adapted to the detected hardware
+        (VRAM/RAM tier) and returned; any knob the caller explicitly supplied on
+        the binding/profile wins. Returns ``{}`` when the model is not in the
+        zoo (callers then use their own attributes unchanged).
+        """
+        try:
+            rows = self._build_flat_zoo_catalog()
+            target = model_path.name
+            match = next(
+                (r for r in rows if r.get("filename") and Path(r["filename"]).name == target),
+                None,
+            )
+            if match is None:
+                return {}
+            adapted = adapt_config_to_hardware(
+                match.get("recommended_config"),
+                size_gb=match.get("size_gb"),
+                has_mmproj=bool(match.get("has_mmproj")),
+            )
+            for key in self._explicit_launch:
+                attr = {
+                    "ctx_size": "n_ctx",
+                    "n_gpu_layers": "n_gpu_layers",
+                    "flash_attn": "flash_attn",
+                    "cache_type_k": "cache_type_k",
+                    "cache_type_v": "cache_type_v",
+                    "n_parallel": "n_parallel",
+                }[key]
+                adapted[key] = getattr(self, attr)
+            return adapted
+        except Exception as exc:  # pragma: no cover - defensive
+            ASCIIColors.warning(
+                f"[llama_cpp_server] Could not adapt zoo config for {model_path.name}: {exc}"
+            )
+            return {}
+
     def _build_server_cmd(self, model_path: Path, port: int) -> List[str]:
         """Constructs the full llama-server command line."""
         exe = self._get_server_executable()
+        # Capability-aware launch values: prefer the zoo-adapted config, falling
+        # back to the instance attributes when the model is not in the zoo.
+        launch = self._effective_launch_config(model_path)
+        eff_ctx = launch.get("ctx_size") if launch.get("ctx_size") is not None else self.n_ctx
+        eff_layers = launch.get("n_gpu_layers") if launch.get("n_gpu_layers") is not None else self.n_gpu_layers
+        eff_parallel = launch.get("n_parallel") if launch.get("n_parallel") is not None else self.n_parallel
+        eff_flash = launch.get("flash_attn") if launch.get("flash_attn") is not None else self.flash_attn
+        eff_cache_k = launch.get("cache_type_k") if launch.get("cache_type_k") is not None else self.cache_type_k
+        eff_cache_v = launch.get("cache_type_v") if launch.get("cache_type_v") is not None else self.cache_type_v
         cmd: List[str] = [
             str(exe),
             "--model", str(model_path),
             "--host", self.host,
             "--port", str(port),           
-            "--n-gpu-layers", str(self.n_gpu_layers),
-            "--parallel", str(self.n_parallel),
+            "--n-gpu-layers", str(eff_layers),
+            "--parallel", str(eff_parallel),
             "--batch-size", str(self.batch_size),
             "--reasoning", _normalize_reasoning_mode(self.reasoning) or "off",
             "--embedding",          # always enable the /embedding endpoint
@@ -1777,12 +2066,12 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 cmd += ["--reasoning-budget", str(budget)]
 
         #conditional settings:
-        if self.n_ctx:
+        if eff_ctx:
             cmd.append("--ctx-size")
-            cmd.append(str(self.n_ctx))
+            cmd.append(str(eff_ctx))
         if self.n_threads:
             cmd += ["--threads", str(self.n_threads)]
-        if self.flash_attn:
+        if eff_flash:
             # The new llama-server binary requires a value: on, off, or auto
             cmd.append("--flash-attn")
             cmd.append("on")
@@ -1800,10 +2089,15 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             cmd += ["--tensor-split", self.tensor_split]
         if self.main_gpu is not None:
             cmd += ["--main-gpu", str(self.main_gpu)]
-        if self.cache_type_k is not None:
-            cmd += ["--cache-type-k", self.cache_type_k]
-        if self.cache_type_v is not None:
-            cmd += ["--cache-type-v", self.cache_type_v]
+        if eff_cache_k is not None:
+            cmd += ["--cache-type-k", eff_cache_k]
+        if eff_cache_v is not None:
+            cmd += ["--cache-type-v", eff_cache_v]
+
+        # Extra capability-adapted flags (e.g. --no-mmproj-offload on tight VRAM).
+        for extra in (launch.get("extra_args") or []):
+            if extra and extra not in cmd:
+                cmd.append(str(extra))
 
         mmproj = self._find_mmproj(model_path)
         if mmproj:
@@ -2926,6 +3220,7 @@ class LlamaCppServerBinding(LollmsLLMBinding):
         if not isinstance(models, dict):
             return []
 
+        hardware = detect_system_capability()
         rows: List[Dict[str, Any]] = []
         flat_index = 0
         for model_id, entry in models.items():
@@ -2941,9 +3236,20 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             variants = entry.get("variants") or []
             if not isinstance(variants, list):
                 variants = []
+            recommended_config = entry.get("recommended_config")
+            params_b = entry.get("params_b")
+            active_params_b = entry.get("active_params_b")
+            entry_min_vram = entry.get("min_vram_gb")
+            has_mmproj = bool(mmproj_names)
             for variant in variants:
                 if not isinstance(variant, dict):
                     continue
+                resolved = adapt_config_to_hardware(
+                    recommended_config,
+                    hardware=hardware,
+                    size_gb=variant.get("size_gb"),
+                    has_mmproj=has_mmproj,
+                )
                 rows.append(
                     {
                         "index": flat_index,
@@ -2959,7 +3265,13 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                         "context_size": entry.get("context_size"),
                         "tags": entry.get("tags") or [],
                         "mmproj_files": mmproj_names,
-                        "has_mmproj": bool(mmproj_names),
+                        "has_mmproj": has_mmproj,
+                        "params_b": params_b,
+                        "active_params_b": active_params_b,
+                        "min_vram_gb": entry_min_vram,
+                        "recommended_config": recommended_config,
+                        "resolved_config": resolved,
+                        "fits": resolved.get("fits", False),
                     }
                 )
                 flat_index += 1
@@ -2970,9 +3282,51 @@ class LlamaCppServerBinding(LollmsLLMBinding):
 
         Returns one entry per downloadable variant with a stable ``index`` so
         the management front-end can render a flat table and install any row by
-        index (see :meth:`download_from_zoo`).
+        index (see :meth:`download_from_zoo`). Each row already carries a
+        hardware-adapted ``resolved_config`` and a ``fits`` flag (computed in
+        :meth:`_build_flat_zoo_catalog`), so this method is a thin alias.
         """
         return self._build_flat_zoo_catalog()
+
+    def get_system_capability(self) -> Dict[str, Any]:
+        """Detected host capability (VRAM/RAM tier) used to size model configs."""
+        return detect_system_capability()
+
+    def resolve_zoo_config(
+        self,
+        index: int,
+        model_id: Optional[str] = None,
+        hardware: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Return a launch-config dict for a zoo entry adapted to this system.
+
+        Mirrors :meth:`download_from_zoo`'s two addressing modes (global flat
+        ``index`` or ``model_id`` + per-model ``index``). The returned dict
+        merges the zoo's ``recommended_config`` with VRAM-aware adaptations
+        (context window, KV-cache precision, layer offload) so a caller can
+        drop it straight into a model profile / binding kwargs.
+
+        Returns ``{}`` when the entry cannot be resolved.
+        """
+        flat_rows = self._build_flat_zoo_catalog()
+        if not flat_rows:
+            return {}
+        row: Optional[Dict[str, Any]] = None
+        if model_id is not None:
+            model_rows = [r for r in flat_rows if r["model_id"] == model_id]
+            if not model_rows or not (0 <= index < len(model_rows)):
+                return {}
+            row = model_rows[index]
+        else:
+            if not (0 <= index < len(flat_rows)):
+                return {}
+            row = flat_rows[index]
+        return adapt_config_to_hardware(
+            row.get("recommended_config"),
+            hardware=hardware,
+            size_gb=row.get("size_gb"),
+            has_mmproj=bool(row.get("has_mmproj")),
+        )
 
     def download_from_zoo(
         self,
@@ -3190,7 +3544,10 @@ class LlamaCppServerBinding(LollmsLLMBinding):
             info["hint"] = "No binary installed. Run the 'update' or 'install_sdcpp' command."
         return info
 
-    def build_from_source(self) -> dict:
+    def build_from_source(
+        self,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         """Build ``llama-server`` from source (fallback for old-glibc hosts).
 
         Clones llama.cpp, configures with CMake (using the detected backend),
@@ -3243,6 +3600,8 @@ class LlamaCppServerBinding(LollmsLLMBinding):
                 self._download_to(
                     "https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz",
                     tarball,
+                    progress_callback=progress_callback,
+                    stage_label="llama.cpp source tarball",
                 )
                 extract_dir = build_root / "extract"
                 extract_dir.mkdir(parents=True, exist_ok=True)

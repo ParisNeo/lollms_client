@@ -485,6 +485,51 @@ Now I will read it.
 <tool>{"name": "tool_read_file", "parameters": {"path": "./src/config.yaml"}}</tool>
 ```
 
+## 🪶 Sparse Mode vs. Workspace-Linked Mode (two user paths)
+
+`lollms_client` exposes **two complementary paths** for working with files:
+
+| Path | Workspace coupling | Context strategy | Best for |
+|---|---|---|---|
+| **`LollmsDiscussion`** | **Linked** — artifacts, workspace tree and loaded-file `[C]` zone are inlined and refreshed into the prompt | Rich, stateful context | Tasks that live inside one workspace where the model must "see" the whole file set |
+| **`LollmsPersonality`** | **Sparse** (default) — no tree, no loaded-file dump, no prompt mutation | **Append-only** + on-demand **scouting tools** | Long generations where a healthy KV cache matters most |
+
+### `sparse_workspace_context` (attribute, default `True`)
+
+When `True` (the personality default):
+
+- `_build_workspace_context_block()` returns an **empty string** — no
+  `=== WORKSPACE ===` tree, no `=== FULLY LOADED FILE CONTENTS [C] ===`, no
+  sub-workspace dump is ever injected into the system prompt.
+- `_refresh_workspace_context_in_prompt()` and `_sync_base_context_artifacts()`
+  are **no-ops** — the personality never rewrites an already-sent message, so
+  the prompt prefix stays byte-identical across rounds and the **KV cache flows
+  smoothly**.
+- Context only grows by **appending** tool results / assistant turns. The one
+  allowed mutation is explicit **compression** (`_compact_virtual_history`
+  summarizing the history), exactly as the rule "always add, don't modify —
+  unless you compress the context" requires.
+
+Set `personality.sparse_workspace_context = False` to fall back to the
+workspace-linked behaviour (full tree + `[C]` zone, refreshed each round).
+
+### Scouting tools (append-only discovery)
+
+In sparse mode the model discovers files the same way an agent does — by
+calling tools whose results are *appended* to the history:
+
+| Tool | Purpose |
+|---|---|
+| `tool_show_workspace_tree(folder, depth, max_items)` | Directory tree, scoped on demand (`get_tree`-style). |
+| `tool_grep_files(pattern, file_extension, max_results, search_mode)` | Regex / literal / fuzzy search across files (`grep`-style). |
+| `tool_show_file(file_name, start_line, end_line, mode)` | Show a file **whole** (`mode='full'`) or by **line range** (1-based inclusive). |
+| `tool_read_file(file_name, start_line, end_line)` | Same read primitive; now range-capable. |
+| `tool_find_files(pattern, path, max_results)` / `tool_list_files(directory, recursive)` | Locate / enumerate files. |
+
+These core tools are protected from `tool_unload_tool`. Because LCP derives
+tool schemas from the function signature, the new `start_line`/`end_line`
+parameters surface to the model automatically.
+
 ## 🌳 4. Workspace Tree Management
 
 Every `LollmsPersonality` that has a `workspace_path` renders a **workspace tree** into its system prompt, giving the LLM a structural map of the files it can act on. The tree is rebuilt from disk on every round and is explicitly designed to stay cheap on small-model context windows.

@@ -22,6 +22,52 @@ class MemoryMixin:
         # Initialize the transient short-term FailureMemory
         if not hasattr(self, "failure_memory") or not self.failure_memory:
             object.__setattr__(self, "failure_memory", FailureMemory())
+        # HYDRATE-ONCE state: memory is searched from the FIRST user prompt of
+        # the discussion and frozen; afterwards the LLM recalls on demand
+        # (<mem_search> / memory tools). Never re-queried automatically.
+        object.__setattr__(self, '_memory_hydrated', False)
+        object.__setattr__(self, '_hydrated_memory_block', '')
+        # Three-tier persistent memory (global / personality / project). Works in
+        # LollmsDiscussion identically to LollmsPersonality: the objective and
+        # findings survive context compression because they are re-injected from
+        # their stores.
+        try:
+            from lollms_client.lollms_tiered_memory import TieredMemory
+            ws = None
+            for attr in ("workspace_path", "project_path", "working_dir"):
+                _cand = getattr(self, attr, None)
+                if _cand:
+                    ws = _cand
+                    break
+            _pdb = getattr(memory_manager, "db_path", None) if memory_manager is not None else None
+            object.__setattr__(self, '_tiered_memory', TieredMemory(workspace_path=ws, personality_db_path=_pdb))
+        except Exception as _tm_err:
+            object.__setattr__(self, '_tiered_memory', None)
+            ASCIIColors.warning(f"[LollmsDiscussion] TieredMemory init failed: {_tm_err}")
+
+    def save_finding(self, content: str, *, scope: str = "project", tags: Optional[List[str]] = None, importance: float = 0.85) -> Optional[str]:
+        """Persist an important finding (or the objective) so compression can't lose it."""
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is None:
+            return None
+        try:
+            tag_list = list(tags or [])
+            if any(str(t).lower() == "objective" for t in tag_list):
+                return tm.set_objectives(content, scope=scope)
+            return tm.save_finding(content, scope=scope, tags=tag_list, importance=importance)
+        except Exception as exc:
+            ASCIIColors.warning(f"[LollmsDiscussion] save_finding failed: {exc}")
+            return None
+
+    def set_objectives(self, objectives, *, scope: str = "project") -> Optional[str]:
+        """Persist the current task objectives (compression-proof)."""
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is None:
+            return None
+        try:
+            return tm.set_objectives(objectives, scope=scope)
+        except Exception:
+            return None
 
     def _trigger_evolutionary_reflection(self, tool_name: str, params: Dict[str, Any], result: str):
         """Generates a high-density lesson learned from successful recovery and saves it to long-term memory."""
@@ -82,8 +128,12 @@ class MemoryMixin:
             if time.time() - start_time > 4.0:
                 raise TimeoutError("Memory operations exceeded pre-turn safety budget.")
 
-            if user_message and enable_deep_memory_pulling:
+            # HYDRATE-ONCE CONTRACT: the deep-memory pull runs ONLY the first time
+            # (see hydrate_memory_once). Afterwards the LLM recalls on demand via
+            # <mem_search> / memory tools — we never re-query on every turn.
+            if user_message and enable_deep_memory_pulling and not getattr(self, '_memory_hydrated', False):
                 mm.auto_pull_deep_memories(user_message)
+                object.__setattr__(self, '_memory_hydrated', True)
 
             if time.time() - start_time > 4.5:
                 raise TimeoutError("Memory operations exceeded pre-turn safety budget.")
@@ -92,14 +142,64 @@ class MemoryMixin:
         except Exception:
             pass
 
+    def hydrate_memory_once(self, user_message: str, mm: Optional['LollmsMemoryManager'] = None) -> str:
+        """Hydrate memory from the FIRST user prompt of a discussion — exactly once.
+
+        Runs the deep-memory pull (when a memory manager is present) and freezes
+        the tiered (global / personality / project) context block built with
+        ``user_message`` as the query. The frozen block is re-injected verbatim
+        on every later turn, so it stays KV-cache-stable and is never re-searched.
+
+        Afterwards the model recalls more on demand via ``<mem_search query=…>``
+        or ``<mem_load id=…>`; automatic query-based retrieval is NOT repeated.
+        """
+        if getattr(self, '_memory_hydrated', False):
+            return getattr(self, '_hydrated_memory_block', '') or ''
+        if mm is None:
+            try:
+                mm = getattr(self, 'memory_manager', None)
+            except Exception:
+                mm = None
+        try:
+            if mm is not None and user_message:
+                mm.auto_pull_deep_memories(user_message)
+        except Exception as ex:
+            ASCIIColors.warning(f"[Memory] initial hydrate deep-pull failed: {ex}")
+        block = ""
+        try:
+            tm = getattr(self, '_tiered_memory', None)
+            if tm is not None:
+                block = tm.build_context_blocks(user_message or '') or ""
+        except Exception as ex:
+            ASCIIColors.warning(f"[Memory] initial hydrate tiered block failed: {ex}")
+        object.__setattr__(self, '_memory_hydrated', True)
+        object.__setattr__(self, '_hydrated_memory_block', block)
+        return block
+
     def _build_memory_system_instructions(self, mm: Optional['LollmsMemoryManager']) -> str:
         return mm.build_system_instructions() if mm else ""
 
     def _build_memory_context_block(self, mm: Optional['LollmsMemoryManager'], token_counter=None) -> str:
-        if mm is None: return ""
-        working = mm.build_working_zone(token_counter=token_counter)
-        handles = mm.build_handles_zone(token_counter=token_counter)
-        parts = [p for p in (working, handles) if p]
+        parts = []
+        if mm is not None:
+            working = mm.build_working_zone(token_counter=token_counter)
+            handles = mm.build_handles_zone(token_counter=token_counter)
+            parts.extend(p for p in (working, handles) if p)
+        # Tiered (global / personality / project) blocks. HYDRATE-ONCE:
+        # once the discussion has been hydrated from its first prompt, the
+        # frozen snapshot is reused verbatim (KV-cache-stable, never re-searched).
+        # Before hydration we fall back to the top-importance (no-query) view.
+        try:
+            tm = getattr(self, '_tiered_memory', None)
+            if tm is not None:
+                if getattr(self, '_memory_hydrated', False):
+                    _tb = getattr(self, '_hydrated_memory_block', '') or ''
+                else:
+                    _tb = tm.build_context_blocks('')
+                if _tb:
+                    parts.append(_tb)
+        except Exception as _tb_err:
+            ASCIIColors.warning(f"[LollmsDiscussion] Tiered context block failed: {_tb_err}")
         return "\n".join(parts) if parts else ""
 
     def _is_turn_worth_memorizing(self, user_text: str, ai_text: str) -> bool:
@@ -197,9 +297,36 @@ class MemoryMixin:
 
             
     def _process_memory_tags(self, text: str, mm: Optional['LollmsMemoryManager'], callback=None) -> tuple:
-        if mm is None: return text, {}
+        # Tiered-memory <finding> tags are handled even without a memory_manager.
+        extra_report: Dict[str, Any] = {}
+        try:
+            from lollms_client.lollms_tiered_memory import parse_finding_tags, strip_finding_tags
+            if text and "<finding" in text.lower():
+                _findings = parse_finding_tags(text)
+                if _findings:
+                    _tm = getattr(self, '_tiered_memory', None)
+                    _saved = []
+                    if _tm is not None:
+                        for _f in _findings:
+                            try:
+                                if "objective" in [str(t).lower() for t in _f.get("tags", [])]:
+                                    _tm.set_objectives(_f["content"], scope=_f["scope"])
+                                else:
+                                    _tm.save_finding(_f["content"], scope=_f["scope"], tags=_f.get("tags"), importance=_f.get("importance", 0.85))
+                                _saved.append(_f["content"])
+                            except Exception as _fe:
+                                ASCIIColors.warning(f"[Memory] finding save failed: {_fe}")
+                    text = strip_finding_tags(text)
+                    if _saved:
+                        extra_report["findings"] = _saved
+        except Exception as _ff_err:
+            ASCIIColors.warning(f"[Memory] finding parse failed: {_ff_err}")
+        if mm is None:
+            return text, extra_report
         from lollms_client.lollms_types import MSG_TYPE
         cleaned, report = mm.process_llm_output(text)
+        if extra_report:
+            report = {**report, **extra_report}
 
         # Ensure search results are properly formatted as dictionaries
         if report.get("searches"):

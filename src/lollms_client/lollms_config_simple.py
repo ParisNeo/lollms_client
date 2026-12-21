@@ -598,28 +598,99 @@ def get_simple_setup_plan(hw: Optional[HardwareProfile] = None) -> Dict[str, Any
         "effective_gpu_budget_gb": round(hw.effective_gpu_budget_gb, 2),
     }
 
+    # Prefer the live installer catalogue (the same zoo every app shows). Fall
+    # back to the built-in curated list when the installer/binding zoo is
+    # unavailable (e.g. an install without the llama_cpp binding zoo file).
     models: List[Dict[str, Any]] = []
-    for entry in _LLM_ZOO:
-        models.append({
-            "id": entry["id"],
-            "title": entry["title"],
-            "repo_id": entry["repo_id"],
-            "filename": entry["filename"],
-            "file_gb": entry["file_gb"],
-            "min_vram_gb": entry["min_vram_gb"],
-            "ctx_size": entry.get("ctx_size", 8192),
-            "vision": bool(entry.get("vision")),
-            "tool_calling": bool(entry.get("tool_calling")),
-            "brain": entry.get("brain", ""),
-            "fits": _fits_comfortably(entry, hw),
-        })
+    recommended_id: Optional[str] = None
+    installer_entries = _installer_llm_entries(hw)
+    if installer_entries:
+        for e in installer_entries:
+            cfg = e.get("resolved_config") or {}
+            caps = {c.lower() for c in (e.get("capabilities") or [])}
+            models.append({
+                "id": e["id"],
+                "title": e["title"],
+                "repo_id": e["repo_id"],
+                "filename": e["filename"],
+                "file_gb": e.get("size_gb") or 0.0,
+                "min_vram_gb": e.get("min_vram_gb") or 0.0,
+                "ctx_size": cfg.get("ctx_size", e.get("context_size", 8192)),
+                "vision": "vision" in caps,
+                "tool_calling": "tools" in caps,
+                "brain": e.get("description", ""),
+                "fits": bool(e.get("fits")),
+            })
+        recommended_id = _installer_recommend_llm_id(hw)
+    else:
+        for entry in _LLM_ZOO:
+            models.append({
+                "id": entry["id"],
+                "title": entry["title"],
+                "repo_id": entry["repo_id"],
+                "filename": entry["filename"],
+                "file_gb": entry["file_gb"],
+                "min_vram_gb": entry["min_vram_gb"],
+                "ctx_size": entry.get("ctx_size", 8192),
+                "vision": bool(entry.get("vision")),
+                "tool_calling": bool(entry.get("tool_calling")),
+                "brain": entry.get("brain", ""),
+                "fits": _fits_comfortably(entry, hw),
+            })
+        recommendation = _recommend_llm(hw)
+        recommended_id = recommendation["id"] if recommendation else None
 
-    recommendation = _recommend_llm(hw)
     return {
         "hardware": hardware,
         "models": models,
-        "recommended_id": recommendation["id"] if recommendation else None,
+        "recommended_id": recommended_id,
     }
+
+
+def _installer_llm_entries(hw: HardwareProfile) -> List[Dict[str, Any]]:
+    """Return installer LLM entries (as dicts) adapted to *hw*, or ``[]``.
+
+    Lazily imports the installer to avoid a circular import at module load.
+    Never raises — any failure simply yields an empty list so callers fall back
+    to the built-in curated catalog.
+    """
+    try:
+        from lollms_client.lollms_model_installer import LocalModelInstaller
+        inst = LocalModelInstaller(hardware=hw)
+        out: List[Dict[str, Any]] = []
+        for e in inst.list(modality="llm", only_fitting=False):
+            d = e.to_dict()
+            # Flatten the field names the plan expects.
+            art = d.get("artifacts") or []
+            d["repo_id"] = art[0]["repo"] if art else ""
+            d["filename"] = art[0]["filename"] if art else ""
+            out.append(d)
+        # Keep the most relevant variant per family to avoid flooding the list:
+        # one fitting variant per family (largest fitting), else smallest.
+        by_family: Dict[str, List[Dict[str, Any]]] = {}
+        for d in out:
+            by_family.setdefault(d["family"], []).append(d)
+        pruned: List[Dict[str, Any]] = []
+        for fam_entries in by_family.values():
+            fitting = [d for d in fam_entries if d.get("fits")]
+            if fitting:
+                pruned.append(max(fitting, key=lambda d: d.get("size_gb") or 0.0))
+            else:
+                pruned.append(min(fam_entries, key=lambda d: d.get("size_gb") or 1e9))
+        return pruned
+    except Exception:
+        return []
+
+
+def _installer_recommend_llm_id(hw: HardwareProfile) -> Optional[str]:
+    """Return the installer's recommended LLM id for *hw* (or None)."""
+    try:
+        from lollms_client.lollms_model_installer import LocalModelInstaller
+        inst = LocalModelInstaller(hardware=hw)
+        rec = inst.recommend(modality="llm")
+        return rec.id if rec else None
+    except Exception:
+        return None
 
 
 def _model_by_id(model_id: str) -> Optional[Dict[str, Any]]:
@@ -924,10 +995,153 @@ def _prompt_manual_model_selection(hw: HardwareProfile) -> Optional[Dict[str, An
     return pick
 
 
+def _make_installer(hw: HardwareProfile):
+    """Build a :class:`LocalModelInstaller` bound to *hw*, or None if unavailable."""
+    try:
+        from lollms_client.lollms_model_installer import LocalModelInstaller
+        return LocalModelInstaller(hardware=hw)
+    except Exception:
+        return None
+
+
+def _prompt_installer_llm_selection(installer, hw: HardwareProfile):
+    """Let the user pick an LLM using the installer's catalog.
+
+    Shows one recommended model per family (fitting variants preferred) with a
+    ⭐ on the machine's recommendation. Returns a ``ModelEntry`` or None to skip.
+    """
+    fitting = installer.list(modality="llm", only_fitting=True)
+    rec = installer.recommend(modality="llm")
+
+    # Collapse variants to one per family for a readable menu.
+    def _one_per_family(entries):
+        seen: Dict[str, Any] = {}
+        for e in entries:
+            cur = seen.get(e.family)
+            if cur is None or (e.size_gb or 0) > (cur.size_gb or 0):
+                seen[e.family] = e
+        return list(seen.values())
+
+    available = _one_per_family(fitting) if fitting else []
+    if not available:
+        ASCIIColors.warning(
+            "  ⚠️  No catalogued model fits your hardware comfortably. Showing the full catalog."
+        )
+        available = _one_per_family(installer.list(modality="llm", only_fitting=False))
+        if not available:
+            return None
+        if not _safe_confirm("  Show the full catalog anyway?", default=False):
+            return None
+
+    ASCIIColors.rich_print(
+        "\n[bold cyan]── Choose a model that fits your hardware ──[/bold cyan]"
+    )
+    if rec is not None:
+        ASCIIColors.green(f"  💡 Recommended: [bold]{rec.title}[/bold]")
+    ASCIIColors.rich_print("")
+    rec_id = rec.id if rec is not None else None
+    for i, e in enumerate(available, 1):
+        star = " ⭐" if e.id == rec_id else ""
+        tags = "".join(
+            f" [{col}]({cap})[/{col}]"
+            for cap, col in (("vision", "magenta"), ("tools", "cyan"), ("reasoning", "yellow"))
+            if cap in {c.lower() for c in e.capabilities}
+        )
+        ASCIIColors.rich_print(f"    [{i}] [bold]{e.title}[/bold]{tags}{star}")
+        ASCIIColors.rich_print(
+            f"        [dim]~{e.size_gb or 0:.1f} GB"
+            + (f" · ~{e.min_vram_gb:.0f} GB VRAM" if e.min_vram_gb else "")
+            + (f" · ctx {e.context_size:,}" if e.context_size else "")
+            + "[/dim]"
+        )
+    ASCIIColors.rich_print("\n    [0] Skip — I'll configure an LLM manually later")
+
+    default_choice = (
+        str(next((i for i, e in enumerate(available, 1) if e.id == rec_id), 1))
+    )
+    raw = _safe_input("Select", default_choice).strip().lower()
+    if raw == "0":
+        return None
+    try:
+        idx = int(raw) - 1
+        if 0 <= idx < len(available):
+            return available[idx]
+        raise ValueError
+    except ValueError:
+        ASCIIColors.warning(f"  Invalid selection '{raw}', using the recommendation.")
+        return rec or available[0]
+
+
+def _guide_tti(config_map: Dict[str, str], home: Path, hw: HardwareProfile) -> None:
+    """Optional guided image-generation (TTI) setup via the installer (sd.cpp)."""
+    ASCIIColors.rich_print("\n[bold cyan]── Optional: Image Generation (TTI) ──[/bold cyan]")
+    installer = _make_installer(hw)
+    if installer is None:
+        ASCIIColors.info("  Installer unavailable; skipping TTI.")
+        return
+    tti_entries = installer.list(modality="tti", only_fitting=False)
+    if not tti_entries:
+        ASCIIColors.info("  No image models catalogued; skipping TTI.")
+        return
+    rec = installer.recommend(modality="tti")
+    if rec is None:
+        ASCIIColors.info("  No suitable image model for this hardware; skipping TTI.")
+        return
+    ASCIIColors.info(f"  Recommended image model: {rec.title} (~{rec.size_gb or 0:.1f} GB).")
+    if not _safe_confirm("  Enable image generation?", default=False):
+        ASCIIColors.info("  Skipping TTI.")
+        return
+    ok = True
+    for ev in installer.install(rec, config_map=config_map):
+        if ev["stage"] == "done":
+            ASCIIColors.green(f"  ✅ {ev.get('message')}")
+        elif ev.get("error"):
+            ASCIIColors.warning(f"  ⚠️  {ev.get('message')}")
+            if ev["stage"] == "download":
+                ok = False
+    if ok:
+        ASCIIColors.green("  ✅ TTI configured.")
+
+
 def _guide_llm(config_map: Dict[str, str], home: Path, hw: HardwareProfile) -> bool:
-    """Guided LLM setup. Returns True when the LLM path is fully configured."""
+    """Guided LLM setup. Returns True when the LLM path is fully configured.
+
+    Uses the live :class:`~lollms_client.lollms_model_installer.LocalModelInstaller`
+    (the same zoo every app shows) when available, so the wizard and the apps
+    always agree on the catalogue. Falls back to the built-in curated list.
+    """
     ASCIIColors.rich_print("\n[bold cyan]── Step 1: Local LLM ──[/bold cyan]")
 
+    # Prefer the installer path (unified catalog + event stream). If the
+    # installer yields entries we drive it directly.
+    installer = _make_installer(hw)
+    if installer is not None:
+        entry = _prompt_installer_llm_selection(installer, hw)
+        if entry is None:
+            ASCIIColors.info("  Skipping LLM configuration.")
+            return False
+        models_path = home / "data" / "models" / "llama_cpp_models"
+        ASCIIColors.rich_print(
+            f"\n  [dim]→ Installing {entry.title} (runtime + weights + profile)…[/dim]"
+        )
+        ok = True
+        for ev in installer.install(entry, config_map=config_map, progress_callback=None):
+            msg = ev.get("message", "")
+            if ev["stage"] == "done":
+                ASCIIColors.green(f"  ✅ {msg}")
+            elif ev.get("error"):
+                ASCIIColors.warning(f"  ⚠️  {msg}")
+                if ev["stage"] in ("download",):
+                    ok = False
+        if ok:
+            cfg = entry.resolved_config or {}
+            ASCIIColors.green(
+                f"  ✅ LLM configured: {entry.artifacts[0].filename if entry.artifacts else entry.title} "
+                f"(ctx={cfg.get('ctx_size')}, gpu_layers={cfg.get('n_gpu_layers')})"
+            )
+        return ok
+
+    # ── Legacy fallback (built-in curated catalog) ──
     choice = _prompt_model_selection(hw)
     if choice is None:
         ASCIIColors.info("  Skipping LLM configuration.")
@@ -1057,11 +1271,15 @@ def run_simple_wizard() -> bool:
     # ── LLM ──
     llm_ok = _guide_llm(config_map, home, hw)
 
+    # ── Optional TTI (image) — unified through the installer ──
+    _guide_tti(config_map, home, hw)
+
     # ── Optional TTV ──
     _guide_ttv(config_map, home, hw)
 
     if not config_map or (not llm_ok and not any(
-        k.startswith("TTV_BINDINGS_") for k in config_map
+        k.startswith("TTV_BINDINGS_") or k.startswith("TTI_BINDINGS_")
+        for k in config_map
     )):
         ASCIIColors.warning("  Nothing was configured. Discarding changes.")
         return False

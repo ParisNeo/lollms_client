@@ -10431,18 +10431,30 @@ class ChatMixin:
         _client = getattr(self, "lollmsClient", None)
         _counter = _client.count_tokens if _client and hasattr(_client, "count_tokens") else None
 
+        # Track the current user query (used by tiered memory helpers).
+        try:
+            object.__setattr__(self, '_current_user_query', user_message or '')
+        except Exception:
+            pass
+
+        # HYDRATE-ONCE: memory is hydrated from the FIRST user prompt of the
+        # discussion and then frozen. Later turns do NOT auto-search memory —
+        # the LLM decides what to recall via <mem_search> / memory tools.
+        if enable_memory and user_message and not getattr(self, '_memory_hydrated', False):
+            try:
+                if hasattr(self, 'hydrate_memory_once'):
+                    self.hydrate_memory_once(user_message, _mm)
+                elif _mm is not None and enable_deep_memory_pulling:
+                    _mm.auto_pull_deep_memories(user_message)
+            except Exception as ex:
+                trace_exception(ex)
+
         # Only perform memory operations if memory is enabled AND manager exists
         if enable_memory and _mm:
             try:
                 _mm.apply_decay()
             except Exception:
                 pass
-
-            if user_message and enable_deep_memory_pulling:
-                try:
-                    _mm.auto_pull_deep_memories(user_message)
-                except Exception as ex:
-                    trace_exception(ex)
 
             try:
                 _mm.enforce_budget(token_counter=_counter)
@@ -13564,138 +13576,172 @@ class ChatMixin:
                             "parameters": {"query": query, "level": level}
                         })
 
-                    # Execute the search
-                    if _mm:
+                    # Execute the search (manager levels + tiered global/personality/project)
+                    _tiered_hits: List[Dict[str, Any]] = []
+                    try:
+                        _tm_recall = getattr(self, '_tiered_memory', None)
+                        if _tm_recall is not None:
+                            _tiered_hits = _tm_recall.search(query, scope="all", top_k=5) or []
+                    except Exception:
+                        _tiered_hits = []
+                    # Tiered-mode prefixes: 'sparql: …' runs the SPARQL subset,
+                    # 'graph: …' runs semantic + graph-crossing search.
+                    _q_mode = "semantic"
+                    _q_text = query
+                    _low_q = str(query or "").strip().lower()
+                    if _low_q.startswith("sparql:"):
+                        _q_mode, _q_text = "sparql", query[len("sparql:"):].strip()
+                    elif _low_q.startswith("graph:"):
+                        _q_mode, _q_text = "graph", query[len("graph:"):].strip()
+                    results = []
+                    if _q_mode != "semantic":
+                        try:
+                            _tm_m = getattr(self, '_tiered_memory', None)
+                            if _tm_m is not None:
+                                if _q_mode == "sparql":
+                                    _tiered_hits = _tm_m.sparql(_q_text, scope="all", limit=20) or []
+                                else:
+                                    _tiered_hits = _tm_m.search_graph(_q_text, scope="all", top_k=5, hops=1) or []
+                        except Exception:
+                            _tiered_hits = []
+                    elif _mm:
                         if level is not None:
                             results = _mm.query(text=query, top_k=5, level=level)
                         else:
-                            # Search all levels
                             results = _mm.query(text=query, top_k=10)
 
-                        # Build the search results context
-                        if results:
-                            search_context = f"\n[MEMORY SEARCH RESULTS for query: '{query}']\n"
-                            if level is not None:
-                                level_names = {1: "Working", 2: "Deep", 3: "Archived"}
-                                search_context += f"Searched in: {level_names.get(level, f'Level {level}')} Memory\n"
-                            search_context += f"Found {len(results)} matching memories:\n\n"
+                    # Build the search results context
+                    if results or _tiered_hits:
+                        search_context = f"\n[MEMORY SEARCH RESULTS for query: '{query}']\n"
+                        if level is not None:
+                            level_names = {1: "Working", 2: "Deep", 3: "Archived"}
+                            search_context += f"Searched in: {level_names.get(level, f'Level {level}')} Memory\n"
+                        search_context += f"Found {len(results) + len(_tiered_hits)} matching memories:\n\n"
 
-                            for idx, mem in enumerate(results, 1):
-                                mem_id = mem.get("id", "")[:8]
-                                content = mem.get("content", "")[:200]  # Truncate long content
-                                importance = mem.get("importance", 0)
-                                tags = mem.get("tags", "")
-                                mem_level = mem.get("level", 3)
+                        for idx, mem in enumerate(results, 1):
+                            mem_id = (mem.get("id") or "")[:8]
+                            content = (mem.get("content") or "")[:200]  # Truncate long content
+                            importance = mem.get("importance", 0) or 0
+                            tags = mem.get("tags", "")
+                            mem_level = mem.get("level", 3)
 
-                                level_name = {1: "Working", 2: "Deep", 3: "Archived"}.get(mem_level, f"L{mem_level}")
-                                search_context += f"{idx}. [{mem_id}] ({level_name}, importance: {importance:.0%}) {content}"
-                                if tags:
-                                    search_context += f"  #{tags.replace(',', ' #')}"
-                                search_context += "\n"
+                            level_name = {1: "Working", 2: "Deep", 3: "Archived"}.get(mem_level, f"L{mem_level}")
+                            search_context += f"{idx}. [{mem_id}] ({level_name}, importance: {importance:.0%}) {content}"
+                            if tags:
+                                search_context += f"  #{tags.replace(',', ' #')}"
+                            search_context += "\n"
 
-                            search_context += "\n💡 You can load any of these memories into Working Memory using <mem_load id=\"ID\" />\n"
-                            search_context += "[END MEMORY SEARCH RESULTS]\n"
+                        if _tiered_hits:
+                            search_context += "\nTiered memory (global / personality / project):\n"
+                            for idx, mem in enumerate(_tiered_hits, 1):
+                                scope = mem.get("scope", "")
+                                content = (mem.get("content") or "")[:200]
+                                imp = mem.get("importance", 0) or 0
+                                search_context += f"T{idx}. [{scope}] (importance: {imp:.0%}) {content}\n"
 
-                            # ── 🎨 EMIT SUCCESS FEEDBACK ──
-                            if event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                                result_line = f'* ✅ Found {len(results)} matching memories.\n'
-                                proc_close = f'<!-- status:success -->\n</processing>\n\n'
-                                ai_msg.content += result_line + proc_close
-                                _cb(callback, result_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                                _cb(callback, proc_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        search_context += "\n💡 You can load any of these memories into Working Memory using <mem_load id=\"ID\" />\n"
+                        search_context += "[END MEMORY SEARCH RESULTS]\n"
 
-                            if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
-                                _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
-                                    "tool_name": "memory_search",
-                                    "success": True,
-                                    "output": f"Found {len(results)} matching memories",
-                                    "error": None
-                                })
+                        # ── 🎨 EMIT SUCCESS FEEDBACK ──
+                        if event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                            result_line = f'* ✅ Found {len(results)} matching memories.\n'
+                            proc_close = f'<!-- status:success -->\n</processing>\n\n'
+                            ai_msg.content += result_line + proc_close
+                            _cb(callback, result_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            _cb(callback, proc_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
 
-                            # ── 🎯 CONTEXT-AWARE TASK GUIDANCE ──
-                            # Provide flexible guidance that allows the LLM to decide whether to continue or terminate
-                            search_context += (
-                                f"\n[MEMORY SEARCH COMPLETE - DECISION POINT]\n"
-                                f"You have successfully searched your memory and found {len(results)} relevant result(s).\n"
-                                f"The search results are now visible above.\n\n"
-                                f"**ANALYZE THE USER'S ORIGINAL REQUEST**:\n"
-                                f"- Was the memory search the ONLY thing they asked for?\n"
-                                f"  → If YES: Provide your final answer and emit `<done/>`\n"
-                                f"- Or is this search just ONE STEP in a larger task (e.g., create a plan, build an artifact, call a tool)?\n"
-                                f"  → If YES: Use the retrieved information to continue with the next action (e.g., `<artifact>`, `<tool>`, etc.)\n\n"
-                                f"**EXAMPLES**:\n\n"
-                                f"Scenario 1: User asked 'Do you remember my daughter?'\n"
-                                f"```\n"
-                                f"Yes! I found information about your daughter. She was preparing for the Cambridge A2 Key exam...\n"
-                                f"\n"
-                                f"<done/>\n"
-                                f"```\n\n"
-                                f"Scenario 2: User asked 'Find my daughter's exam info and create a study plan'\n"
-                                f"```\n"
-                                f"I found your daughter's exam information. Now let me create a personalized study plan based on the Cambridge A2 Key format...\n"
-                                f"\n"
-                                f"<artifact name=\"study_plan.md\" type=\"document\">\n"
-                                f"# Cambridge A2 Key Study Plan\n"
-                                f"...\n"
-                                f"</artifact>\n"
-                                f"```\n\n"
-                                f"**CRITICAL RULES**:\n"
-                                f"1. Do NOT emit another `<mem_search>` tag - you have already retrieved the information.\n"
-                                f"2. If you need to load a specific memory into Working Memory for detailed access, use `<mem_load id=\"ID\" />`.\n"
-                                f"3. If the task is complete after the search, emit `<done/>`.\n"
-                                f"4. If the task requires more actions (create artifacts, call tools, etc.), continue with those actions.\n"
-                                f"[END DECISION POINT]\n"
-                            )
-                        else:
-                            search_context = f"\n[MEMORY SEARCH RESULTS for query: '{query}']\n"
-                            search_context += "No matching memories found in any tier.\n"
-                            search_context += "[END MEMORY SEARCH RESULTS]\n"
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": "memory_search",
+                                "success": True,
+                                "output": f"Found {len(results)} matching memories",
+                                "error": None
+                            })
 
-                            # ── 🎨 EMIT NO-RESULTS FEEDBACK ──
-                            if event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                                result_line = f'* ❌ No matching memories found.\n'
-                                proc_close = f'<!-- status:success -->\n</processing>\n\n'
-                                ai_msg.content += result_line + proc_close
-                                _cb(callback, result_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
-                                _cb(callback, proc_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                        # ── 🎯 CONTEXT-AWARE TASK GUIDANCE ──
+                        # Provide flexible guidance that allows the LLM to decide whether to continue or terminate
+                        search_context += (
+                            f"\n[MEMORY SEARCH COMPLETE - DECISION POINT]\n"
+                            f"You have successfully searched your memory and found {len(results)} relevant result(s).\n"
+                            f"The search results are now visible above.\n\n"
+                            f"**ANALYZE THE USER'S ORIGINAL REQUEST**:\n"
+                            f"- Was the memory search the ONLY thing they asked for?\n"
+                            f"  → If YES: Provide your final answer and emit `<done/>`\n"
+                            f"- Or is this search just ONE STEP in a larger task (e.g., create a plan, build an artifact, call a tool)?\n"
+                            f"  → If YES: Use the retrieved information to continue with the next action (e.g., `<artifact>`, `<tool>`, etc.)\n\n"
+                            f"**EXAMPLES**:\n\n"
+                            f"Scenario 1: User asked 'Do you remember my daughter?'\n"
+                            f"```\n"
+                            f"Yes! I found information about your daughter. She was preparing for the Cambridge A2 Key exam...\n"
+                            f"\n"
+                            f"<done/>\n"
+                            f"```\n\n"
+                            f"Scenario 2: User asked 'Find my daughter's exam info and create a study plan'\n"
+                            f"```\n"
+                            f"I found your daughter's exam information. Now let me create a personalized study plan based on the Cambridge A2 Key format...\n"
+                            f"\n"
+                            f"<artifact name=\"study_plan.md\" type=\"document\">\n"
+                            f"# Cambridge A2 Key Study Plan\n"
+                            f"...\n"
+                            f"</artifact>\n"
+                            f"```\n\n"
+                            f"**CRITICAL RULES**:\n"
+                            f"1. Do NOT emit another `<mem_search>` tag - you have already retrieved the information.\n"
+                            f"2. If you need to load a specific memory into Working Memory for detailed access, use `<mem_load id=\"ID\" />`.\n"
+                            f"3. If the task is complete after the search, emit `<done/>`.\n"
+                            f"4. If the task requires more actions (create artifacts, call tools, etc.), continue with those actions.\n"
+                            f"[END DECISION POINT]\n"
+                        )
+                    else:
+                        search_context = f"\n[MEMORY SEARCH RESULTS for query: '{query}']\n"
+                        search_context += "No matching memories found in any tier.\n"
+                        search_context += "[END MEMORY SEARCH RESULTS]\n"
 
-                            if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
-                                _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
-                                    "tool_name": "memory_search",
-                                    "success": True,
-                                    "output": "No matching memories found",
-                                    "error": None
-                                })
+                        # ── 🎨 EMIT NO-RESULTS FEEDBACK ──
+                        if event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
+                            result_line = f'* ❌ No matching memories found.\n'
+                            proc_close = f'<!-- status:success -->\n</processing>\n\n'
+                            ai_msg.content += result_line + proc_close
+                            _cb(callback, result_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            _cb(callback, proc_close, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
 
-                            # ── 🎯 CONTEXT-AWARE GUIDANCE (No results) ──
-                            search_context += (
-                                f"\n[MEMORY SEARCH COMPLETE - DECISION POINT]\n"
-                                f"You have searched your memory but found no matching results.\n\n"
-                                f"**ANALYZE THE USER'S ORIGINAL REQUEST**:\n"
-                                f"- Was the memory search the ONLY thing they asked for?\n"
-                                f"  → If YES: Acknowledge you don't have the information and emit `<done/>`\n"
-                                f"- Or is this search just ONE STEP in a larger task?\n"
-                                f"  → If YES: Continue with the task using alternative approaches (ask user, use tools, etc.)\n\n"
-                                f"**EXAMPLES**:\n\n"
-                                f"Scenario 1: User asked 'Do you remember my daughter?'\n"
-                                f"```\n"
-                                f"I don't have any information about your daughter in my memory. Could you tell me about her?\n"
-                                f"\n"
-                                f"<done/>\n"
-                                f"```\n\n"
-                                f"Scenario 2: User asked 'Find my daughter's exam info and create a study plan'\n"
-                                f"```\n"
-                                f"I don't have information about your daughter's exam in my memory. Could you share the details so I can create a personalized study plan?\n"
-                                f"\n"
-                                f"<done/>\n"
-                                f"```\n\n"
-                                f"**CRITICAL RULES**:\n"
-                                f"1. Do NOT emit another `<mem_search>` tag with the same query - the search is complete.\n"
-                                f"2. If the task is complete, emit `<done/>`.\n"
-                                f"3. If you need more information from the user, ask them directly and emit `<done/>`.\n"
-                                f"4. If you can proceed with alternative approaches, do so.\n"
-                                f"[END DECISION POINT]\n"
-                            )
+                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
+                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
+                                "tool_name": "memory_search",
+                                "success": True,
+                                "output": "No matching memories found",
+                                "error": None
+                            })
+
+                        # ── 🎯 CONTEXT-AWARE GUIDANCE (No results) ──
+                        search_context += (
+                            f"\n[MEMORY SEARCH COMPLETE - DECISION POINT]\n"
+                            f"You have searched your memory but found no matching results.\n\n"
+                            f"**ANALYZE THE USER'S ORIGINAL REQUEST**:\n"
+                            f"- Was the memory search the ONLY thing they asked for?\n"
+                            f"  → If YES: Acknowledge you don't have the information and emit `<done/>`\n"
+                            f"- Or is this search just ONE STEP in a larger task?\n"
+                            f"  → If YES: Continue with the task using alternative approaches (ask user, use tools, etc.)\n\n"
+                            f"**EXAMPLES**:\n\n"
+                            f"Scenario 1: User asked 'Do you remember my daughter?'\n"
+                            f"```\n"
+                            f"I don't have any information about your daughter in my memory. Could you tell me about her?\n"
+                            f"\n"
+                            f"<done/>\n"
+                            f"```\n\n"
+                            f"Scenario 2: User asked 'Find my daughter's exam info and create a study plan'\n"
+                            f"```\n"
+                            f"I don't have information about your daughter's exam in my memory. Could you share the details so I can create a personalized study plan?\n"
+                            f"\n"
+                            f"<done/>\n"
+                            f"```\n\n"
+                            f"**CRITICAL RULES**:\n"
+                            f"1. Do NOT emit another `<mem_search>` tag with the same query - the search is complete.\n"
+                            f"2. If the task is complete, emit `<done/>`.\n"
+                            f"3. If you need more information from the user, ask them directly and emit `<done/>`.\n"
+                            f"4. If you can proceed with alternative approaches, do so.\n"
+                            f"[END DECISION POINT]\n"
+                        )
 
                         # Inject the search results into virtual history
                         virtual_history.append(SimpleNamespace(

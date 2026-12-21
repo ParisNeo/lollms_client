@@ -169,6 +169,7 @@ def build_settings_page(
 
                 agent_sections = [
                     ("agent", "Agent Behavior", "smart_toy"),
+                    ("models", "Model Zoo", "download"),
                     ("paths", "Workspace & Paths", "folder"),
                     ("appearance", "Appearance & Theme", "palette"),
                 ]
@@ -223,6 +224,8 @@ def build_settings_page(
 
                 if sec in MODALITIES:
                     _render_modality_section(env, sec, render_content)
+                elif sec == "models":
+                    _render_models_section(env, render_content)
                 elif sec == "agent":
                     _render_agent_section(prefs)
                 elif sec == "paths":
@@ -263,6 +266,117 @@ def build_settings_page(
 # ==============================================================================
 # Modality View (Bindings + Profiles with Two-Tier Cards)
 # ==============================================================================
+
+def _render_models_section(env: EnvStore, refresh_parent: Callable[[], None]) -> None:
+    """Model Zoo panel: one-click install from the unified LocalModelInstaller.
+
+    Non-pro users pick a modality, see the hardware-fitted catalogue with a
+    ⭐ on the recommended model, and click Install. Progress streams from the
+    installer's event generator. The same installer backs the CLI wizard, so
+    the list and the install path are identical everywhere.
+    """
+    CARD_BG = "bg-slate-100 dark:bg-slate-900"
+    BORDER = "border-slate-300 dark:border-slate-800"
+
+    with ui.card().classes(f"w-full p-4 border {BORDER} {CARD_BG} rounded-xl shadow-sm gap-2"):
+        with ui.row().classes("w-full items-center gap-3"):
+            ui.icon("download", size="32px").classes("text-primary")
+            with ui.column().classes("gap-0"):
+                ui.label("Model Zoo").classes("text-lg font-bold text-slate-900 dark:text-slate-100")
+                ui.label(
+                    "Install local models sized to your hardware, in one click. "
+                    "The same catalogue powers the CLI wizard and every app."
+                ).classes("text-xs text-slate-500 dark:text-slate-400")
+
+    state = {"modality": "llm", "only_fitting": True}
+    body = ui.column().classes("w-full gap-3")
+
+    try:
+        from lollms_client.lollms_model_installer import LocalModelInstaller
+        installer = LocalModelInstaller()
+        hw_summary = installer.hardware.summary()
+    except Exception as e:
+        with ui.card().classes(f"w-full p-4 border {BORDER} {CARD_BG} rounded-xl"):
+            ui.label(f"Model installer unavailable: {e}").classes("text-xs text-red-500")
+        return
+
+    ui.label(f"Detected hardware: {hw_summary}").classes("text-xs text-slate-500 dark:text-slate-400")
+
+    def render_list():
+        body.clear()
+        with body:
+            entries = installer.list(modality=state["modality"], only_fitting=state["only_fitting"])
+            rec = installer.recommend(modality=state["modality"])
+            rec_id = rec.id if rec else None
+            if not entries:
+                ui.label("No models catalogued for this modality/hardware.").classes("text-xs text-slate-500")
+                return
+            for e in entries:
+                with ui.card().classes(f"w-full p-3 border {BORDER} {CARD_BG} rounded-lg"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        with ui.column().classes("gap-0 flex-1"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.label(e.title).classes("text-sm font-bold")
+                                if e.id == rec_id:
+                                    ui.badge("Recommended", color="primary").props("dense rounded")
+                                if not e.fits:
+                                    ui.badge("⚠ exceeds VRAM", color="warning").props("dense rounded")
+                                for cap in e.capabilities:
+                                    ui.badge(cap, color="grey").props("dense rounded")
+                            size_str = f"~{e.size_gb:.1f} GB" if e.size_gb else ""
+                            vram_str = f" · ≥{e.min_vram_gb:.0f} GB VRAM" if e.min_vram_gb else ""
+                            ui.label(f"{e.description[:140]}  {size_str}{vram_str}").classes(
+                                "text-[11px] text-slate-500 dark:text-slate-400"
+                            )
+                        install_btn = ui.button("Install", icon="download").props(
+                            "outline dense size=sm no-caps color=primary"
+                        )
+
+                    prog = ui.label("").classes("text-[11px] text-primary")
+
+                    async def _do_install(entry=e, prog_label=prog, btn=install_btn):
+                        btn.disable()
+                        try:
+                            def _work():
+                                return list(installer.install(entry))
+                            events = await run.io_bound(_work)
+                            done = next((ev for ev in events if ev["stage"] == "done"), None)
+                            failed = next((ev for ev in events if ev.get("error")), None)
+                            if failed:
+                                prog_label.text = f"⚠ {failed.get('message')}"
+                                ui.notify(f"Install issue: {failed.get('message')}", type="warning")
+                            elif done:
+                                prog_label.text = f"✅ {done.get('message')}"
+                                ui.notify(f"Installed {entry.title}", type="positive")
+                                refresh_parent()
+                        except Exception as err:
+                            prog_label.text = f"⚠ {err}"
+                            ui.notify(f"Install failed: {err}", type="negative")
+                        finally:
+                            btn.enable()
+
+                    install_btn.on_click(_do_install)
+
+    with ui.row().classes("w-full items-center gap-2"):
+        mod_toggle = ui.toggle(
+            {"llm": "🧠 LLM", "tti": "🎨 Image"},
+            value=state["modality"],
+        ).props("dense unelevated size=sm")
+        fit_switch = ui.switch("Only models that fit my hardware", value=state["only_fitting"]).props("dense")
+
+        def _on_toggle(e):
+            state["modality"] = e.value
+            render_list()
+
+        def _on_fit(e):
+            state["only_fitting"] = bool(e.value)
+            render_list()
+
+        mod_toggle.on_value_change(_on_toggle)
+        fit_switch.on_value_change(_on_fit)
+
+    render_list()
+
 
 def _render_modality_section(env: EnvStore, modality: str, refresh_parent: Callable[[], None]) -> None:
     CARD_BG = "bg-slate-100 dark:bg-slate-900"
@@ -657,6 +771,15 @@ def _render_agent_section(prefs: GuiPrefs) -> None:
 
         shell_switch = ui.switch("Enable System Shell Tool", value=prefs.enable_shell_execution)
         shell_switch.on_value_change(lambda e: setattr(prefs, "enable_shell_execution", e.value))
+
+        dev_tools_sw = ui.switch(
+            "Enable Dev Tools (console watch, screenshots, multi-language tests/lint)",
+            value=getattr(prefs, "enable_dev_tools", True),
+        ).props("dense").tooltip(
+            "Mounts the dev_tools LCP toolset: watch a running app console, read log files, "
+            "take screenshots to inspect visual output, and run tests/linters in many languages."
+        )
+        dev_tools_sw.on_value_change(lambda e: setattr(prefs, "enable_dev_tools", e.value))
 
         computer_use_sw = ui.switch(
             "Allow Desktop Automation / Computer Use (Requires Vision Model)",
@@ -1072,6 +1195,100 @@ def _instantiate_temporary_binding(env: EnvStore, modality: str, alias: str, bin
     return None
 
 
+def _format_command_output(result: Any, fmt: str) -> str:
+    """Serialize a binding-command result as json / yaml / csv / md text.
+
+    Robust to any return shape (dict, list of dicts, scalar, plain string): the
+    CSV/MD views flatten records when possible and fall back to a fenced dump.
+    """
+    fmt = (fmt or "json").lower()
+
+    if fmt == "json":
+        if isinstance(result, (dict, list)):
+            try:
+                return json.dumps(result, indent=2, ensure_ascii=False, default=str)
+            except Exception:
+                return str(result)
+        return str(result)
+
+    if fmt == "yaml":
+        try:
+            import yaml as _yaml  # lazy: optional dependency
+            if isinstance(result, (dict, list)):
+                return _yaml.safe_dump(result, sort_keys=False, allow_unicode=True, default_flow_style=False)
+            return _yaml.safe_dump({"result": result}, sort_keys=False, allow_unicode=True)
+        except Exception:
+            # JSON is valid YAML — always a safe fallback.
+            return _format_command_output(result, "json")
+
+    # Normalise to a list of flat records for CSV/MD.
+    records: List[Dict[str, Any]] = []
+    if isinstance(result, list):
+        for row in result:
+            records.append(row if isinstance(row, dict) else {"value": row})
+    elif isinstance(result, dict):
+        # Prefer a nested list-of-dicts field (e.g. {"versions": [...]}) when present.
+        list_field = next(
+            (v for v in result.values() if isinstance(v, list) and v and all(isinstance(i, dict) for i in v)),
+            None,
+        )
+        if list_field is not None:
+            records = list_field
+        else:
+            records = [result]
+    else:
+        records = [{"value": result}]
+
+    # Flatten nested dict/list values into scalar cells.
+    flat_records: List[Dict[str, Any]] = []
+    for rec in records:
+        flat: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if isinstance(v, (dict, list)):
+                try:
+                    flat[k] = json.dumps(v, ensure_ascii=False, default=str)
+                except Exception:
+                    flat[k] = str(v)
+            else:
+                flat[k] = v
+        flat_records.append(flat)
+
+    if fmt == "csv":
+        import csv as _csv
+        import io as _io
+        headers: List[str] = []
+        for rec in flat_records:
+            for k in rec:
+                if k not in headers:
+                    headers.append(k)
+        if not headers:
+            return ""
+        buf = _io.StringIO()
+        writer = _csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
+        writer.writeheader()
+        for rec in flat_records:
+            writer.writerow({h: rec.get(h, "") for h in headers})
+        return buf.getvalue()
+
+    if fmt == "md":
+        if not flat_records:
+            return str(result)
+        headers = []
+        for rec in flat_records:
+            for k in rec:
+                if k not in headers:
+                    headers.append(k)
+        def _esc(val: Any) -> str:
+            return str(val).replace("|", "\\|").replace("\n", " ")
+        lines = ["| " + " | ".join(headers) + " |",
+                 "| " + " | ".join("---" for _ in headers) + " |"]
+        for rec in flat_records:
+            lines.append("| " + " | ".join(_esc(rec.get(h, "")) for h in headers) + " |")
+        return "\n".join(lines)
+
+    return _format_command_output(result, "json")
+
+
 def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, binding_name: str) -> None:
     """Renders the interactive command runner dialog driven by description.yaml."""
     commands_spec = _get_binding_commands_schema(env, modality, binding_name)
@@ -1131,9 +1348,9 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                         ui.label(c_title).classes("font-bold text-sm text-primary")
                         ui.label(c_desc).classes("text-xs text-slate-500 dark:text-slate-400 leading-relaxed")
 
-                    # Form inputs area
+                    # Form inputs area (kept compact so the OUTPUT pane owns the center)
                     input_widgets = {}
-                    with ui.scroll_area().classes("w-full flex-1 p-3 bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl"):
+                    with ui.scroll_area().classes("w-full flex-none p-3 bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl").style("max-height: 30vh"):
                         with ui.column().classes("w-full gap-3"):
                             if not c_params:
                                 ui.label("This command requires no additional parameters. Click 'Execute Command' below to run.").classes("text-xs text-slate-500 italic p-2")
@@ -1201,6 +1418,54 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                                     if p_desc:
                                         ui.label(p_desc).classes("text-[10px] text-slate-400 pl-1")
 
+                    # ── OUTPUT PANE (fills the center) ────────────────────────────
+                    last_result: Dict[str, Any] = {"value": None}
+                    output_state = {"text": "No output yet — run the command to see its result here."}
+
+                    with ui.card().classes("w-full flex-1 min-h-0 p-3 bg-slate-950 border border-slate-800 rounded-xl gap-2 overflow-hidden"):
+                        with ui.row().classes("w-full items-center justify-between shrink-0"):
+                            ui.label("Output").classes("text-xs font-bold uppercase tracking-wider text-slate-400")
+                            with ui.row().classes("items-center gap-1.5"):
+                                save_menu = ui.button("Save", icon="save_alt").props("unelevated dense size=sm color=slate-7 no-caps")
+                                with save_menu:
+                                    with ui.menu().props("auto-close"):
+                                        for _fmt, _lbl in (("yaml", "Save as YAML (.yaml)"),
+                                                            ("json", "Save as JSON (.json)"),
+                                                            ("csv", "Save as CSV (.csv)"),
+                                                            ("md", "Save as Markdown (.md)")):
+                                            def _make_saver(fmt=_fmt):
+                                                def _save():
+                                                    txt = _format_command_output(last_result["value"], fmt)
+                                                    try:
+                                                        ui.download(txt.encode("utf-8"), filename=f"{c_name}.{fmt}")
+                                                    except Exception as ex:
+                                                        ui.notify(f"Save failed: {ex}", type="negative")
+                                                return _save
+                                            ui.menu_item(_lbl, on_click=_make_saver())
+                                copy_btn = ui.button("Copy", icon="content_copy").props("unelevated dense size=sm color=slate-7 no-caps")
+
+                        with ui.scroll_area().classes("w-full flex-1 min-h-0 bg-slate-950 rounded-lg"):
+                            output_code = ui.code(
+                                output_state["text"], language="json"
+                            ).classes("w-full text-xs whitespace-pre-wrap").style("background: transparent")
+
+                        def _set_output(result_obj: Any) -> None:
+                            last_result["value"] = result_obj
+                            output_state["text"] = _format_command_output(result_obj, "json")
+                            try:
+                                output_code.set_content(output_state["text"])
+                            except Exception:
+                                pass
+
+                        def _copy_output() -> None:
+                            if last_result["value"] is None:
+                                ui.notify("Nothing to copy yet.", type="warning")
+                                return
+                            ui.clipboard.write(_format_command_output(last_result["value"], "json"))
+                            ui.notify("Output copied to clipboard (JSON).", type="positive")
+
+                        copy_btn.on("click", _copy_output)
+
                     # Live execution and progress console
                     with ui.card().classes("w-full p-3 bg-slate-900 border border-slate-800 rounded-xl gap-2 shrink-0"):
                         progress_bar = ui.linear_progress(value=0.0).props("instant-feedback color=amber")
@@ -1210,7 +1475,7 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                         with ui.row().classes("w-full items-center justify-between pt-1"):
                             exec_btn = ui.button(f"Execute {c_name}", icon="play_arrow").props("unelevated dense size=sm color=amber no-caps font-semibold")
 
-                            def _make_runner(target_cmd=c_name, widgets=input_widgets, p_bar=progress_bar, s_lbl=status_label, btn=exec_btn):
+                            def _make_runner(target_cmd=c_name, widgets=input_widgets, p_bar=progress_bar, s_lbl=status_label, btn=exec_btn, set_output=_set_output):
                                 async def _run_command():
                                     if not binding_inst:
                                         ui.notify("Binding instance could not be initialized.", type="negative")
@@ -1238,42 +1503,72 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                                         ui.notify(f"Please select or enter: {', '.join(missing_mandatory)}", type="warning")
                                         return
 
-                                    # Wire progress callback if method accepts it
+                                    # Wire progress callback if the method accepts it (explicit
+                                    # param OR **kwargs). The command runs in a worker thread,
+                                    # so the callback only updates a shared state dict; a UI
+                                    # timer drains it on the event loop (NiceGUI widget writes
+                                    # from worker threads are not reliably repainted).
                                     import inspect
                                     sig = inspect.signature(fn)
-                                    if "progress_callback" in sig.parameters:
+                                    accepts_cb = (
+                                        "progress_callback" in sig.parameters
+                                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                                    )
+                                    prog_state = {"message": "", "progress": None}
+                                    if accepts_cb:
                                         def _prog_cb(data):
                                             if isinstance(data, dict):
                                                 msg = data.get("message") or data.get("status") or ""
                                                 completed = data.get("completed", 0)
                                                 total = data.get("total", 100)
-                                                if total > 0:
-                                                    p_bar.value = float(completed) / float(total)
-                                                s_lbl.set_text(f"⏳ {msg}")
+                                                if msg:
+                                                    prog_state["message"] = msg
+                                                if total and total > 0:
+                                                    try:
+                                                        prog_state["progress"] = float(completed) / float(total)
+                                                    except Exception:
+                                                        pass
                                             elif isinstance(data, str):
-                                                s_lbl.set_text(f"⏳ {data}")
+                                                prog_state["message"] = data
                                         call_kwargs["progress_callback"] = _prog_cb
+
+                                    def _drain_progress():
+                                        if prog_state["message"]:
+                                            s_lbl.set_text(f"⏳ {prog_state['message']}")
+                                            prog_state["message"] = ""
+                                        if prog_state["progress"] is not None:
+                                            p_bar.value = prog_state["progress"]
+                                            prog_state["progress"] = None
 
                                     btn.props(add="loading")
                                     p_bar.visible = True
+                                    p_bar.value = 0.0
                                     s_lbl.set_text(f"⏳ Executing {target_cmd}...")
-
+                                    prog_timer = ui.timer(0.15, _drain_progress)
                                     try:
                                         from nicegui import run as _ng_run
                                         res = await _ng_run.io_bound(fn, **call_kwargs)
+                                        _drain_progress()
                                         p_bar.value = 1.0
-                                        res_str = json.dumps(res, indent=2) if isinstance(res, (dict, list)) else str(res)
+                                        try:
+                                            set_output(res)
+                                        except Exception:
+                                            pass
                                         if isinstance(res, dict) and (res.get("status") is False or res.get("success") is False or res.get("error")):
                                             err_txt = res.get("error") or res.get("message") or "Command execution failed."
-                                            s_lbl.set_text(f"❌ Failed: {err_txt}")
+                                            s_lbl.set_text(f"❌ Failed: {err_txt[:200]}")
                                             ui.notify(f"{target_cmd} error: {err_txt}", type="negative")
                                         else:
-                                            s_lbl.set_text(f"✅ Finished: {res_str[:120]}")
+                                            s_lbl.set_text("✅ Finished — see Output pane below.")
                                             ui.notify(f"✓ {target_cmd} completed successfully.", type="positive")
                                     except Exception as ex:
                                         s_lbl.set_text(f"❌ Error: {ex}")
                                         ui.notify(f"Command '{target_cmd}' failed: {ex}", type="negative")
                                     finally:
+                                        try:
+                                            prog_timer.cancel()
+                                        except Exception:
+                                            prog_timer.delete()
                                         btn.props(remove="loading")
 
                                 return _run_command

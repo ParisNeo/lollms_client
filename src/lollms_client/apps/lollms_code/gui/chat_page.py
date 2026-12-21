@@ -5042,6 +5042,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                             default_tools_base / "system_shell" / "system_shell.py",
                             default_tools_base / "workspace_tools" / "workspace_tools.py",
                             default_tools_base / "git_manager" / "git_manager.py",
+                            default_tools_base / "dev_tools" / "TOOLS.py",
                             Path(lollms_client.__file__).resolve().parent / "lollms_agentic" / "spinoff_tools.py",
                         ]
                         for cand in candidates:
