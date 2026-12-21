@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-21 01:40]
+
+- `feat: lollms-client - update version to 1.24.1`
+
 ## [2026-12-21 01:19]
 
 - feat: add llama_cpp_server binding, semantic data engineer tools, and sdcpp TTI support
