@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-22 00:54]
+
+- `fix: update lollms_client version to 1.24.3`
+
 ## [2026-12-22 00:16]
 
 - chore: update config CLI env and STT/TTS binding package init files
