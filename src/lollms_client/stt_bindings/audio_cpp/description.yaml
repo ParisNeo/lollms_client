@@ -1,0 +1,126 @@
+
+title: 'audio.cpp STT (ASR)'
+author: 'ParisNeo'
+version: 1.0.0
+binding_name: audio_cpp
+description: |
+  Local speech-to-text via audio.cpp (audiocpp_cli) — a pure C++/ggml engine with
+  zero Python ML dependencies. Drives the prebuilt CLI one process per
+  transcription (no resident VRAM/RAM), normalises audio to 16 kHz mono WAV, and
+  participates in the cooperative resource manager. Supports a curated ASR model
+  zoo (Qwen3-ASR, Parakeet-TDT, Nemotron, Voxtral, VibeVoice) with prebuilt
+  runtime install.
+
+global_input_parameters:
+  - name: audiocpp_cli_path
+    type: str
+    default: ""
+    description: "Path to a prebuilt audiocpp_cli binary (blank = auto-locate/install)."
+  - name: backend
+    type: str
+    default: "auto"
+    description: "Execution backend: auto/best/cpu/cuda/hip/vulkan/metal/sycl/webgpu."
+    options: ["auto", "best", "cpu", "cuda", "hip", "rocm", "vulkan", "metal", "sycl", "webgpu"]
+  - name: device
+    type: int
+    default: null
+    description: "Device index (0, 1, ...)."
+  - name: device_name
+    type: str
+    default: ""
+    description: "Device name/substring (e.g. CUDA0)."
+  - name: threads
+    type: int
+    default: null
+    description: "CPU worker threads."
+  - name: ffmpeg_path
+    type: str
+    default: ""
+    description: "Path to ffmpeg for 16 kHz mono WAV normalisation (blank = PATH)."
+  - name: language
+    type: str
+    default: "auto"
+    description: "Language code for transcription (auto = detect)."
+
+model_input_parameters:
+  - name: model_name
+    type: str
+    default: ""
+    mandatory: false
+    description: "ASR model id / downloaded GGUF filename / profile name."
+  - name: family
+    type: str
+    default: ""
+    description: "audio.cpp ASR family (e.g. qwen3_asr, parakeet_tdt). Inferred when empty."
+  - name: backend
+    type: str
+    default: "auto"
+    description: "Per-model execution backend. Overrides the global backend — lets two profiles run on two different devices."
+    options: ["auto", "best", "cpu", "cuda", "hip", "rocm", "vulkan", "metal", "sycl", "webgpu"]
+  - name: device
+    type: int
+    default: null
+    description: "Per-model device index (0, 1, ...)."
+  - name: device_name
+    type: str
+    default: ""
+    description: "Per-model device name/substring (e.g. 'CUDA0')."
+  - name: threads
+    type: int
+    default: null
+    description: "Per-model CPU worker threads."
+  - name: language
+    type: str
+    default: "auto"
+    description: "Language code for transcription (auto = detect)."
+
+commands:
+  - name: check
+    title: Check Installation
+    description: "Report whether audiocpp_cli, ffmpeg and an ASR model are ready."
+    parameters: []
+    output:
+      - name: ready
+        type: bool
+  - name: install_runtime
+    title: Install audio.cpp Runtime
+    description: "Download & extract a prebuilt audiocpp_cli (shared with the TTS binding)."
+    parameters:
+      - name: accelerator
+        type: str
+        default: "auto"
+        description: "auto | cpu | cuda | vulkan | metal | hip"
+        options: ["auto", "cpu", "cuda", "vulkan", "metal", "hip"]
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+  - name: download_model
+    title: Download an ASR Model
+    description: "Download an ASR zoo model (e.g. qwen3_asr) from Hugging Face."
+    parameters:
+      - name: model_name
+        type: str
+        default: "qwen3_asr"
+        description: "ASR model id from the zoo."
+        options: ["qwen3_asr", "qwen3_asr_1_7b", "parakeet_tdt", "nemotron_asr", "voxtral_realtime", "vibevoice_asr"]
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+  - name: download_from_zoo
+    title: Download from Zoo
+    description: "Download an ASR model by zoo index or name."
+    parameters:
+      - name: model_name
+        type: str
+        default: "qwen3_asr"
+        description: "ASR model id."
+        options: ["qwen3_asr", "qwen3_asr_1_7b", "parakeet_tdt", "nemotron_asr", "voxtral_realtime", "vibevoice_asr"]
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str

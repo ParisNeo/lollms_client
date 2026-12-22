@@ -1396,12 +1396,27 @@ def _is_back_choice(selection: Any) -> bool:
     return False
 
 
-def _prompt_param(name: str, desc: str, ptype: str, mandatory: bool, default: Any) -> Any:
+def _prompt_param(name: str, desc: str, ptype: str, mandatory: bool, default: Any, options: Optional[List[Any]] = None) -> Any:
     from lollms_client.lollms_utilities import to_int, to_float
 
     ASCIIColors.rich_print(f"\n[bold cyan]── {name} ──[/bold cyan]")
     if desc: ASCIIColors.rich_print(f"[dim]{desc[:120]}{'...' if len(desc)>120 else ''}[/dim]")
     ASCIIColors.rich_print(f"Type: [yellow]{ptype}[/yellow] {'[red](required)[/red]' if mandatory else '[dim](optional)[/dim]'}")
+
+    # Declared choice list -> render a numbered selectable menu instead of free text.
+    if options:
+        labels = [str(o) for o in options]
+        picked = _safe_select(f"Select {name}", labels)
+        if picked is None:
+            return _BACK_SENTINEL
+        idx = labels.index(picked)
+        raw = options[idx]
+        if ptype in ("int", "float"):
+            return to_int(raw) if ptype == "int" else to_float(raw)
+        if ptype == "bool":
+            return str(raw).lower() in ("true", "1", "yes", "on")
+        return raw
+
     if ptype == "bool":
         return _safe_confirm(f"Enable {name} (yes/no):", default if isinstance(default, bool) else False)
     elif ptype in ("int", "float"):
@@ -1895,6 +1910,7 @@ def _collect_command_params(
             continue
         default = p.get("default")
         ptype = str(p.get("type") or "str").lower()
+        options = p.get("options")
 
         if ptype == "bool":
             default_bool = (
@@ -1902,7 +1918,7 @@ def _collect_command_params(
                 else str(default).lower() in ("true", "1", "yes", "on")
             )
             val = _prompt_param(
-                pname, p.get("description", ""), "bool", mandatory, default_bool
+                pname, p.get("description", ""), "bool", mandatory, default_bool, options
             )
             if val is _BACK_SENTINEL:
                 return None
@@ -1910,7 +1926,7 @@ def _collect_command_params(
         elif ptype in ("int", "float"):
             default_str = "" if default is None else str(default)
             val = _prompt_param(
-                pname, p.get("description", ""), ptype, mandatory, default_str
+                pname, p.get("description", ""), ptype, mandatory, default_str, options
             )
             if val is _BACK_SENTINEL:
                 return None
@@ -1918,7 +1934,7 @@ def _collect_command_params(
         else:
             default_str = "" if default is None else str(default)
             val = _prompt_param(
-                pname, p.get("description", ""), "str", mandatory, default_str
+                pname, p.get("description", ""), "str", mandatory, default_str, options
             )
             if val is _BACK_SENTINEL:
                 return None
@@ -2035,6 +2051,113 @@ def _prompt_input_request(spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return answers
 
 
+class _ProgressCallback:
+    """Renders a binding command's progress messages with tqdm when available.
+
+    A single tqdm bar is created lazily on the first byte-progress payload
+    (``{"completed": .., "total": ..}``) and refreshed on subsequent ones.
+    Plain status messages (``{"message": ..}`` / ``"text"``) are written above
+    the bar so they never corrupt it. When ``total`` is unknown an
+    indeterminate bar is shown instead. When tqdm cannot be imported the
+    callback silently falls back to plain console printing.
+    """
+
+    def __init__(self) -> None:
+        self._tqdm = None
+        self._bar = None
+        self._indeterminate = False
+        self._last_stage = ""
+        try:
+            from tqdm import tqdm as _tqdm  # type: ignore
+
+            self._tqdm = _tqdm
+        except Exception:
+            self._tqdm = None
+
+    def _write(self, message: str) -> None:
+        """Emits a status line above the active bar (or directly)."""
+        if not message:
+            return
+        if self._bar is not None and self._tqdm is not None:
+            self._tqdm.write(f"  {message}")
+        else:
+            ASCIIColors.rich_print(f"[dim]  ? {message}[/dim]")
+
+    def _ensure_bar(self, desc: str, total: Optional[int]) -> None:
+        if self._tqdm is None:
+            return
+        if self._bar is not None:
+            if desc and self._bar.desc != desc:
+                self._bar.set_description(desc)
+            return
+        if total and total > 0:
+            self._bar = self._tqdm(
+                total=total,
+                desc=desc or "downloading",
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+                leave=True,
+            )
+        else:
+            self._indeterminate = True
+            self._bar = self._tqdm(
+                total=None,
+                desc=desc or "working",
+                bar_format="{desc} {elapsed}",
+                leave=True,
+            )
+
+    def __call__(self, data: Any) -> None:
+        try:
+            if isinstance(data, dict):
+                self._handle_dict(data)
+            elif isinstance(data, str):
+                self._write(data)
+        except Exception:
+            # Progress rendering must never break the command itself.
+            pass
+
+    def _handle_dict(self, data: Dict[str, Any]) -> None:
+        msg = str(data.get("message") or "")
+        stage = str(data.get("stage") or "")
+        total = data.get("total")
+        completed = data.get("completed")
+
+        if isinstance(total, (int, float)) and isinstance(completed, (int, float)) and total > 0:
+            self._ensure_bar(msg or stage or "downloading", int(total))
+            if self._bar is not None:
+                self._bar.n = int(completed)
+                if msg:
+                    self._bar.set_description(msg, refresh=False)
+                self._bar.refresh()
+            else:
+                # No tqdm: fall back to percentage lines.
+                pct = int(completed / total * 100)
+                ASCIIColors.rich_print(f"[dim]    {msg} {pct}%[/dim]")
+            return
+
+        if msg:
+            if msg != self._last_stage:
+                self._write(msg)
+                self._last_stage = msg
+            if self._tqdm is not None:
+                self._ensure_bar(stage or "working", None)
+
+    def close(self) -> None:
+        if self._bar is not None:
+            try:
+                self._bar.close()
+            except Exception:
+                pass
+            self._bar = None
+
+
+def _build_progress_callback() -> _ProgressCallback:
+    """Factory kept small so the capture function stays readable."""
+    return _ProgressCallback()
+
+
 def _run_command_capture_output(
     b_type: str,
     binding_alias: str,
@@ -2069,6 +2192,7 @@ def _run_command_capture_output(
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     started = _time.monotonic()
+    progress_hook = _build_progress_callback()
     try:
         ASCIIColors.info(
             f"\n  ⏳ Instantiating binding '{binding_name}' for '{cmd_name}' …"
@@ -2117,21 +2241,12 @@ def _run_command_capture_output(
                     _sys.stdout, _sys.stderr = prev_out, prev_err
             call_kwargs["request_input"] = _request_input
 
+        # ``progress_hook`` (created above) is shared by both ``callback`` and
+        # ``progress_callback`` because bindings name this hook differently.
         if "callback" in sig_params:
-            def _callback(data):
-                try:
-                    if isinstance(data, dict):
-                        msg = data.get("status") or data.get("message") or ""
-                        total = data.get("total", 100) or 100
-                        completed = data.get("completed", 0) or 0
-                        if msg:
-                            ASCIIColors.rich_print(f"[dim]  ? {msg}[/dim]")
-                        if total:
-                            pct = int(completed / total * 100)
-                            ASCIIColors.rich_print(f"[dim]    {pct}%[/dim]")
-                except Exception:
-                    pass
-            call_kwargs["callback"] = _callback
+            call_kwargs["callback"] = progress_hook
+        if "progress_callback" in sig_params:
+            call_kwargs["progress_callback"] = progress_hook
 
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
             result = method(**call_kwargs)
@@ -2164,6 +2279,7 @@ def _run_command_capture_output(
     except Exception as exc:
         outcome["error"] = f"{type(exc).__name__}: {exc}"
     finally:
+        progress_hook.close()
         outcome["duration_sec"] = _time.monotonic() - started
         outcome["stdout"] = stdout_buf.getvalue().strip()
         outcome["stderr"] = stderr_buf.getvalue().strip()
@@ -2531,8 +2647,12 @@ def _extract_model_name(m: Any) -> Optional[str]:
                 return val.strip()
     return None
 
-def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str], b_alias: Optional[str] = None) -> List[str]:
+def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str], b_alias: Optional[str] = None, include_zoo: bool = True) -> List[str]:
     """Fetches available model names for a given binding instance.
+
+    ``include_zoo=True`` (default, used by the auto-scan) allows falling back
+    to a binding's installable zoo when nothing is installed yet. Set it to
+    ``False`` for a model *picker* that must show only installed models.
 
     The temporary client is built strictly from the selected binding instance's
     own parameters (``<MOD>_BINDINGS_<ALIAS>_*``) via
@@ -2600,10 +2720,19 @@ def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str]
         elif b_type == "tti" and temp_client.tti:
             raw_models = temp_client.tti.list_models()
         elif b_type == "tts" and temp_client.tts:
-            if hasattr(temp_client.tts, "list_voices"):
-                raw_models = temp_client.tts.list_voices()
-            elif hasattr(temp_client.tts, "list_models"):
+            # Installed models first (list_models = on-disk only). Fall back to
+            # the zoo only when nothing is installed so the auto-scan can still
+            # propose installable models. Voices are a per-profile preset, never
+            # model profiles.
+            if hasattr(temp_client.tts, "list_models"):
                 raw_models = temp_client.tts.list_models()
+            if not raw_models and include_zoo and hasattr(temp_client.tts, "list_zoo_models"):
+                raw_models = temp_client.tts.list_zoo_models()
+            elif not raw_models and include_zoo and hasattr(temp_client.tts, "get_zoo"):
+                raw_models = [e.get("link") or e.get("name") for e in temp_client.tts.get_zoo()]
+            # NOTE: never fall back to list_voices() here — voices are a per-profile
+            # preset, not model profiles. An empty installed list is valid: the
+            # picker then offers only the "install from zoo" / manual escapes.
         elif b_type == "stt" and temp_client.stt:
             raw_models = temp_client.stt.list_models()
         elif b_type == "ttm" and temp_client.ttm:
@@ -2682,6 +2811,7 @@ def _get_model_profile_schema(b_type: str, binding_name: Optional[str]) -> List[
             "mandatory": bool(entry.get("mandatory", False)),
             "default": entry.get("default"),
             "description": entry.get("description", "") or "",
+            "options": entry.get("options"),
         })
     return normalized
 
@@ -2708,6 +2838,24 @@ def _configure_model_profile_parameters(
     if not schema:
         return
 
+    # Resolve dynamic voice presets once (if the binding exposes list_voices)
+    # so a ``voice_id`` parameter can be offered as a selectable list rather
+    # than free text. Best-effort: any failure simply leaves the param as text.
+    dynamic_voice_options: Optional[List[str]] = None
+    _voice_param_names = {"voice_id", "voice", "voice_preset", "default_voice"}
+    if any(str(p.get("name", "")).lower() in _voice_param_names for p in schema):
+        try:
+            _tmp = _build_client_from_binding_alias(
+                b_type, b_alias or "", b_name or "", {}
+            )
+            _tts_obj = getattr(_tmp, b_type) if _tmp else None
+            if _tts_obj is not None and hasattr(_tts_obj, "list_voices"):
+                voices = _tts_obj.list_voices()
+                if voices:
+                    dynamic_voice_options = [str(v) for v in voices]
+        except Exception:
+            dynamic_voice_options = None
+
     ASCIIColors.rich_print("\n[bold magenta]── Per-Model Parameters ──[/bold magenta]")
     ASCIIColors.rich_print(
         "[dim]These values apply to this specific model profile only and are\n"
@@ -2720,17 +2868,20 @@ def _configure_model_profile_parameters(
         default = param.get("default")
         mandatory = bool(param.get("mandatory", False))
         desc = param.get("description") or ""
+        options = param.get("options")
+        if not options and pname.lower() in _voice_param_names and dynamic_voice_options:
+            options = dynamic_voice_options
 
         if ptype == "bool":
             default_bool = bool(default) if isinstance(default, bool) else str(default).lower() in ("true", "1", "yes", "on")
-            val = _prompt_param(pname, desc, "bool", mandatory, default_bool)
+            val = _prompt_param(pname, desc, "bool", mandatory, default_bool, options)
             if val is _BACK_SENTINEL:
                 temp_profile[pname.upper()] = _format_env_value(default_bool)
             else:
                 temp_profile[pname.upper()] = _format_env_value(bool(val))
         elif ptype in ("int", "float"):
             default_str = "" if default is None else str(default)
-            val = _prompt_param(pname, desc, ptype, mandatory, default_str)
+            val = _prompt_param(pname, desc, ptype, mandatory, default_str, options)
             if val is _BACK_SENTINEL:
                 if default is not None:
                     temp_profile[pname.upper()] = _format_env_value(default)
@@ -2738,7 +2889,7 @@ def _configure_model_profile_parameters(
                 temp_profile[pname.upper()] = _format_env_value(val)
         else:
             default_str = "" if default is None else str(default)
-            val = _prompt_param(pname, desc, "str", mandatory, default_str)
+            val = _prompt_param(pname, desc, "str", mandatory, default_str, options)
             if val is _BACK_SENTINEL:
                 if default is not None and str(default) != "":
                     temp_profile[pname.upper()] = _format_env_value(default)
@@ -2748,6 +2899,85 @@ def _configure_model_profile_parameters(
     # Bindings may declare optional overrides for vision/thinking/etc. via
     # their defaults here, but those are normally inferred. Nothing further
     # to do — the caller merges into config_map and serialization just works.
+
+
+def _install_from_zoo_flow(
+    b_type: str,
+    binding_alias: str,
+    binding_name: str,
+    config_map: Dict[str, str],
+) -> None:
+    """Interactive "install from zoo" step used by the profile model picker.
+
+    Instantiates the binding (alias-scoped config), lists its zoo entries via
+    ``get_zoo()`` and lets the user pick one to download using the binding's
+    install command (``download_from_zoo`` / ``install_zoo_model`` /
+    ``download_model``). Best-effort: any failure is reported, never raised.
+    """
+    try:
+        binding = _build_client_from_binding_alias(b_type, binding_alias, binding_name, {})
+        obj = getattr(binding, b_type) if binding else None
+        if obj is None:
+            ASCIIColors.warning("\n  ⚠️ Could not instantiate the binding for the zoo.")
+            return
+
+        zoo = []
+        if hasattr(obj, "get_zoo"):
+            try:
+                zoo = obj.get_zoo() or []
+            except Exception as exc:
+                ASCIIColors.warning(f"  ⚠️ get_zoo failed: {exc}")
+        if not zoo:
+            ASCIIColors.yellow("\n  ⚠️ This binding exposes no zoo entries.")
+            return
+
+        labels = []
+        for entry in zoo:
+            if isinstance(entry, dict):
+                name = entry.get("name") or entry.get("id") or "?"
+                size = entry.get("size", "")
+                labels.append(f"{name}  [{size}]" if size else str(name))
+            else:
+                labels.append(str(entry))
+
+        picked = _safe_select("Select a model to install from the zoo:", labels)
+        if not picked:
+            return
+        idx = labels.index(picked)
+
+        # Prefer an explicit index-based API, then a name-based one.
+        result = None
+        try:
+            if hasattr(obj, "download_from_zoo"):
+                entry = zoo[idx]
+                name = entry.get("id") or entry.get("name") or entry.get("link") if isinstance(entry, dict) else picked
+                try:
+                    result = obj.download_from_zoo(index=idx)
+                except Exception:
+                    result = obj.download_from_zoo(model_name=name)
+            elif hasattr(obj, "install_zoo_model"):
+                entry = zoo[idx]
+                name = entry.get("id") or entry.get("name") if isinstance(entry, dict) else picked
+                result = obj.install_zoo_model(model_name=name)
+            elif hasattr(obj, "install_model"):
+                entry = zoo[idx]
+                name = entry.get("id") or entry.get("name") if isinstance(entry, dict) else picked
+                result = obj.install_model(model_name=name)
+        except Exception as exc:
+            ASCIIColors.error(f"  ❌ Zoo install failed: {exc}")
+            return
+
+        if isinstance(result, dict):
+            ok = result.get("status", result.get("success", True))
+            msg = result.get("message") or result.get("error") or ""
+            if ok:
+                ASCIIColors.success(f"  ✓ {msg or 'Model installed.'}")
+            else:
+                ASCIIColors.error(f"  ❌ {msg or 'Zoo install failed.'}")
+        else:
+            ASCIIColors.success("  ✓ Model installed.")
+    except Exception as exc:
+        ASCIIColors.error(f"  ❌ Zoo install error: {exc}")
 
 
 def _configure_profile_instance(b_type: str, alias: str, config_map: Dict[str, str]):
@@ -2767,27 +2997,48 @@ def _configure_profile_instance(b_type: str, alias: str, config_map: Dict[str, s
 
     b_name = config_map.get(f"{b_type.upper()}_BINDINGS_{selected_b_alias.upper()}_BINDING_NAME")
     if b_name:
-        available_models = _fetch_available_models(b_type, b_name, config_map, selected_b_alias)
-        if available_models:
-            choices = list(available_models) + ["✍️ Enter model name manually"]
+        # Picker shows INSTALLED models only (include_zoo=False). When a binding
+        # supports a zoo, offer an inline "install from zoo" escape so the user
+        # can download a model without leaving the wizard.
+        available_models = _fetch_available_models(
+            b_type, b_name, config_map, selected_b_alias, include_zoo=False
+        )
+        has_zoo = False
+        try:
+            _zc = _build_client_from_binding_alias(b_type, selected_b_alias, b_name, {})
+            _obj = getattr(_zc, b_type) if _zc else None
+            has_zoo = bool(_obj and (hasattr(_obj, "get_zoo") or hasattr(_obj, "download_from_zoo")))
+        except Exception:
+            has_zoo = False
+
+        MANUAL_OPTION = "✍️ Enter model name manually"
+        INSTALL_OPTION = "📥 Install a model from the zoo"
+
+        while True:
+            choices = list(available_models)
+            if has_zoo:
+                choices.append(INSTALL_OPTION)
+            choices.append(MANUAL_OPTION)
             selected_model = _safe_select(f"Select {b_type.upper()} Model for '{alias}':", choices)
             if not selected_model:
                 ASCIIColors.yellow(f"\n  ⚠️ Model selection cancelled for profile '{alias}'.")
                 return
-            if selected_model == "✍️ Enter model name manually":
+            if selected_model == INSTALL_OPTION:
+                _install_from_zoo_flow(b_type, selected_b_alias, b_name, config_map)
+                # Re-fetch installed models after the install attempt.
+                available_models = _fetch_available_models(
+                    b_type, b_name, config_map, selected_b_alias, include_zoo=False
+                )
+                continue
+            if selected_model == MANUAL_OPTION:
                 m_name = _safe_input_or_back("Enter model name manually", "")
                 if m_name is None:
                     return
                 if m_name:
                     temp_profile["MODEL_NAME"] = m_name
-            else:
-                temp_profile["MODEL_NAME"] = selected_model
-        else:
-            m_name = _safe_input_or_back("Enter model name manually", "")
-            if m_name is None:
-                return
-            if m_name:
-                temp_profile["MODEL_NAME"] = m_name
+                break
+            temp_profile["MODEL_NAME"] = selected_model
+            break
 
     existing_profiles = _get_configured_aliases(b_type, config_map, "PROFILES")
     is_first = len(existing_profiles) == 0 or (len(existing_profiles) == 1 and existing_profiles[0].upper() == alias.upper())
@@ -3300,19 +3551,20 @@ def _autogenerate_profiles_for_binding(
 
         config_map[prefix + "BINDING_ALIAS"] = _sanitize_alias(binding_alias)
         config_map[prefix + "MODEL_NAME"] = model_name
-        config_map[prefix + "VISION_ENABLED"] = "true" if caps["vision_enabled"] else "false"
-        config_map[prefix + "VIDEO_ENABLED"] = "true" if caps["video_enabled"] else "false"
-        config_map[prefix + "THINKING_ENABLED"] = "true" if caps["thinking_enabled"] else "false"
-        config_map[prefix + "TOOL_CALLING_ENABLED"] = "true" if caps["tool_calling_enabled"] else "false"
-        config_map[prefix + "IMAGE_TOKEN_COST"] = str(int(caps["image_token_cost"]))
-        efforts = caps.get("supported_reasoning_efforts") or ["low", "medium", "high"]
-        config_map[prefix + "SUPPORTED_REASONING_EFFORTS"] = ", ".join(efforts)
-        if caps.get("default_reasoning_effort"):
-            config_map[prefix + "DEFAULT_REASONING_EFFORT"] = str(caps["default_reasoning_effort"]).lower()
-        if caps.get("forced_context_size"):
-            config_map[prefix + "FORCED_CONTEXT_SIZE"] = str(int(caps["forced_context_size"]))
+        # LLM-only capability keys; skipped for TTS/STT/TTI/... profiles.
+        if b_type == "llm":
+            config_map[prefix + "VISION_ENABLED"] = "true" if caps["vision_enabled"] else "false"
+            config_map[prefix + "VIDEO_ENABLED"] = "true" if caps["video_enabled"] else "false"
+            config_map[prefix + "THINKING_ENABLED"] = "true" if caps["thinking_enabled"] else "false"
+            config_map[prefix + "TOOL_CALLING_ENABLED"] = "true" if caps["tool_calling_enabled"] else "false"
+            config_map[prefix + "IMAGE_TOKEN_COST"] = str(int(caps["image_token_cost"]))
+            efforts = caps.get("supported_reasoning_efforts") or ["low", "medium", "high"]
+            config_map[prefix + "SUPPORTED_REASONING_EFFORTS"] = ", ".join(efforts)
+            if caps.get("default_reasoning_effort"):
+                config_map[prefix + "DEFAULT_REASONING_EFFORT"] = str(caps["default_reasoning_effort"]).lower()
+            if caps.get("forced_context_size"):
+                config_map[prefix + "FORCED_CONTEXT_SIZE"] = str(int(caps["forced_context_size"]))
         config_map[prefix + "IS_DEFAULT"] = "false"
-
         created_aliases.append(alias)
 
     if promote_first and created_aliases:
@@ -3509,24 +3761,26 @@ def _reapply_inference_to_existing_profiles(
         # a snapshot before vs after the _maybe_update calls.
         snapshot = {k: v for k, v in config_map.items() if k.startswith(p_prefix)}
 
-        # Vision / video / thinking / tool_calling
-        _maybe_update("VISION_ENABLED", "true" if caps["vision_enabled"] else "false", "false")
-        _maybe_update("VIDEO_ENABLED", "true" if caps["video_enabled"] else "false", "false")
-        _maybe_update("THINKING_ENABLED", "true" if caps["thinking_enabled"] else "false", "false")
-        _maybe_update("TOOL_CALLING_ENABLED", "true" if caps["tool_calling_enabled"] else "false", "false")
-        _maybe_update("IMAGE_TOKEN_COST", str(int(caps["image_token_cost"])), "256")
-        if caps.get("forced_context_size"):
-            _maybe_update(
-                "FORCED_CONTEXT_SIZE",
-                str(int(caps["forced_context_size"])),
-                None,
-            )
-        if "ctx_size" in schema_names and caps.get("forced_context_size"):
-            _maybe_update(
-                "CTX_SIZE",
-                str(int(caps["forced_context_size"])),
-                None,
-            )
+        # LLM-only capability keys (skipped for TTS/STT/TTI/... profiles).
+        if b_type == "llm":
+            _maybe_update("VISION_ENABLED", "true" if caps["vision_enabled"] else "false", "false")
+            _maybe_update("VIDEO_ENABLED", "true" if caps["video_enabled"] else "false", "false")
+            _maybe_update("THINKING_ENABLED", "true" if caps["thinking_enabled"] else "false", "false")
+            _maybe_update("TOOL_CALLING_ENABLED", "true" if caps["tool_calling_enabled"] else "false", "false")
+            _maybe_update("IMAGE_TOKEN_COST", str(int(caps["image_token_cost"])), "256")
+        if b_type == "llm":
+            if caps.get("forced_context_size"):
+                _maybe_update(
+                    "FORCED_CONTEXT_SIZE",
+                    str(int(caps["forced_context_size"])),
+                    None,
+                )
+            if "ctx_size" in schema_names and caps.get("forced_context_size"):
+                _maybe_update(
+                    "CTX_SIZE",
+                    str(int(caps["forced_context_size"])),
+                    None,
+                )
 
         post_snapshot = {k: v for k, v in config_map.items() if k.startswith(p_prefix)}
         if post_snapshot != snapshot:

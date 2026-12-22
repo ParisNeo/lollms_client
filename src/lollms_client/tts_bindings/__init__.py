@@ -6,6 +6,7 @@ Hosts concrete TTS binding implementations. Each sub-package exposes a
 by name (e.g. `"xtts"`, `"piper_tts"`, `"bark"`, `"vllm_omni"`).
 
 Available bindings:
+    - audio_cpp     : audio.cpp native C++ TTS (prebuilt audiocpp_cli, one process per generation).
     - bark          : Suno Bark generative TTS (shared daemon).
     - canvas_tts    : Browser-native Canvas + TTS orchestration.
     - FishSpeech    : Fish Speech (OpenAudio S1) TTS.

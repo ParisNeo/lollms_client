@@ -1,0 +1,130 @@
+
+# audio.cpp STT (ASR) — Model Zoo
+#
+# Curated catalogue of audio.cpp-native GGUF ASR packages from
+# https://huggingface.co/audio-cpp/audio.cpp-gguf
+#
+# Fields per model:
+#   id / name / family / task / repo / file / size_mb / quant
+#   description / languages / license / tags
+#   streaming / diarization / timestamps : capability flags
+models:
+  qwen3_asr:
+    id: qwen3_asr
+    name: Qwen3-ASR 0.6B
+    family: qwen3_asr
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Qwen3-ASR-0.6B-GGUF/qwen3-asr-0.6b-q8_0.gguf
+    size_mb: 640
+    quant: Q8_0
+    description: Default offline multilingual transcriber (0.6B, Q8_0).
+    languages: [en, zh, fr, de, es, ja, ko]
+    timestamps: true
+    license: Apache-2.0
+    tags: [multilingual, default, offline]
+
+  qwen3_asr_1_7b:
+    id: qwen3_asr_1_7b
+    name: Qwen3-ASR 1.7B
+    family: qwen3_asr
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Qwen3-ASR-1.7B-GGUF/qwen3-asr-1.7b-q8_0.gguf
+    size_mb: 1800
+    quant: Q8_0
+    description: Larger Qwen3-ASR 1.7B build for the highest multilingual accuracy.
+    languages: [en, zh, fr, de, es, ja, ko]
+    timestamps: true
+    license: Apache-2.0
+    tags: [multilingual, quality, large]
+
+  parakeet_tdt:
+    id: parakeet_tdt
+    name: Parakeet-TDT 0.6B v3
+    family: parakeet_tdt
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-q8_0.gguf
+    size_mb: 620
+    quant: Q8_0
+    description: Fast English ASR with word-level timestamps (NVIDIA Parakeet-TDT).
+    languages: [en]
+    timestamps: true
+    license: CC-BY-4.0
+    tags: [fast, english, timestamps]
+
+  nemotron_asr:
+    id: nemotron_asr
+    name: Nemotron-3.5-ASR Streaming 0.6B
+    family: nemotron_asr
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Nemotron-3.5-ASR-Streaming-0.6B-GGUF/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf
+    size_mb: 640
+    quant: Q8_0
+    description: Streaming 0.6B checkpoint optimised for low-latency live recognition.
+    languages: [en]
+    streaming: true
+    license: Apache-2.0
+    tags: [streaming, low-latency, english]
+
+  voxtral_realtime:
+    id: voxtral_realtime
+    name: Voxtral-Mini-4B-Realtime
+    family: voxtral_realtime
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Voxtral-Mini-4B-Realtime-2602-GGUF/voxtral-mini-4b-realtime-2602-bf16.gguf
+    size_mb: 9000
+    quant: BF16
+    description: Real-time multilingual streaming ASR (Voxtral Mini 4B).
+    languages: [en, fr, de, es, it, pt]
+    streaming: true
+    license: Apache-2.0
+    tags: [streaming, multilingual, large]
+
+  vibevoice_asr:
+    id: vibevoice_asr
+    name: VibeVoice-ASR
+    family: vibevoice_asr
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: VibeVoice-ASR-GGUF/vibevoice-asr-q8_0.gguf
+    size_mb: 1500
+    quant: Q8_0
+    description: ASR with built-in speaker diarization (speaker turns).
+    languages: [en, zh]
+    diarization: true
+    timestamps: true
+    license: MIT
+    tags: [diarization, multilingual]
+
+  canary_flash:
+    id: canary_flash
+    name: Canary-180M-Flash
+    family: canary
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Canary-180M-Flash-GGUF/canary-180m-flash-q8_0.gguf
+    size_mb: 200
+    quant: Q8_0
+    description: Compact fast English/European ASR flash model.
+    languages: [en, de, es, fr]
+    license: CC-BY-4.0
+    tags: [fast, small, english]
+
+  moonshine_streaming:
+    id: moonshine_streaming
+    name: Moonshine Streaming Small
+    family: moonshine
+    task: asr
+    repo: audio-cpp/audio.cpp-gguf
+    file: Moonshine-Streaming-GGUF/moonshine-streaming-small-q8_0.gguf
+    size_mb: 100
+    quant: Q8_0
+    description: Ultra-small streaming English ASR (Moonshine).
+    languages: [en]
+    streaming: true
+    license: MIT
+    tags: [streaming, tiny, english]

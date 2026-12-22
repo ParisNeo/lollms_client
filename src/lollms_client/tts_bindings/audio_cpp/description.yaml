@@ -1,0 +1,586 @@
+
+title: 'audio.cpp TTS'
+author: 'ParisNeo'
+version: 1.0.0
+binding_name: 'audio_cpp'
+
+description: |
+  Local text-to-speech via audio.cpp (audiocpp_cli) — a pure C++ ggml inference
+  engine that runs GGUF audio models with zero Python ML dependencies.
+
+  This binding drives the prebuilt audiocpp_cli binary one process per generation,
+  so no VRAM/RAM is held between calls and models can be swapped dynamically even
+  on low-end hardware. Cooperative resource management is enforced through a
+  per-host file lock plus participation in the process-wide ResourceManager
+  contract (priority/footprint/release).
+
+  Models live in the audio-cpp/audio.cpp-gguf Hugging Face repository (Kokoro,
+  Supertonic, PocketTTS, Piper, Qwen3-TTS, ...). Each GGUF embeds its own
+  model spec, so a single --model file is enough to run.
+
+  Install and maintenance are exposed as commands (below) and via a CLI:
+
+      python -m lollms_client.tts_bindings.audio_cpp install-runtime
+      python -m lollms_client.tts_bindings.audio_cpp download kokoro_82m
+      python -m lollms_client.tts_bindings.audio_cpp check
+      python -m lollms_client.tts_bindings.audio_cpp synthesize --text "Hello"
+
+global_input_parameters:
+  - name: model_name
+    type: str
+    default: ""
+    description: "Default model: a zoo id (e.g. 'kokoro_82m'), a profile name, a filename, or an absolute .gguf path."
+  - name: backend
+    type: str
+    default: "auto"
+    description: "Execution backend. 'auto' picks the best for the host (best/cuda/hip/vulkan/metal/sycl/webgpu/cpu)."
+    options: ["auto", "best", "cpu", "cuda", "hip", "rocm", "vulkan", "metal", "sycl", "webgpu"]
+  - name: device
+    type: int
+    default: null
+    description: "Device index to run on (0, 1, ...). Leave empty for the backend default."
+  - name: device_name
+    type: str
+    default: ""
+    description: "Pick a device by ggml name or unique description substring (e.g. 'CUDA0', 'RTX 3080'). Overrides 'device'."
+  - name: threads
+    type: int
+    default: null
+    description: "CPU worker threads (backend + OpenMP). Leave empty for audio.cpp's default (4)."
+  - name: audiocpp_cli_path
+    type: str
+    default: ""
+    description: "Use this audiocpp_cli binary instead of the auto-installed one."
+  - name: auto_install
+    type: bool
+    default: true
+    description: "Download the prebuilt audiocpp_cli on first use when it is missing."
+  - name: auto_download
+    type: bool
+    default: false
+    description: "Download a zoo model automatically on first synthesis if it is not on disk."
+  - name: hf_token
+    type: str
+    default: ""
+    description: "Optional Hugging Face token (for gated repositories)."
+    is_secret: true
+  - name: models_path
+    type: str
+    default: ""
+    description: "Where GGUF models are stored. Empty uses <lollms data>/tts_models/audio_cpp."
+  - name: root_path
+    type: str
+    default: ""
+    description: "Where the audiocpp_cli runtime is installed. Empty uses <lollms data>/audio_cpp."
+  - name: timeout_s
+    type: int
+    default: 600
+    description: "Kill a generation after this many seconds."
+
+model_input_parameters:
+  - name: model_name
+    type: str
+    default: ""
+    description: "Model identifier for this profile (zoo id, filename, or path)."
+  - name: family
+    type: str
+    default: ""
+    description: "audio.cpp family for this model (e.g. 'kokoro_tts', 'supertonic', 'qwen3_tts'). Inferred when empty."
+  - name: voice_id
+    type: str
+    default: ""
+    description: "Default voice preset for this model (e.g. 'af_heart', 'M1'). Leave empty for voice-cloning models."
+  - name: backend
+    type: str
+    default: "auto"
+    description: "Per-model execution backend (auto/best/cpu/cuda/hip/vulkan/metal/sycl/webgpu). Overrides the global backend — lets two profiles run on two different devices."
+    options: ["auto", "best", "cpu", "cuda", "hip", "rocm", "vulkan", "metal", "sycl", "webgpu"]
+  - name: device
+    type: int
+    default: null
+    description: "Per-model device index (0, 1, ...). e.g. profile A on GPU 0, profile B on GPU 1."
+  - name: device_name
+    type: str
+    default: ""
+    description: "Per-model device name/substring (e.g. 'CUDA0'). Overrides 'device'."
+  - name: threads
+    type: int
+    default: null
+    description: "Per-model CPU worker threads."
+  - name: cloning
+    type: bool
+    default: false
+    description: "True when this model supports voice cloning from a reference WAV (chatterbox, qwen3_tts_base). Used by the cloning app to filter eligible models."
+  - name: language
+    type: str
+    default: "en-us"
+    description: "Language code passed to --language."
+  - name: task
+    type: str
+    default: "tts"
+    description: "audio.cpp task (tts, vdes for voice design, clon for voice cloning)."
+    options: ["tts", "vdes", "clon"]
+  - name: reference_audio
+    type: str
+    default: ""
+    description: "Voice-cloning only: path to a reference WAV that defines the target voice."
+  - name: reference_text
+    type: str
+    default: ""
+    description: "Voice-cloning only: transcript of the reference clip (optional, some families use it)."
+
+generate_audio_parameters:
+  - name: text
+    type: str
+    description: "The text to synthesize."
+  - name: voice
+    type: str
+    description: "Optional voice id to override the profile default."
+  - name: instruct
+    type: str
+    default: ""
+    description: "Voice-design instruction (only for task=vdes)."
+  - name: reference_audio
+    type: str
+    default: ""
+    description: "Voice-cloning only: path to a reference WAV (or pass bytes). Supplying it switches the task to 'clon'."
+  - name: reference_text
+    type: str
+    default: ""
+    description: "Voice-cloning only: transcript of the reference clip (optional)."
+
+commands:
+  - name: check_installation
+    title: Check What Is Installed
+    description: "Reports whether audiocpp_cli, the Python deps and at least one model are present."
+    parameters: []
+    output:
+      - name: ready
+        type: bool
+      - name: cli
+        type: dict
+      - name: models
+        type: dict
+      - name: python_deps
+        type: dict
+      - name: missing
+        type: list
+
+  - name: install_runtime
+    title: Install / update audiocpp_cli
+    description: "Downloads a prebuilt audiocpp_cli for this host from the audio.cpp GitHub releases (falls back to a source build when no prebuilt exists)."
+    parameters:
+      - name: force
+        type: bool
+        description: "Reinstall even if the binary is already present."
+        mandatory: false
+        default: false
+      - name: accelerator
+        type: str
+        description: "cpu | cuda | vulkan | metal | auto"
+        mandatory: false
+        default: "auto"
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: path
+        type: str
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+
+  - name: install_espeak
+    title: Install eSpeak-ng (for Kokoro/Piper)
+    description: "Installs eSpeak-ng via pipmaster (espeakng-loader wheel) — no build tools required."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: library
+        type: str
+      - name: data
+        type: str
+
+  - name: list_devices
+    title: List Available Devices
+    description: "Runs audiocpp_cli --list-devices to show the detected hardware backends and their indices/names."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: devices
+        type: str
+      - name: items
+        type: list
+        description: "Parsed {name, backend, index, memory_mb} device entries."
+
+  - name: set_device
+    title: Set Device / GPU Placement
+    description: "Choose the execution placement: backend (cpu/cuda/hip/vulkan/metal/sycl/webgpu/best), device index, device name (e.g. CUDA0), and CPU threads."
+    parameters:
+      - name: backend
+        type: str
+        description: "best | cpu | cuda | hip | vulkan | metal | sycl | webgpu"
+        mandatory: false
+        options: ["best", "cpu", "cuda", "hip", "vulkan", "metal", "sycl", "webgpu"]
+      - name: device
+        type: int
+        description: "Device index (0, 1, ...)."
+        mandatory: false
+      - name: device_name
+        type: str
+        description: "Pick by ggml device name or unique description substring (e.g. CUDA0, RTX 3080)."
+        mandatory: false
+      - name: threads
+        type: int
+        description: "CPU worker threads."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: backend
+        type: str
+      - name: device
+        type: int
+      - name: device_name
+        type: str
+      - name: threads
+        type: int
+
+  - name: download_model
+    title: Download a Model from the Zoo
+    description: "Downloads a model by zoo id (e.g. 'kokoro_82m'), profile name, or HF 'owner/repo[::filename]'."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Zoo id, profile name, or HF repo."
+        mandatory: true
+      - name: force
+        type: bool
+        description: "Re-download even if already on disk."
+        mandatory: false
+        default: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: path
+        type: str
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: Kokoro 82M (fast, CPU-friendly)
+        description: "190 MB Q8_0 Kokoro model; great starting point."
+        size: "~190 MB"
+        parameters:
+          model_name: kokoro_82m
+      - name: PocketTTS English (ultra-light)
+        description: "128 MB Q8_0 Kyutai PocketTTS for low-hardware hosts."
+        size: "~128 MB"
+        parameters:
+          model_name: pocket_tts
+      - name: Supertonic 3 (multilingual)
+        description: "256 MB F16 multilingual TTS."
+        size: "~256 MB"
+        parameters:
+          model_name: supertonic_3
+      - name: Piper TTS (tiny VITS)
+        description: "63 MB MIT VITS-based TTS."
+        size: "~63 MB"
+        parameters:
+          model_name: piper_tts
+      - name: Qwen3-TTS 1.7B Base (quality / cloning)
+        description: "2.7 GB Q8_0 high-quality model with zero-shot cloning."
+        size: "~2.7 GB"
+        parameters:
+          model_name: qwen3_tts_base
+
+  - name: clone_voice_to_file
+    title: Clone a Voice (Reference Clip)
+    description: "Voice cloning: synthesises text in the voice captured from a reference WAV. Pick a cloning-capable model (Qwen3-TTS Base, Chatterbox)."
+    parameters:
+      - name: text
+        type: str
+        description: "Text to say in the cloned voice."
+        mandatory: true
+      - name: reference_audio
+        type: str
+        description: "Path to the reference WAV (or pass bytes in code)."
+        mandatory: true
+      - name: reference_text
+        type: str
+        description: "Optional transcript of the reference clip."
+        mandatory: false
+      - name: model_name
+        type: str
+        description: "Cloning-capable model id (e.g. 'qwen3_tts_base' or 'chatterbox')."
+        mandatory: false
+      - name: language
+        type: str
+        description: "Language code."
+        mandatory: false
+        default: "en-us"
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: install_zoo_model
+    title: Install a Model from the Zoo
+    description: "Downloads a curated audio.cpp TTS model from the zoo (same as download_model; pick from templates)."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Zoo id (e.g. 'kokoro_82m')."
+        mandatory: true
+      - name: force
+        type: bool
+        description: "Re-download even if already on disk."
+        mandatory: false
+        default: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: path
+        type: str
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: Kokoro 82M (fast, CPU-friendly)
+        description: "190 MB Q8_0 Kokoro model with built-in voices."
+        size: "~190 MB"
+        parameters: {model_name: kokoro_82m}
+      - name: PocketTTS (English, ultra-light)
+        description: "128 MB Q8_0 Kyutai PocketTTS."
+        size: "~128 MB"
+        parameters: {model_name: pocket_tts}
+      - name: Supertonic 3 (multilingual)
+        description: "256 MB F16 multilingual TTS."
+        size: "~256 MB"
+        parameters: {model_name: supertonic_3}
+      - name: Piper TTS (tiny VITS)
+        description: "63 MB MIT VITS-based TTS."
+        size: "~63 MB"
+        parameters: {model_name: piper_tts}
+      - name: Qwen3-TTS 1.7B Base (cloning)
+        description: "2.7 GB Q8_0 high-quality / cloning model."
+        size: "~2.7 GB"
+        parameters: {model_name: qwen3_tts_base}
+      - name: Qwen3-TTS 1.7B VoiceDesign
+        description: "2.8 GB voice-design model."
+        size: "~2.8 GB"
+        parameters: {model_name: qwen3_tts_voicedesign}
+
+  - name: install_model
+    title: Install a Model
+    description: "Base-class alias for download_model."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Zoo id, profile name, or HF repo."
+        mandatory: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: register_model
+    title: Register a Model Profile
+    description: "Records a downloaded GGUF as a reusable profile with its family and default voice."
+    parameters:
+      - name: name
+        type: str
+        description: "Profile name."
+        mandatory: true
+      - name: model_path
+        type: str
+        description: "Path to the .gguf file."
+        mandatory: true
+      - name: family
+        type: str
+        description: "audio.cpp family (e.g. kokoro_tts)."
+        mandatory: true
+      - name: task
+        type: str
+        description: "tts | vdes | clon"
+        mandatory: false
+        default: "tts"
+      - name: voice
+        type: str
+        description: "Default voice id."
+        mandatory: false
+      - name: language
+        type: str
+        description: "Language code."
+        mandatory: false
+        default: "en-us"
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: get_zoo
+    title: List Downloadable Models (Zoo)
+    description: "Returns the curated TTS model catalogue with sizes and links."
+    parameters: []
+    output:
+      - name: zoo
+        type: list
+
+  - name: download_from_zoo
+    title: Download a Zoo Entry
+    description: "Downloads a model from the curated zoo. Pick one from the list (a template) — or type a zoo id / index."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Zoo id or name (e.g. 'kokoro_82m'). Use the template list to choose instead of typing."
+        mandatory: false
+      - name: index
+        type: int
+        description: "Optional zero-based index into get_zoo() (used only when model_name is empty)."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+    callback:
+      - name: stage
+        type: str
+      - name: message
+        type: str
+      - name: completed
+        type: int
+      - name: total
+        type: int
+    templates:
+      - name: Kokoro 82M (fast, CPU-friendly)
+        description: "190 MB Q8_0 Kokoro model with built-in voices; great starting point."
+        size: "~190 MB"
+        parameters:
+          model_name: kokoro_82m
+      - name: PocketTTS (English, ultra-light)
+        description: "128 MB Q8_0 Kyutai PocketTTS for low-hardware hosts."
+        size: "~128 MB"
+        parameters:
+          model_name: pocket_tts
+      - name: PocketTTS (French)
+        description: "128 MB French PocketTTS package."
+        size: "~128 MB"
+        parameters:
+          model_name: pocket_tts_fr
+      - name: PocketTTS Small (18M, tiniest)
+        description: "75 MB F32 ultra-tiny variant for constrained hardware."
+        size: "~75 MB"
+        parameters:
+          model_name: pocket_tts_small
+      - name: Supertonic 3 (multilingual)
+        description: "256 MB F16 multilingual TTS."
+        size: "~256 MB"
+        parameters:
+          model_name: supertonic_3
+      - name: Piper TTS (tiny VITS, MIT)
+        description: "63 MB MIT VITS-based TTS."
+        size: "~63 MB"
+        parameters:
+          model_name: piper_tts
+      - name: MOSS-TTS Nano 100M
+        description: "120 MB compact 100M TTS (Apache-2.0)."
+        size: "~120 MB"
+        parameters:
+          model_name: moss_tts_nano
+      - name: Qwen3-TTS 1.7B Base (cloning)
+        description: "2.7 GB Q8_0 high-quality model with zero-shot voice cloning."
+        size: "~2.7 GB"
+        parameters:
+          model_name: qwen3_tts_base
+      - name: Qwen3-TTS 1.7B VoiceDesign
+        description: "2.8 GB voice-design model (task=vdes)."
+        size: "~2.8 GB"
+        parameters:
+          model_name: qwen3_tts_voicedesign
+      - name: Chatterbox (voice cloning, MIT)
+        description: "1.5 GB MIT English voice-cloning model."
+        size: "~1.5 GB"
+        parameters:
+          model_name: chatterbox
+
+  - name: setup
+    title: One-Shot Setup (runtime + model)
+    description: "Installs the audiocpp_cli runtime and then downloads the chosen model."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Zoo id to download. Empty defaults to the first zoo entry."
+        mandatory: false
+        default: ""
+      - name: accelerator
+        type: str
+        description: "cpu | cuda | vulkan | metal | auto"
+        mandatory: false
+        default: "auto"
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: steps
+        type: dict
+      - name: ready
+        type: dict
+
+  - name: set_voice
+    title: Set Default Voice
+    description: "Sets the default voice id used when none is passed per synthesis call."
+    parameters:
+      - name: voice
+        type: str
+        description: "Voice id (e.g. 'af_heart')."
+        mandatory: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+  - name: unload_model
+    title: Unload / Terminate Generation
+    description: "Terminates an in-flight generation process to free resources."
+    parameters:
+      - name: model_name
+        type: str
+        description: "Optional model name (ignored; terminates the active process)."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
