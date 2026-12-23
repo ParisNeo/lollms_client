@@ -213,30 +213,74 @@ class AudioCppTTSBinding(LollmsTTSBinding):
             return {"status": False, "message": str(exc), "items": []}
 
     def set_device(self, backend: Optional[str] = None, device: Optional[int] = None,
-                   device_name: Optional[str] = None, threads: Optional[int] = None) -> dict:
+                   device_name: Optional[str] = None, threads: Optional[int] = None,
+                   profile: Optional[Dict[str, Any]] = None) -> dict:
         """Sets the execution placement (backend + device/device-name + threads).
+
+        Works as a binding command (no ``profile`` → updates the binding-wide
+        placement) or a *profile command* (``profile`` supplied → the placement
+        is returned as the profile's new values so the UI can persist it into
+        that profile's ``backend``/``device``/``device_name``/``threads``).
 
         Example: ``set_device(backend="cuda", device_name="CUDA0")`` pins the
         model to the first CUDA GPU; ``set_device(backend="cpu", threads=8)``
         runs on CPU with 8 worker threads.
         """
-        if backend is not None:
-            self.backend = presets.normalize_backend(backend)
-        if device is not None:
-            self.device = device
-        if device_name is not None:
-            self.device_name = device_name
-        if threads is not None:
-            self.threads = threads
-        return {
+        resolved_backend = (
+            presets.normalize_backend(backend) if backend is not None else self.backend
+        )
+        resolved_device = device if device is not None else self.device
+        resolved_device_name = device_name if device_name is not None else self.device_name
+        resolved_threads = threads if threads is not None else self.threads
+
+        # Binding-wide state only updated when acting at binding scope.
+        if profile is None:
+            if backend is not None:
+                self.backend = resolved_backend
+            if device is not None:
+                self.device = device
+            if device_name is not None:
+                self.device_name = device_name
+            if threads is not None:
+                self.threads = threads
+            resolved_backend = self.backend
+            resolved_device = self.device
+            resolved_device_name = self.device_name
+            resolved_threads = self.threads
+
+        message = (
+            f"placement: backend={resolved_backend} device={resolved_device} "
+            f"device_name={resolved_device_name} threads={resolved_threads}"
+        )
+        result: Dict[str, Any] = {
             "status": True,
-            "message": f"placement: backend={self.backend} device={self.device} "
-                       f"device_name={self.device_name} threads={self.threads}",
-            "backend": self.backend,
-            "device": self.device,
-            "device_name": self.device_name,
-            "threads": self.threads,
+            "message": message,
+            "backend": resolved_backend,
+            "device": resolved_device,
+            "device_name": resolved_device_name,
+            "threads": resolved_threads,
         }
+        if isinstance(profile, dict):
+            alias = profile.get("alias")
+            result["profile"] = alias
+            result["outputs"] = [
+                {"type": "text", "text": message},
+                {
+                    "type": "action",
+                    "action": "set_profile_params",
+                    "label": "Apply placement to this profile",
+                    "args": {
+                        "profile": alias,
+                        "params": {
+                            "backend": resolved_backend,
+                            "device": resolved_device,
+                            "device_name": resolved_device_name,
+                            "threads": resolved_threads,
+                        },
+                    },
+                },
+            ]
+        return result
 
     # ── Model resolution ─────────────────────────────────────────────────────
 
@@ -510,13 +554,15 @@ class AudioCppTTSBinding(LollmsTTSBinding):
             env=env,
         )
 
-    def resource_port(self) -> Optional[int]:
-        """Stable loopback port of the shared audio.cpp TTS daemon."""
+    def get_process_pid(self) -> Optional[int]:
+        """OS PID of the shared ``audiocpp_server`` (TTS daemon), else None."""
         try:
-            return self._shared_server().port
+            return self._shared_server().pid
         except Exception:
             return None
 
+    def resource_port(self) -> int:
+        return self._shared_server().port
     def resource_unload_endpoint(self) -> Optional[str]:
         return "/v1/tasks/unload_all_models"
 
@@ -744,6 +790,40 @@ class AudioCppTTSBinding(LollmsTTSBinding):
             # A reference clip was supplied on an otherwise-tts model → clone.
             task = "clon"
         voice = voice or (meta.get("voice") if meta else None) or self.voice_id
+
+        # Preferred path: the shared audio.cpp daemon (one persistent process
+        # per model, attachable by other lollms-code instances). Only for
+        # plain TTS requests — cloning and extra speech knobs keep the CLI.
+        _plain_tts = (
+            bool(self.config.get("use_shared_server", True))
+            and not is_cloning and not raw_ref_audio and not reference_text
+            and not instruct
+            and kwargs.get("speed") in (None, "")
+            and kwargs.get("seed") in (None, "")
+            and kwargs.get("duration_seconds") in (None, "")
+            and not extra_args
+            and str(task).lower() in ("tts", "")
+        )
+        if _plain_tts:
+            try:
+                _srv = self._shared_server()
+                if _srv.exe is not None:
+                    _srv.ensure()
+                    _data = _srv.speech(text, voice=voice)
+                    if _data:
+                        self.last_model_info = {
+                            "model": (meta.get("id") if meta else model_path.stem),
+                            "family": family, "task": task, "voice": voice,
+                            "backend": self.backend, "device": _srv.device,
+                            "via": "shared_server",
+                        }
+                        try:
+                            get_resource_manager().mark_used("audio_cpp")
+                        except Exception:
+                            pass
+                        return _data
+            except Exception as _shared_exc:
+                self._log(f"shared TTS daemon unavailable, using CLI: {_shared_exc}")
 
         with tempfile.TemporaryDirectory(prefix="audiocpp_") as td:
             td_path = Path(td)
@@ -1119,10 +1199,114 @@ class AudioCppTTSBinding(LollmsTTSBinding):
             self._last_error = str(exc)
             return {"status": False, "message": str(exc)}
 
-    def set_voice(self, voice: str) -> dict:
-        """Sets the default voice id used when none is supplied per call."""
-        self.voice_id = voice
-        return {"status": True, "message": f"default voice set to '{voice}'"}
+    def list_voices_for_profile(self, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+        """Profile-aware ``options_from`` hook: the selectable voice ids for a profile.
+
+        Uses the profile's ``model_name`` (falling back to the active/first zoo
+        model) so a voice-cloning model returns its curated voices while a
+        fixed-voice-free model returns ``[]``.
+        """
+        model = None
+        if isinstance(profile, dict):
+            model = profile.get("model_name") or profile.get("model")
+        if not model:
+            model = self.model_name
+        return self.list_voices(model=model) if model else self.list_voices()
+
+    def current_voice(self, profile: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Profile-aware ``default_from`` hook: the profile's currently-selected voice."""
+        if isinstance(profile, dict):
+            return profile.get("voice_id") or profile.get("voice") or None
+        return getattr(self, "voice_id", None) or None
+
+    def set_voice(self, voice: str, profile: Optional[Dict[str, Any]] = None) -> dict:
+        """Select the voice id used for synthesis.
+
+        Binding scope (no ``profile``) updates ``self.voice_id``. Profile scope
+        (``profile`` supplied) returns a rich ``options`` output reflecting the
+        selection so a UI can refresh its dropdown and persist it to the profile.
+        """
+        if profile is None:
+            self.voice_id = voice
+            return {"status": True, "message": f"default voice set to '{voice}'"}
+
+        alias = profile.get("alias")
+        voices: List[str] = []
+        try:
+            voices = self.list_voices_for_profile(profile)
+        except Exception:
+            voices = []
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "profile": alias,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+                {
+                    "type": "action",
+                    "action": "set_profile_param",
+                    "label": f"Set profile voice to '{voice}'",
+                    "args": {"profile": alias, "parameter": "voice_id", "value": voice},
+                },
+            ],
+        }
+
+    def clone_voice_for_profile(
+        self,
+        text: str,
+        reference_audio: str,
+        reference_text: Optional[str] = None,
+        profile: Optional[Dict[str, Any]] = None,
+    ) -> dict:
+        """Profile command: clone a voice from a reference clip for THIS profile.
+
+        Returns a rich ``audio`` output (the synthesised clip) plus an action so a
+        UI can persist the reference clip into the profile's ``reference_audio``.
+        """
+        try:
+            ref = Path(reference_audio)
+            if not ref.exists():
+                return {"status": False, "message": f"reference audio not found: {reference_audio}"}
+            model = None
+            language = None
+            if isinstance(profile, dict):
+                model = profile.get("model_name") or profile.get("model")
+                language = profile.get("language")
+            audio = self.clone_voice(
+                text,
+                reference_audio,
+                reference_text=reference_text,
+                model=model,
+                language=language,
+            )
+            out = self.models_path / "clone_output.wav"
+            out.write_bytes(audio)
+            alias = profile.get("alias") if isinstance(profile, dict) else None
+            message = f"cloned {len(audio)} bytes to {out}"
+            outputs: List[Dict[str, Any]] = [
+                {"type": "text", "text": message},
+                {"type": "audio", "path": str(out), "label": "Cloned voice sample"},
+            ]
+            if isinstance(profile, dict):
+                outputs.append({
+                    "type": "action",
+                    "action": "set_profile_param",
+                    "label": "Store reference clip in this profile",
+                    "args": {"profile": alias, "parameter": "reference_audio", "value": str(ref)},
+                })
+            return {"status": True, "message": message, "path": str(out), "outputs": outputs}
+        except Exception as exc:  # noqa: BLE001 - commands never raise
+            self._last_error = str(exc)
+            return {"status": False, "message": str(exc)}
 
     # ── Setup / diagnostics ──────────────────────────────────────────────────
 

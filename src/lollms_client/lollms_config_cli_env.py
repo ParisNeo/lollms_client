@@ -594,6 +594,17 @@ def _extract_bindings_from_env(prefix: str, env_data: Dict[str, str]) -> Dict[st
 
     return {a: b for a, b in bindings.items() if b.get("binding_name")}
 
+# Profile keys that are LLM-only: capabilities and launch knobs that make no
+# sense for a TTS / STT / TTI / TTV / TTM / connection profile. They MUST NOT
+# be written into (or edited on) non-LLM profiles — see
+# ``_purge_llm_keys_from_non_llm_profiles`` for the self-healing pass.
+_LLM_ONLY_PROFILE_KEYS = frozenset({
+    "VISION_ENABLED", "VIDEO_ENABLED", "IMAGE_TOKEN_COST",
+    "THINKING_ENABLED", "TOOL_CALLING_ENABLED",
+    "SUPPORTED_REASONING_EFFORTS", "DEFAULT_REASONING_EFFORT",
+    "FORCED_CONTEXT_SIZE",
+})
+
 _PROFILE_KNOWN_KEYS = (
     "BINDING_ALIAS", "BINDING_NAME", "MODEL_NAME", "IS_DEFAULT",
     "VISION_ENABLED", "VIDEO_ENABLED", "IMAGE_TOKEN_COST",
@@ -947,19 +958,19 @@ def _get_configured_command_aliases(binding_type: str, config_map: Dict[str, str
             aliases.add(remainder.lower())
     return sorted(aliases)
 
-def _get_binding_commands(b_name: str, b_type: str) -> List[Dict[str, Any]]:
-    """Returns the ``commands:`` declarations from a binding's description.yaml.
+def _get_binding_commands(b_name: str, b_type: str, scope: str = "all") -> List[Dict[str, Any]]:
+    """Returns the command declarations from a binding's description.yaml.
 
-    Command entries use the shape documented in DOC_USE/DOC_DEV:
-        commands:
-          - name: pull_model
-            title: Pull Model from Hugging Face
-            description: "…"
-            parameters: [...]
-            output: [...]
-          - name: bind_multimodal_model
-            ...
-    Returns ``[]`` when the binding declares no commands or the descriptor is
+    Reads BOTH ``commands:`` (binding scope) and ``profile_commands:`` (profile
+    scope) unless ``scope`` narrows it to ``"binding"`` or ``"profile"``. Each
+    returned entry is normalised through the shared
+    :mod:`lollms_client.lollms_command_schema` so the wizard, the GUI and
+    ``lollms_config_api`` all agree on the schema.
+
+    Every entry carries a ``scope`` field (``"binding"`` | ``"profile"``), a
+    normalised ``parameters`` list (rich parameter types + dynamic hooks) and
+    the ``interactive`` / ``co_commands`` / ``templates`` metadata. Returns
+    ``[]`` when the binding declares no commands or the descriptor is
     unavailable.
     """
     if not b_name:
@@ -968,60 +979,80 @@ def _get_binding_commands(b_name: str, b_type: str) -> List[Dict[str, Any]]:
         desc = _get_binding_description(b_name, b_type) or {}
     except Exception:
         return []
-    raw = desc.get("commands")
-    if not isinstance(raw, list):
-        return []
+    from lollms_client.lollms_command_schema import (
+        SCOPE_BINDING,
+        SCOPE_PROFILE,
+        normalize_command,
+    )
+
+    wanted = None
+    if scope in (SCOPE_BINDING, SCOPE_PROFILE):
+        wanted = scope
+
     commands: List[Dict[str, Any]] = []
     seen: set = set()
-    for entry in raw:
-        if not isinstance(entry, dict):
+    for block_key, block_scope in (("commands", SCOPE_BINDING),
+                                   ("profile_commands", SCOPE_PROFILE)):
+        if wanted and block_scope != wanted:
             continue
-        name = entry.get("name")
-        if not isinstance(name, str) or not name.strip():
+        raw = desc.get(block_key)
+        if not isinstance(raw, list):
             continue
-        key = name.strip().upper()
-        if key in seen:
-            continue
-        seen.add(key)
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            dedup = (block_scope, name.strip().upper())
+            if dedup in seen:
+                continue
+            seen.add(dedup)
 
-        raw_templates = entry.get("templates") or []
-        templates: List[Dict[str, Any]] = []
-        if isinstance(raw_templates, list):
-            for t in raw_templates:
-                if not isinstance(t, dict):
-                    continue
-                tname = t.get("name")
-                if not isinstance(tname, str) or not tname.strip():
-                    continue
-                raw_tparams = t.get("parameters") or {}
-                if isinstance(raw_tparams, list):
-                    # Tolerate list-of-{name,value} form for ergonomics.
-                    raw_tparams = {
-                        str(tp.get("name")): tp.get("value")
-                        for tp in raw_tparams
-                        if isinstance(tp, dict) and tp.get("name")
+            # Normalise the templates (tolerate list-of-{name,value} form and
+            # preserve optional size).
+            raw_templates = entry.get("templates") or []
+            templates: List[Dict[str, Any]] = []
+            if isinstance(raw_templates, list):
+                for t in raw_templates:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = t.get("name")
+                    if not isinstance(tname, str) or not tname.strip():
+                        continue
+                    raw_tparams = t.get("parameters") or {}
+                    if isinstance(raw_tparams, list):
+                        raw_tparams = {
+                            str(tp.get("name")): tp.get("value")
+                            for tp in raw_tparams
+                            if isinstance(tp, dict) and tp.get("name")
+                        }
+                    if not isinstance(raw_tparams, dict):
+                        raw_tparams = {}
+                    clean_params = {
+                        str(k).strip(): v
+                        for k, v in raw_tparams.items()
+                        if str(k).strip()
                     }
-                if not isinstance(raw_tparams, dict):
-                    raw_tparams = {}
-                clean_params = {
-                    str(k).strip(): v
-                    for k, v in raw_tparams.items()
-                    if str(k).strip()
-                }
-                templates.append({
-                    "name": tname.strip(),
-                    "description": str(t.get("description") or "").strip(),
-                    "parameters": clean_params,
-                })
+                    tmpl = {
+                        "name": tname.strip(),
+                        "description": str(t.get("description") or "").strip(),
+                        "parameters": clean_params,
+                    }
+                    if t.get("size"):
+                        tmpl["size"] = str(t.get("size")).strip()
+                    templates.append(tmpl)
 
-        commands.append({
-            "name": name.strip(),
-            "title": str(entry.get("title") or name).strip(),
-            "description": str(entry.get("description") or "").strip(),
-            "parameters": entry.get("parameters") or [],
-            "output": entry.get("output") or [],
-            "templates": templates,
-        })
+            # Forward extra declarations the shared normalizer understands.
+            entry_with_templates = dict(entry)
+            entry_with_templates["templates"] = templates
+            commands.append(
+                normalize_command(
+                    entry_with_templates,
+                    scope=block_scope,
+                    invocable=True,  # wizard assumes declared == implemented
+                )
+            )
     return commands
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1419,6 +1450,19 @@ def _prompt_param(name: str, desc: str, ptype: str, mandatory: bool, default: An
 
     if ptype == "bool":
         return _safe_confirm(f"Enable {name} (yes/no):", default if isinstance(default, bool) else False)
+    elif ptype in ("file", "path_file", "audio_file", "file_path"):
+        # File-path parameter (e.g. a reference audio clip for voice cloning).
+        # The CLI asks for a path; the GUI renders a file picker for the same type.
+        ASCIIColors.rich_print("[dim]Enter a file path (use ~ for your home directory).[/dim]")
+        ans = _safe_input_or_back(f"Enter {name}", str(default) if default is not None else "")
+        if ans is None:
+            return _BACK_SENTINEL
+        if not ans.strip() and mandatory:
+            ASCIIColors.red("  ⚠ Required. Please enter a file path.")
+            return _prompt_param(name, desc, ptype, mandatory, default)
+        if ans.strip():
+            ans = str(Path(ans.strip()).expanduser())
+        return ans
     elif ptype in ("int", "float"):
         ans = _safe_input_or_back(f"Enter {name}", str(default) if default is not None else "")
         if ans is None:
@@ -1655,7 +1699,7 @@ def _commands_menu(b_type: str, binding_alias: str, config_map: Dict[str, str]) 
         ASCIIColors.red(f"\n  ❌ Binding '{binding_alias}' has no BINDING_NAME.")
         return
 
-    declared = _get_binding_commands(binding_name, b_type)
+    declared = _get_binding_commands(binding_name, b_type, scope="binding")
     if not declared:
         ASCIIColors.warning(
             f"\n  ⚠️ Binding '{binding_name}' declares no commands in description.yaml."
@@ -1677,6 +1721,84 @@ def _commands_menu(b_type: str, binding_alias: str, config_map: Dict[str, str]) 
             b_type, binding_alias, binding_name, target, config_map
         )
 
+def _build_profile_dict(
+    b_type: str,
+    profile_alias: str,
+    config_map: Dict[str, str],
+) -> Dict[str, Any]:
+    """Builds the profile dict forwarded to profile commands.
+
+    Aggregates every ``<MOD>_PROFILES_<ALIAS>_*`` key (BINDING_ALIAS, MODEL_NAME,
+    per-profile knobs, …) into a lower-cased-key dict plus an ``alias`` entry.
+    This is the *whole profile* a dynamic hook receives so it knows which model
+    it is acting for.
+    """
+    raw = _get_profile_keys(b_type, profile_alias, config_map)
+    profile: Dict[str, Any] = {"alias": profile_alias}
+    for k, v in raw.items():
+        profile[str(k).lower()] = v
+    return profile
+
+
+def _profile_commands_menu(
+    b_type: str,
+    profile_alias: str,
+    config_map: Dict[str, str],
+) -> None:
+    """Interactive menu to run a binding's ``profile_commands`` for a profile.
+
+    Profile commands operate on a specific model profile (e.g. upload/clone a
+    voice, select a static voice from the model's catalogue, tune a
+    profile-specific parameter). The full profile is forwarded to each command
+    and to any dynamic parameter hooks it declares.
+    """
+    p_prefix = f"{b_type.upper()}_PROFILES_{_sanitize_alias(profile_alias).upper()}_"
+    binding_alias: Optional[str] = None
+    model_name: Optional[str] = None
+    for k, v in config_map.items():
+        ku = k.upper()
+        if ku == f"{p_prefix}BINDING_ALIAS":
+            binding_alias = v
+        elif ku == f"{p_prefix}MODEL_NAME":
+            model_name = v
+    if not binding_alias:
+        ASCIIColors.red(f"\n  ❌ Profile '{profile_alias}' has no BINDING_ALIAS.")
+        return
+
+    b_prefix = f"{b_type.upper()}_BINDINGS_{_sanitize_alias(binding_alias).upper()}_"
+    binding_name = None
+    for k, v in config_map.items():
+        if k.upper() == f"{b_prefix}BINDING_NAME":
+            binding_name = v
+            break
+    if not binding_name:
+        ASCIIColors.red(f"\n  ❌ Binding '{binding_alias}' has no BINDING_NAME.")
+        return
+
+    declared = _get_binding_commands(binding_name, b_type, scope="profile")
+    if not declared:
+        ASCIIColors.warning(
+            f"\n  ⚠️ Binding '{binding_name}' declares no profile_commands."
+        )
+        return
+
+    profile = _build_profile_dict(b_type, profile_alias, config_map)
+
+    while True:
+        ASCIIColors.rich_print("\n[bold cyan]── Profile Commands ──[/bold cyan]")
+        ASCIIColors.rich_print(
+            f"[dim]Profile: {profile_alias} (model '{model_name or '?'}') via "
+            f"'{binding_name}' — {len(declared)} profile command(s)[/dim]"
+        )
+        labels = [f"▶️ {c['name']} — {c['title']}" for c in declared]
+        picked = _safe_select(f"Run a profile command on '{profile_alias}':", labels)
+        if not picked:
+            return
+        target = declared[labels.index(picked)]
+        _execute_binding_command(
+            b_type, binding_alias, binding_name, target, config_map,
+            profile=profile,
+        )
 def _binding_config_from_alias(
     b_type: str,
     binding_alias: str,
@@ -1850,10 +1972,42 @@ def _choose_command_template(command: Dict[str, Any]) -> Optional[Dict[str, Any]
     return {}
 
 
+def _param_condition_met(cond: Any, values: Dict[str, Any]) -> bool:
+    """Evaluates a parameter's ``show_if`` condition against collected values.
+
+    ``cond`` is a mapping ``{param_name: expected}`` where ``expected`` is a
+    scalar or a list (match ANY). ALL keys must match (AND). Comparison is
+    string-normalised so ``True`` and ``"true"`` compare equal.
+    Returns True when ``cond`` is empty/not a mapping (no condition = shown).
+    """
+    if not isinstance(cond, dict) or not cond:
+        return True
+    for key, expected in cond.items():
+        actual = values.get(key)
+        actual_norm = str(actual).strip().lower() if isinstance(actual, bool) else str(actual).strip()
+        if isinstance(expected, (list, tuple, set)):
+            options = [
+                str(e).strip().lower() if isinstance(e, bool) else str(e).strip()
+                for e in expected
+            ]
+            if actual_norm not in options:
+                return False
+        else:
+            exp_norm = str(expected).strip().lower() if isinstance(expected, bool) else str(expected).strip()
+            if actual_norm != exp_norm:
+                return False
+    return True
+
+
 def _collect_command_params(
     command: Dict[str, Any],
     preset: Optional[Dict[str, Any]] = None,
     template_mode: bool = False,
+    b_type: Optional[str] = None,
+    binding_alias: Optional[str] = None,
+    binding_name: Optional[str] = None,
+    config_map: Optional[Dict[str, str]] = None,
+    profile: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Collects a command's parameter values.
 
@@ -1864,15 +2018,17 @@ def _collect_command_params(
     * **Template mode** (``template_mode=True``): a template was chosen and is
       treated as the complete parameter set. Values present in ``preset`` are
       used verbatim, non-mandatory parameters missing from the template are
-      silently defaulted (declared ``default`` when present, otherwise
-      omitted), and only missing **mandatory** parameters are prompted — so a
-      well-formed template runs end-to-end without a single prompt.
+      silently defaulted, and only missing **mandatory** parameters are
+      prompted.
 
     Args:
         command: The declared command descriptor.
         preset: Template-supplied values keyed by parameter name.
         template_mode: When True, apply the fast-path defaulting described
             above. Ignored when ``preset`` is empty.
+        profile: For a *profile* command, the full profile dict. Forwarded to
+            dynamic hooks (``options_from`` / ``default_from``) so they can
+            compute values for this specific model.
 
     Returns:
         The assembled kwargs dict, or ``None`` when the user backed out of a
@@ -1881,6 +2037,27 @@ def _collect_command_params(
     raw_params: Dict[str, Any] = {}
     preset = preset or {}
     effective_template_mode = template_mode and bool(preset)
+
+    # Lazily instantiate the binding once so every dynamic hook can reuse it.
+    _binding_obj = None
+    _binding_tried = False
+
+    def _get_binding():
+        nonlocal _binding_obj, _binding_tried
+        if _binding_tried:
+            return _binding_obj
+        _binding_tried = True
+        if b_type and binding_alias and binding_name and config_map is not None:
+            try:
+                _binding_obj = _build_client_from_binding_alias(
+                    b_type, binding_alias, binding_name, config_map
+                )
+            except Exception:
+                _binding_obj = None
+        return _binding_obj
+
+    from lollms_client.lollms_command_schema import resolve_options, resolve_default
+
     for p in command.get("parameters", []) or []:
         if not isinstance(p, dict):
             continue
@@ -1891,28 +2068,39 @@ def _collect_command_params(
         if pname in preset:
             raw_params[pname] = preset[pname]
             continue
+        # Conditional visibility: `show_if: {other_param: value|[...]}` hides
+        # this parameter unless the referenced value(s) match what was already
+        # collected. Evaluated against collected values.
+        if p.get("show_if") and not _param_condition_met(p.get("show_if"), raw_params):
+            continue
         mandatory = bool(p.get("mandatory", False))
 
         # Interactive commands: an OPTIONAL declared parameter that has no
         # default is intentionally deferred to the command itself, which will
-        # ask for it mid-run with a richer prompt (dynamic select list, etc.).
-        # Prompting for it here too would make the user answer twice.
-        if command.get("interactive") and not mandatory and p.get("default") is None:
+        # ask for it mid-run with a richer prompt.
+        if command.get("interactive") and not mandatory and p.get("default") is None and not p.get("default_from"):
             continue
 
+        # Resolve dynamic default/options (profile-aware) BEFORE the fast path so
+        # template mode can also benefit from a computed default.
+        binding_for_hooks = _get_binding()
+        default = resolve_default(binding_for_hooks, p, profile=profile)
+        options = resolve_options(binding_for_hooks, p, profile=profile)
+        if options and not isinstance(options, (list, tuple)):
+            options = [options]
+        options = list(options) if options else options
+
         # Fast path: a template was chosen, the parameter isn't in it, and it's
-        # optional ? do not prompt. Fall back to the declared default (if any)
-        # so the summary shows a concrete value instead of an empty one.
+        # optional ? do not prompt. Fall back to the declared default.
         if effective_template_mode and not mandatory:
-            default = p.get("default")
             if default is not None:
                 raw_params[pname] = default
             continue
-        default = p.get("default")
-        ptype = str(p.get("type") or "str").lower()
-        options = p.get("options")
 
-        if ptype == "bool":
+        ptype = str(p.get("type") or "str").lower()
+        # Rich string-valued types collapse to a plain text/select prompt on the
+        # CLI (the GUI renders dedicated widgets).
+        if ptype in ("bool", "bool"):
             default_bool = (
                 bool(default) if isinstance(default, bool)
                 else str(default).lower() in ("true", "1", "yes", "on")
@@ -1932,9 +2120,11 @@ def _collect_command_params(
                 return None
             raw_params[pname] = val
         else:
+            # select/voice -> show options; file/audio/dir/... -> free text path.
+            prompt_type = "str"
             default_str = "" if default is None else str(default)
             val = _prompt_param(
-                pname, p.get("description", ""), "str", mandatory, default_str, options
+                pname, p.get("description", ""), prompt_type, mandatory, default_str, options
             )
             if val is _BACK_SENTINEL:
                 return None
@@ -2165,8 +2355,13 @@ def _run_command_capture_output(
     cmd_name: str,
     raw_params: Dict[str, Any],
     config_map: Dict[str, str],
+    profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Instantiates the binding, runs the command, captures stdout/stderr.
+
+    When ``profile`` is provided (profile-scoped commands), it is injected into
+    the method as a ``profile`` kwarg when the method declares such a parameter
+    (or accepts ``**kwargs``).
 
     Returns a dict with:
       ``ok``            - True when the method returned truthy ``status``/``success``
@@ -2228,7 +2423,9 @@ def _run_command_capture_output(
         except (TypeError, ValueError):
             sig_params = {}
 
-        if "request_input" in sig_params:
+        if "request_input" in sig_params or any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        ):
             def _request_input(spec, timeout: float = 600.0):  # noqa: ARG001 (timeout unused on CLI)
                 # Prompts must reach the REAL console, not the captured buffer.
                 real_out = _sys.__stdout__
@@ -2240,6 +2437,14 @@ def _run_command_capture_output(
                 finally:
                     _sys.stdout, _sys.stderr = prev_out, prev_err
             call_kwargs["request_input"] = _request_input
+
+        # Profile-scoped command: inject the full profile when the method
+        # declares a ``profile`` parameter (or accepts **kwargs).
+        if profile is not None and (
+            "profile" in sig_params
+            or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        ):
+            call_kwargs["profile"] = profile
 
         # ``progress_hook`` (created above) is shared by both ``callback`` and
         # ``progress_callback`` because bindings name this hook differently.
@@ -2290,7 +2495,13 @@ def _render_command_outcome(
     cmd_name: str,
     outcome: Dict[str, Any],
 ) -> None:
-    """Displays the captured stdout/stderr and status for a finished command."""
+    """Displays the captured stdout/stderr, rich outputs and status.
+
+    In addition to the plain ``stdout``/``stderr`` streams, a command may
+    return a rich ``outputs`` envelope (audio clips, files, option lists,
+    tables, …). Those are rendered here in a legible, type-aware way so the
+    CLI surfaces the same information a GUI would.
+    """
     ASCIIColors.rich_print(
         "[yellow]  ─── end of output ────────────────────────────────────[/yellow]"
     )
@@ -2300,6 +2511,9 @@ def _render_command_outcome(
     if outcome["stderr"]:
         ASCIIColors.rich_print("[bold yellow]── Captured stderr ──[/bold yellow]")
         ASCIIColors.rich_print(outcome["stderr"])
+
+    # Rich structured outputs (type-aware rendering).
+    _render_rich_outputs(outcome.get("result"))
 
     duration = outcome.get("duration_sec") or 0.0
     if outcome["ok"]:
@@ -2314,14 +2528,309 @@ def _render_command_outcome(
             ASCIIColors.error(f"  {outcome['error']}")
 
 
+def _apply_command_actions(
+    result: Any,
+    b_type: str,
+    default_alias: Optional[str],
+    config_map: Dict[str, str],
+) -> None:
+    """Persists any ``action`` items a binding command returned into ``config_map``.
+
+    Binding/profile commands (e.g. audio_cpp ``set_voice``) return a rich
+    ``outputs`` envelope containing ``{"type": "action", "action":
+    "set_profile_param", "args": {"profile": alias, "parameter": "voice_id",
+    "value": voice}}``. The CLI previously *rendered* that action as JSON but
+    never wrote it to the config map, so a voice selected via a profile command
+    silently failed to persist and lollms-code fell back to the default voice.
+    This applies the supported actions so the selection actually saves.
+
+    Supported now: ``set_profile_param`` (single key) and ``set_profile_params``
+    (mapping of keys). Values are written as ``<MOD>_PROFILES_<ALIAS>_<KEY>``
+    (upper-cased), matching the flat env-map shape the extractor reads.
+    """
+    if not isinstance(result, dict):
+        return
+    try:
+        from lollms_client.lollms_command_schema import extract_rich_outputs
+    except Exception:
+        return
+
+    def _write(alias: Optional[str], parameter: Optional[str], value: Any) -> None:
+        if not parameter:
+            return
+        target_alias = (alias or default_alias or "").strip()
+        if not target_alias:
+            return
+        key = (
+            f"{b_type.upper()}_PROFILES_"
+            f"{_sanitize_alias(target_alias).upper()}_"
+            f"{str(parameter).strip().upper()}"
+        )
+        config_map[key] = _format_env_value(value)
+        ASCIIColors.green(
+            f"  ✓ Saved profile '{target_alias}' setting {str(parameter).strip()} = "
+            f"{str(value)[:60]}"
+        )
+
+    try:
+        outputs = extract_rich_outputs(result)
+    except Exception:
+        outputs = []
+    for item in outputs or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "action":
+            continue
+        action_name = str(item.get("action") or "").strip()
+        args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        if action_name == "set_profile_param":
+            _write(args.get("profile"), args.get("parameter"), args.get("value"))
+        elif action_name == "set_profile_params":
+            alias = args.get("profile")
+            params = args.get("parameters")
+            if isinstance(params, dict):
+                for p_name, p_val in params.items():
+                    _write(alias, p_name, p_val)
+
+
+def _render_rich_outputs(result: Any) -> None:
+    """Renders a command's rich ``outputs`` envelope legibly on the CLI.
+
+    Understands the cross-binding output-type vocabulary from
+    :mod:`lollms_client.lollms_command_schema` (audio, image, file, path, url,
+    options, table, markdown, json, …). Unknown/none shapes are skipped.
+    """
+    try:
+        from lollms_client.lollms_command_schema import extract_rich_outputs
+        outputs = extract_rich_outputs(result)
+    except Exception:
+        return
+    if not outputs:
+        return
+    ASCIIColors.rich_print("[bold magenta]── Outputs ──[/bold magenta]")
+    for item in outputs:
+        otype = item.get("type")
+        label = item.get("label") or item.get("name") or ""
+        if otype == "text":
+            ASCIIColors.rich_print(str(item.get("text") or ""))
+        elif otype == "markdown":
+            ASCIIColors.rich_print(str(item.get("markdown") or ""))
+        elif otype in ("file", "path"):
+            path = item.get("path") or item.get("src") or ""
+            ASCIIColors.info(f"  📄 {label or 'file'}: {path}")
+        elif otype == "audio":
+            src = item.get("src") or item.get("path") or item.get("data") or ""
+            dur = item.get("duration_s")
+            extra = f" ({dur}s)" if dur else ""
+            ASCIIColors.info(f"  🔊 {label or 'audio'}{extra}: {src}")
+        elif otype == "image":
+            src = item.get("src") or item.get("path") or ""
+            ASCIIColors.info(f"  🖼️ {label or 'image'}: {src}")
+        elif otype == "video":
+            src = item.get("src") or item.get("path") or ""
+            ASCIIColors.info(f"  🎬 {label or 'video'}: {src}")
+        elif otype in ("url", "link"):
+            u = item.get("url") or item.get("href") or ""
+            ASCIIColors.info(f"  🔗 {label or 'link'}: {u}")
+        elif otype == "options":
+            opts = item.get("options") or []
+            selected = item.get("selected")
+            name = item.get("name") or "options"
+            if not isinstance(opts, list):
+                opts = []
+            ASCIIColors.info(
+                f"  🔽 {label or name} ({len(opts)} option(s)"
+                + (f", selected={selected}" if selected is not None else "") + "):"
+            )
+            for o in opts[:40]:
+                if isinstance(o, dict):
+                    v = o.get("value", "")
+                    l = o.get("label")
+                    ASCIIColors.info(f"     • {v}" + (f" — {l}" if l else ""))
+                else:
+                    ASCIIColors.info(f"     • {o}")
+        elif otype == "table":
+            rows = item.get("rows") or []
+            cols = item.get("columns")
+            if rows and isinstance(rows, list):
+                ASCIIColors.info(f"  📊 {label or 'table'} ({len(rows)} row(s)):")
+                for r in rows[:40]:
+                    if isinstance(r, dict):
+                        ASCIIColors.info("     " + ", ".join(f"{k}={v}" for k, v in r.items()))
+                    else:
+                        ASCIIColors.info(f"     {r}")
+        elif otype == "progress":
+            pct = item.get("percent")
+            msg = item.get("message") or item.get("stage") or ""
+            ASCIIColors.info(f"  ⏳ {msg}" + (f" ({pct}%)" if pct is not None else ""))
+        elif otype in ("json", "action"):
+            try:
+                import json as _json
+                ASCIIColors.info(f"  {json.dumps(item, ensure_ascii=False, default=str)}")
+            except Exception:
+                ASCIIColors.info(f"  {item}")
+        else:
+            ASCIIColors.info(f"  {item}")
+
+
+def _format_co_command_payload(payload: Any) -> str:
+    """Renders a co_command's generated payload as display text.
+
+    Accepts a plain string (returned as-is) or any iterable (list/tuple/set)
+    which is rendered as a bulleted list — the natural shape for things like
+    the list of supported TTS voices.
+    """
+    if payload is None:
+        return ""
+    if isinstance(payload, str):
+        return payload.strip()
+    if isinstance(payload, (list, tuple, set)):
+        lines = []
+        for item in payload:
+            text = str(item).strip()
+            if text:
+                lines.append(f"  • {text}")
+        return "\n".join(lines)
+    return str(payload).strip()
+
+
+def _run_co_command(
+    co_cmd: Any,
+    b_type: str,
+    binding_alias: str,
+    binding_name: str,
+    config_map: Dict[str, str],
+    profile: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Resolves one co_command entry and returns the text it generates.
+
+    A command may NAME a binding method to call to build its display message
+    (e.g. ``co_command: list_voices``). Supported entry shapes:
+      * ``str``  -> the NAME of a binding method to call; its return value is
+        formatted as the message. If the instantiated binding exposes no such
+        method the string is shown verbatim instead (static text fallback).
+      * ``dict`` -> ``{"title": str, "method": str, "text"?: str, "args"?: dict}``.
+        When ``method`` is set, the declared binding is instantiated and that
+        method called (no args unless ``args`` is given); its return value is
+        formatted as display text. ``text`` is an optional static preamble.
+        ``title`` (default: the method name) labels the shown block.
+      * ``callable`` (in-code command specs) -> called with no args, its
+        return value is formatted as text.
+    Returns ``None`` when nothing could be produced.
+    """
+    if co_cmd is None:
+        return None
+    if isinstance(co_cmd, str):
+        method_name = co_cmd.strip()
+        if not method_name:
+            return None
+        try:
+            binding = _build_client_from_binding_alias(
+                b_type, binding_alias, binding_name, config_map
+            )
+            fn = getattr(binding, method_name, None)
+            if callable(fn):
+                from lollms_client.lollms_command_schema import invoke_profile_aware
+                formatted = _format_co_command_payload(invoke_profile_aware(fn, profile=profile))
+                if formatted:
+                    return formatted
+        except Exception as exc:  # noqa: BLE001 - display helpers must not crash
+            ASCIIColors.warning(f"  ⚠ co_command '{method_name}' failed: {exc}")
+        # Not a binding method (or it produced nothing): treat as static text.
+        return method_name
+    if callable(co_cmd):
+        try:
+            return _format_co_command_payload(co_cmd()) or None
+        except Exception as exc:  # noqa: BLE001 - display helpers must not crash
+            ASCIIColors.warning(f"  ⚠ co_command callable failed: {exc}")
+            return None
+    if isinstance(co_cmd, dict):
+        title = co_cmd.get("title") or co_cmd.get("method") or "Command helper"
+        parts: List[str] = []
+        if co_cmd.get("text"):
+            parts.append(str(co_cmd["text"]).strip())
+        method_name = co_cmd.get("method")
+        if method_name:
+            try:
+                binding = _build_client_from_binding_alias(
+                    b_type, binding_alias, binding_name, config_map
+                )
+                fn = getattr(binding, method_name, None)
+                if callable(fn):
+                    from lollms_client.lollms_command_schema import invoke_profile_aware
+                    args = co_cmd.get("args") or {}
+                    payload = invoke_profile_aware(fn, profile=profile, extra_kwargs=args if isinstance(args, dict) else None)
+                    formatted = _format_co_command_payload(payload)
+                    if formatted:
+                        parts.append(formatted)
+                else:
+                    parts.append(f"(binding has no method '{method_name}')")
+            except Exception as exc:  # noqa: BLE001
+                ASCIIColors.warning(
+                    f"  ⚠ co_command method '{method_name}' failed: {exc}"
+                )
+        if not parts:
+            return None
+        body = "\n".join(p for p in parts if p)
+        return f"[bold]{title}[/bold]\n{body}" if body else None
+    return None
+
+
+def _render_co_commands(
+    command: Dict[str, Any],
+    b_type: str,
+    binding_alias: str,
+    binding_name: str,
+    config_map: Dict[str, str],
+    profile: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Displays every co_command attached to ``command`` before execution.
+
+    A command may declare ``co_commands`` (a list) and/or ``co_command``
+    (a single entry). Each generates text — statically or dynamically by
+    calling a binding method (e.g. ``list_voices``) — so the user has live
+    context (supported options, current state, …) when picking parameters.
+    When ``profile`` is given the dynamic hook receives it, so a profile
+    command can render model-specific context.
+    """
+    entries: List[Any] = []
+    plural = command.get("co_commands")
+    if isinstance(plural, list):
+        entries.extend(plural)
+    elif plural:
+        entries.append(plural)
+    single = command.get("co_command")
+    if single:
+        entries.append(single)
+    for entry in entries:
+        text = _run_co_command(
+            entry, b_type, binding_alias, binding_name, config_map,
+            profile=profile,
+        )
+        if text:
+            try:
+                ASCIIColors.panel(
+                    text,
+                    title="[bold blue]📎 Context[/bold blue]",
+                    border_style="blue",
+                )
+            except Exception:
+                ASCIIColors.rich_print(text)
+
+
 def _execute_binding_command(
     b_type: str,
     binding_alias: str,
     binding_name: str,
     command: Dict[str, Any],
     config_map: Dict[str, str],
+    profile: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Interactive command lifecycle for a declared binding command.
+    """Interactive command lifecycle for a declared binding/profile command.
+
+    When ``profile`` is provided, the command is treated as profile-scoped: the
+    profile is forwarded to parameter hooks (``options_from``/``default_from``)
+    and injected into the command method when it accepts a ``profile`` kwarg.
 
     Loop:
       1. Prompt for parameters (fresh each iteration so "modify" can refine).
@@ -2341,6 +2850,20 @@ def _execute_binding_command(
         )
         if command.get("description"):
             ASCIIColors.rich_print(f"[dim]{command['description']}[/dim]")
+        if profile:
+            _profile_label = profile.get("alias") or profile.get("model_name") or "profile"
+            ASCIIColors.rich_print(f"[dim]Profile: {_profile_label}[/dim]")
+
+        # Optional co_commands: dynamically generated context (supported
+        # voices, available models, …) shown BEFORE parameters are collected
+        # so the user can make an informed choice.
+        try:
+            _render_co_commands(
+                command, b_type, binding_alias, binding_name, config_map,
+                profile=profile,
+            )
+        except Exception as _co_err:  # noqa: BLE001 - never block execution
+            ASCIIColors.warning(f"  ⚠ co_command rendering failed: {_co_err}")
 
         # Template picker runs on every iteration so "Modify parameters & re-run"
         # also lets the user switch templates or drop into fully-custom mode.
@@ -2363,7 +2886,14 @@ def _execute_binding_command(
                 )
 
         raw_params = _collect_command_params(
-            command, preset=preset, template_mode=template_mode
+            command,
+            preset=preset,
+            template_mode=template_mode,
+            b_type=b_type,
+            binding_alias=binding_alias,
+            binding_name=binding_name,
+            config_map=config_map,
+            profile=profile,
         )
         if raw_params is None:
             ASCIIColors.yellow("\n  ⚠️ Command execution cancelled.")
@@ -2378,9 +2908,19 @@ def _execute_binding_command(
             return
 
         outcome = _run_command_capture_output(
-            b_type, binding_alias, binding_name, cmd_name, raw_params, config_map
+            b_type, binding_alias, binding_name, cmd_name, raw_params, config_map,
+            profile=profile,
         )
         _render_command_outcome(cmd_name, outcome)
+        # Persist any profile-param actions the command returned (e.g. set_voice
+        # → set_profile_param) so the selection actually saves to the config map.
+        try:
+            _apply_command_actions(
+                outcome.get("result"), b_type,
+                (profile or {}).get("alias"), config_map,
+            )
+        except Exception as _act_err:  # noqa: BLE001 - never block the command flow
+            ASCIIColors.warning(f"  ⚠ Could not persist command action: {_act_err}")
 
         # Post-run decision — always shown, so the user is never dropped
         # silently back into the parent menu.
@@ -2411,6 +2951,9 @@ def _edit_keys_menu(b_type: str, category: str, alias: str, config_map: Dict[str
     # edit menu surfaces them even if the profile was created before the
     # binding started declaring them. Existing user values are preserved.
     if category.upper() == "PROFILES":
+        # Self-heal stale LLM-only keys that may have leaked into a non-LLM
+        # profile (historic round-trip bug) so the edit menu never offers them.
+        _purge_llm_keys_from_non_llm_profiles(config_map)
         profile_binding_alias = config_map.get(
             f"{b_type.upper()}_PROFILES_{alias.upper()}_BINDING_ALIAS"
         )
@@ -2507,8 +3050,15 @@ def _edit_keys_menu(b_type: str, category: str, alias: str, config_map: Dict[str
         menu.set_intro("Select a key to edit, add a custom key, or rename this instance.")
         label_str = "binding" if category.upper() == "BINDINGS" else "profile"
         menu.add_choice(f"🏷️ Rename this {label_str} instance : {alias}", value="__RENAME_ENTRY__")
+        # Hide LLM-only capability keys on non-LLM profiles: they have no
+        # meaning for TTS/STT/TTI/TTV/TTM and only confuse the operator.
+        _hide_llm_only = (
+            category.upper() == "PROFILES" and b_type.upper() != "LLM"
+        )
         for k, v in keys.items():
             if k != "BINDING_NAME": # we can't update the binding name
+                if _hide_llm_only and k.upper() in _LLM_ONLY_PROFILE_KEYS:
+                    continue
                 menu.add_choice(f"✏️ Edit {k}: {str(v)[:40]}", value=lambda k=k: _edit_single_key(b_type, category, alias, k, config_map))
         menu.add_choice("➕ Add custom key", value=lambda: _add_custom_key(b_type, category, alias, config_map))
         if category.upper() == "PROFILES":
@@ -2516,6 +3066,12 @@ def _edit_keys_menu(b_type: str, category: str, alias: str, config_map: Dict[str
             _is_default = str(config_map.get(_is_def_key, "")).lower() in ("true", "1", "yes", "y", "on")
             if not _is_default:
                 menu.add_choice(f"⭐ Set as default: {alias}", value="__SET_DEFAULT__")
+            # Profile-scoped commands (upload/clone a voice, pick from the
+            # model's catalogue, tune a profile-specific knob, …).
+            menu.add_choice(
+                f"⚙️ Run profile commands ('{alias}')",
+                value="__PROFILE_COMMANDS__",
+            )
         menu.add_choice(f"🗑️ Delete this {label_str}", value="__DELETE_ENTRY__")
         menu.add_choice("↩ Back", value=_BACK_VALUE)
 
@@ -2532,6 +3088,9 @@ def _edit_keys_menu(b_type: str, category: str, alias: str, config_map: Dict[str
             _set_default_profile_action(b_type, alias, config_map)
             # Re-render the edit menu so the set-default option disappears
             # (the profile is now default) and the badge state refreshes.
+            continue
+        elif selection == "__PROFILE_COMMANDS__":
+            _profile_commands_menu(b_type, alias, config_map)
             continue
         elif selection == "__DELETE_ENTRY__":
             if _delete_entry(b_type, category, alias, config_map):
@@ -3504,6 +4063,14 @@ def _autogenerate_profiles_for_binding(
         if ku.endswith("_IS_DEFAULT") and str(v).strip().lower() in ("true", "1", "yes", "y", "on"):
             existing_default_alias = ku[len(profile_prefix):-len("_IS_DEFAULT")].lower()
         # We consolidate below using a single pass over per-alias keys.
+    # Index existing profiles by (binding_alias, model_name). Matching is
+    # normalised (case-insensitive, basename-only) so a hand-made profile that
+    # references the SAME model is honoured and the auto-scanner never creates
+    # a duplicate `MASTER_KOKORO_...` alongside an existing `MASTER` profile.
+    def _model_norm(m: Any) -> str:
+        return Path(str(m or "").strip()).name.lower()
+
+    existing_aliases_by_pair: Dict[tuple, str] = {}
     for palias in _get_configured_aliases(b_type, config_map, "PROFILES"):
         p_prefix = f"{profile_prefix}{palias.upper()}_"
         p_binding_alias = None
@@ -3517,9 +4084,18 @@ def _autogenerate_profiles_for_binding(
             elif ku.endswith("_MODEL_NAME"):
                 p_model = v
         if p_binding_alias and p_model:
-            existing_pairs.add((p_binding_alias, p_model))
+            pair = (p_binding_alias.lower(), _model_norm(p_model))
+            existing_pairs.add(pair)
+            existing_aliases_by_pair.setdefault(pair, palias.lower())
 
-    to_create = [m for m in models if (_sanitize_alias(binding_alias), m) not in existing_pairs]
+    _binding_norm = _sanitize_alias(binding_alias).lower()
+    to_create = [m for m in models if (_binding_norm, _model_norm(m)) not in existing_pairs]
+    covered = [m for m in models if (_binding_norm, _model_norm(m)) in existing_pairs]
+    if covered:
+        ASCIIColors.info(
+            f"\n  ℹ️ {len(covered)} model(s) already covered by an existing profile "
+            f"(not duplicated): " + ", ".join(sorted({existing_aliases_by_pair[(_binding_norm, _model_norm(m))] for m in covered})[:8])
+        )
     if not to_create:
         ASCIIColors.info(
             f"\n  ℹ️ All {len(models)} model(s) already have profiles for binding '{binding_alias}'. Nothing to add."
@@ -4393,6 +4969,40 @@ def _normalize_config_map_keys(config_map: Dict[str, str]) -> None:
     config_map.clear()
     config_map.update(new_map)
 
+
+def _purge_llm_keys_from_non_llm_profiles(config_map: Dict[str, str]) -> int:
+    """Removes LLM-only capability keys from every non-LLM profile.
+
+    A profile's modality is encoded in its key prefix (``<MODALITY>_PROFILES_``).
+    Only ``LLM_`` profiles legitimately carry vision/video/thinking/tool-calling/
+    image-token-cost/forced-context keys. Historic runs wrote those keys into
+    TTS/STT/TTI/TTV profiles (a stale round-trip bug), so this pass self-heals
+    the config by dropping them.
+
+    Returns the number of keys removed (for callers that want to report it).
+    """
+    removed = 0
+    for k in list(config_map.keys()):
+        ku = k.upper()
+        if "_PROFILES_" not in ku:
+            continue
+        modality = ku.split("_PROFILES_", 1)[0]
+        if modality == "LLM":
+            continue
+        # Strip the `<MODALITY>_PROFILES_<ALIAS>_` prefix to get the leaf key.
+        remainder = ku.split("_PROFILES_", 1)[1]
+        # Alias may itself contain underscores; the leaf key is the trailing
+        # segment after the last separator that matches a known LLM-only key.
+        matched_leaf = None
+        for llm_key in _LLM_ONLY_PROFILE_KEYS:
+            if remainder.endswith("_" + llm_key):
+                matched_leaf = llm_key
+                break
+        if matched_leaf:
+            del config_map[k]
+            removed += 1
+    return removed
+
 def _load_existing_env_to_map(cli_env_path: Optional[Union[str, Path]] = None) -> Dict[str, str]:
     config_map = {}
     config_sources: List[Path] = []
@@ -4466,6 +5076,11 @@ def _load_existing_env_to_map(cli_env_path: Optional[Union[str, Path]] = None) -
         )
 
     _normalize_config_map_keys(config_map)
+    # Self-heal on read: a profile of a non-LLM modality (TTS/STT/TTI/TTV/TTM)
+    # must never carry LLM-only capability keys. Older configs may still hold
+    # them (from a historic round-trip), so drop them here — the wizard view is
+    # then immediately clean, and the next Save persists the fix.
+    _purge_llm_keys_from_non_llm_profiles(config_map)
     return config_map
 
 def _save_and_validate(
@@ -4474,6 +5089,10 @@ def _save_and_validate(
     cli_env_path: Optional[Union[str, Path]] = None,
 ) -> bool:
     _normalize_config_map_keys(config_map)
+    # Self-heal: drop LLM-only capability keys that leaked into non-LLM
+    # profiles (TTS/STT/TTI/TTV/TTM) — those profiles must carry only their
+    # own binding-declared keys plus the common identity keys.
+    _purge_llm_keys_from_non_llm_profiles(config_map)
 
     # 🎯 Pin the save target to the caller-supplied path when provided.
     #
@@ -4633,6 +5252,10 @@ def build_wizard_menu(
     menu.add_choice("🎨 Configure TTI", value=lambda: _modality_menu("tti", config_map))
     menu.add_choice("🗣️ Configure TTS", value=lambda: _modality_menu("tts", config_map))
     menu.add_choice("👂 Configure STT", value=lambda: _modality_menu("stt", config_map))
+    menu.add_choice(
+        "🎙️ Define Voice Summon Word (voice enrollment)",
+        value=lambda: _voice_summon_menu(config_map),
+    )
     menu.add_choice("🎵 Configure TTM", value=lambda: _modality_menu("ttm", config_map))
     menu.add_choice("🎬 Configure TTV", value=lambda: _modality_menu("ttv", config_map))
     menu.add_choice("🔗 Configure CONNECTION", value=lambda: _modality_menu("connection", config_map))

@@ -77,7 +77,7 @@ asked to touch.
 
 CRITICAL ACTION RULES:
 1. TO WRITE OR EDIT FILES: You MUST use `<artifact name="filename.ext" type="code" language="...">` tags with complete file content or Aider SEARCH/REPLACE blocks. Outputting plain text or markdown code fences (```) does NOT create or save files on disk. Always specify the exact `name="filename.ext"` attribute.
-2. TO CALL TOOLS: You MUST use `<tool>{"name": "tool_name", "parameters": {...}}</tool>` tags on a new line.
+2. TO CALL TOOLS: You MUST use a pure-XML `<tool>` block on a new line: the tool name goes in the `name` attribute and each parameter is its own child tag with the RAW value, e.g. `<tool name="tool_name"><param>value</param></tool>`.
 3. WHEN FINISHED: Write your report wrapped exactly as:
 <report>
 ...what was done, files created/modified, results...

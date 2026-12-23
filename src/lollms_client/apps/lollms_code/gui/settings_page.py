@@ -603,9 +603,9 @@ def _render_profiles_cards(env: EnvStore, modality: str, container: ui.column, r
                         if _p_cmds:
                             ui.button(
                                 icon="bolt",
-                                on_click=lambda a=b_alias, bn=_p_binding_name: _open_binding_commands_dialog(env, modality, a, bn),
+                                on_click=lambda a=b_alias, bn=_p_binding_name, prof=alias: _open_binding_commands_dialog(env, modality, a, bn, prof),
                             ).props("flat round dense size=sm color=amber").tooltip(
-                                f"Binding commands ({len(_p_cmds)}) for {_p_binding_name}"
+                                f"Commands ({len(_p_cmds)}) for {_p_binding_name} (profile '{alias}')"
                             )
 
                         if not is_default:
@@ -1132,17 +1132,83 @@ def _open_add_binding_dialog(env: EnvStore, modality: str, refresh) -> None:
     dialog.open()
 
 
-def _get_binding_commands_schema(env: EnvStore, modality: str, binding_name: str) -> List[Dict[str, Any]]:
-    """Loads description.yaml for binding_name and returns command specs."""
+def _get_binding_commands_schema(env: EnvStore, modality: str, binding_name: str,
+                                 scope: str = "all") -> List[Dict[str, Any]]:
+    """Loads description.yaml for binding_name and returns normalized command specs.
+
+    Reads BOTH ``commands:`` (binding scope) and ``profile_commands:`` (profile
+    scope) unless ``scope`` narrows it. Each entry is normalised through the
+    shared ``lollms_command_schema`` and carries a ``scope`` field so the UI can
+    separate the two families.
+    """
     try:
-        from lollms_client.lollms_config_cli_env import _get_binding_description
-        desc = _get_binding_description(binding_name, modality)
-        if desc and isinstance(desc, dict) and "commands" in desc:
-            cmds = desc["commands"]
-            return cmds if isinstance(cmds, list) else []
+        from lollms_client.lollms_config_cli_env import _get_binding_commands
+        return _get_binding_commands(binding_name, modality, scope=scope)
     except Exception:
         pass
     return []
+
+
+def _resolve_co_command_text(cmd: Dict[str, Any], binding_inst: Any,
+                             profile: Optional[Dict[str, Any]] = None) -> str:
+    """Resolves a command's ``co_command`` into display text for the UI.
+
+    When ``profile`` is given (profile commands), the dynamic hook receives it.
+
+    ``co_command`` names a binding method (e.g. ``list_voices``) called to
+    produce the message shown alongside the command. Also accepts a dict
+    ``{"method": <name>, "text"?: <preamble>, "title"?: <label>}`` and a list
+    form ``co_commands``. Falls back to verbatim text when the binding does not
+    expose the named method.
+    """
+    entries: List[Any] = []
+    if isinstance(cmd.get("co_commands"), list):
+        entries.extend(cmd["co_commands"])
+    for key in ("co_command",):
+        if cmd.get(key):
+            entries.append(cmd[key])
+    if not entries:
+        return ""
+
+    def _fmt(payload: Any) -> str:
+        if payload is None:
+            return ""
+        if isinstance(payload, str):
+            return payload.strip()
+        if isinstance(payload, (list, tuple, set)):
+            return "\n".join(f"  • {str(i).strip()}" for i in payload if str(i).strip())
+        return str(payload).strip()
+
+    parts: List[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            name = entry.strip()
+            fn = getattr(binding_inst, name, None) if binding_inst else None
+            if callable(fn):
+                try:
+                    from lollms_client.lollms_command_schema import invoke_profile_aware
+                    txt = _fmt(invoke_profile_aware(fn, profile=profile))
+                    if txt:
+                        parts.append(txt)
+                except Exception:
+                    pass
+            elif name:
+                parts.append(name)
+        elif isinstance(entry, dict):
+            if entry.get("text"):
+                parts.append(str(entry["text"]).strip())
+            name = entry.get("method") or entry.get("co_command")
+            fn = getattr(binding_inst, name, None) if (name and binding_inst) else None
+            if callable(fn):
+                try:
+                    from lollms_client.lollms_command_schema import invoke_profile_aware
+                    _args = entry.get("args")
+                    txt = _fmt(invoke_profile_aware(fn, profile=profile, extra_kwargs=_args if isinstance(_args, dict) else None))
+                    if txt:
+                        parts.append(txt)
+                except Exception:
+                    pass
+    return "\n".join(p for p in parts if p)
 
 
 def _instantiate_temporary_binding(env: EnvStore, modality: str, alias: str, binding_name: str) -> Any:
@@ -1289,29 +1355,88 @@ def _format_command_output(result: Any, fmt: str) -> str:
     return _format_command_output(result, "json")
 
 
-def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, binding_name: str) -> None:
-    """Renders the interactive command runner dialog driven by description.yaml."""
-    commands_spec = _get_binding_commands_schema(env, modality, binding_name)
+def _open_binding_commands_dialog(
+    env: EnvStore,
+    modality: str,
+    alias: str,
+    binding_name: str,
+    profile_alias: Optional[str] = None,
+) -> None:
+    """Renders the interactive command runner dialog driven by description.yaml.
+
+    Supports BOTH command families declared by the binding:
+
+    * **binding commands** (``commands:``) — operate on the binding instance;
+    * **profile commands** (``profile_commands:``) — operate on a selected model
+      profile. A profile selector is shown and the chosen profile's dict is
+      forwarded to the command and to any dynamic parameter hooks.
+
+    Parameter widgets span the full cross-binding type vocabulary (file / audio
+    / image / voice / select / multiselect / password / textarea / json / bool /
+    int / float / str) and honour profile-aware ``options_from`` / ``default_from``.
+    Command results render a rich ``outputs`` envelope (audio player, image,
+    download link, option list, table, …) alongside the JSON view.
+    """
+    commands_spec = _get_binding_commands_schema(env, modality, binding_name, scope="all")
     if not commands_spec:
         ui.notify(f"No special commands defined in description.yaml for '{binding_name}'.", type="info")
         return
 
-    # Instantiate binding to verify methods
     binding_inst = _instantiate_temporary_binding(env, modality, alias, binding_name)
 
-    # Filter to commands actually implemented on the binding class
+    # Keep only commands the binding actually implements (or all when we could
+    # not spin up a temporary instance).
     implemented_commands = []
     for cmd in commands_spec:
         c_name = cmd.get("name", "")
-        if binding_inst and hasattr(binding_inst, c_name) and callable(getattr(binding_inst, c_name)):
-            implemented_commands.append(cmd)
-        elif not binding_inst:
-            # If temporary instance couldn't be spun up, assume declared commands exist
+        if binding_inst:
+            if callable(getattr(binding_inst, c_name, None)):
+                implemented_commands.append(cmd)
+        else:
             implemented_commands.append(cmd)
 
     if not implemented_commands:
         ui.notify(f"Declared commands for '{binding_name}' are not implemented in the binding code.", type="warning")
         return
+
+    from lollms_client.lollms_command_schema import (
+        invoke_profile_aware,
+        resolve_options,
+        resolve_default,
+        extract_rich_outputs,
+    )
+
+    # Profiles of this binding (used to resolve the profile dict for profile
+    # commands and their dynamic hooks).
+    def _profiles_of_binding() -> List[str]:
+        out = []
+        try:
+            for p_alias in env.configured_profile_aliases(modality):
+                pkeys = env.profile_keys(modality, p_alias)
+                if (pkeys.get("BINDING_ALIAS") or "").lower() == (alias or "").lower():
+                    out.append(p_alias)
+        except Exception:
+            pass
+        return out
+
+    def _profile_dict(p_alias: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not p_alias:
+            return None
+        try:
+            keys = env.profile_keys(modality, p_alias)
+        except Exception:
+            keys = {}
+        d: Dict[str, Any] = {"alias": p_alias}
+        for k, v in (keys or {}).items():
+            d[str(k).lower()] = v
+        return d
+
+    available_profiles = _profiles_of_binding()
+    if profile_alias and profile_alias not in available_profiles:
+        available_profiles.append(profile_alias)
+
+    # Active profile selection state (shared across all profile-command tabs).
+    selected_profile = {"alias": profile_alias or (available_profiles[0] if available_profiles else None)}
 
     dialog = ui.dialog().props("maximized")
     with dialog, ui.card().classes(
@@ -1322,33 +1447,54 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
             with ui.row().classes("items-center gap-2.5"):
                 ui.icon("bolt", size="28px").classes("text-amber-500")
                 with ui.column().classes("gap-0"):
-                    ui.label(f"Binding Commands: {alias} ({binding_name})").classes("text-base font-bold")
-                    ui.label(f"Execute special operations provided by {binding_name}.").classes("text-xs text-slate-500")
+                    ui.label(f"Commands: {alias} ({binding_name})").classes("text-base font-bold")
+                    ui.label(f"Execute binding and profile operations provided by {binding_name}.").classes("text-xs text-slate-500")
             ui.button("Close", icon="close", on_click=dialog.close).props("flat dense round size=sm")
 
-        # Tabs for commands
+        # ── Profile selector (only when profile commands exist) ──────────────
+        has_profile_commands = any(c.get("scope") == "profile" for c in implemented_commands)
+        if has_profile_commands and available_profiles:
+            with ui.row().classes("w-full items-center gap-2 shrink-0"):
+                ui.icon("badge", size="18px").classes("text-primary")
+                ui.label("Profile:").classes("text-xs font-bold")
+                prof_select = ui.select(
+                    options=available_profiles,
+                    value=selected_profile["alias"],
+                ).classes("text-xs").props("outlined dense")
+                def _on_profile_change(e):
+                    selected_profile["alias"] = e.value
+                prof_select.on_value_change(_on_profile_change)
+
+        # Tabs for commands (binding + profile scopes)
         with ui.tabs().classes("w-full bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0").props('dense no-caps active-color="primary" indicator-color="primary"') as cmd_tabs:
-            tab_widgets = {}
             for idx, cmd in enumerate(implemented_commands):
                 c_title = cmd.get("title") or cmd.get("name", "Command")
-                t_w = ui.tab(f"cmd_{idx}", label=c_title, icon="play_arrow").classes("text-xs py-1.5 flex-1")
-                tab_widgets[f"cmd_{idx}"] = t_w
+                _icon = "settings" if cmd.get("scope") == "profile" else "play_arrow"
+                ui.tab(f"cmd_{idx}", label=c_title, icon=_icon).classes("text-xs py-1.5 flex-1")
 
-        # Tab panels
-        first_tab_name = f"cmd_0" if implemented_commands else None
+        first_tab_name = "cmd_0" if implemented_commands else None
         with ui.tab_panels(cmd_tabs, value=first_tab_name).classes("w-full flex-1 min-h-0 p-2 bg-transparent flex flex-col overflow-hidden"):
             for idx, cmd in enumerate(implemented_commands):
                 c_name = cmd.get("name", "")
                 c_title = cmd.get("title") or c_name
                 c_desc = cmd.get("description", "")
-                c_params = cmd.get("parameters", [])
+                c_params = cmd.get("parameters", []) or []
+                c_scope = cmd.get("scope", "binding")
 
                 with ui.tab_panel(f"cmd_{idx}").classes("w-full h-full p-2 flex flex-col overflow-hidden gap-3"):
                     with ui.card().classes("w-full p-3 bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl gap-1 shrink-0").props(':dark="Quasar.Dark.isActive"'):
-                        ui.label(c_title).classes("font-bold text-sm text-primary")
+                        with ui.row().classes("items-center gap-2"):
+                            ui.label(c_title).classes("font-bold text-sm text-primary")
+                            if c_scope == "profile":
+                                ui.badge("profile command", color="emerald").props("rounded dense")
                         ui.label(c_desc).classes("text-xs text-slate-500 dark:text-slate-400 leading-relaxed")
+                        _pdict = _profile_dict(selected_profile["alias"]) if c_scope == "profile" else None
+                        _co_text = _resolve_co_command_text(cmd, binding_inst, profile=_pdict)
+                        if _co_text:
+                            with ui.card().classes("w-full p-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg").props(':dark="Quasar.Dark.isActive"'):
+                                ui.label(_co_text).classes("text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-wrap")
 
-                    # Form inputs area (kept compact so the OUTPUT pane owns the center)
+                    # Form inputs area
                     input_widgets = {}
                     with ui.scroll_area().classes("w-full flex-none p-3 bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl").style("max-height: 30vh"):
                         with ui.column().classes("w-full gap-3"):
@@ -1357,52 +1503,46 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
 
                             for p in c_params:
                                 p_name = p.get("name", "")
-                                p_type = p.get("type", "str")
+                                p_type = str(p.get("type", "str")).lower()
                                 p_desc = p.get("description", "")
                                 p_req = p.get("mandatory", False)
-                                p_default = p.get("default", "")
+                                p_show_if = p.get("show_if") if isinstance(p.get("show_if"), dict) else None
 
-                                with ui.column().classes("w-full gap-0.5"):
+                                # Profile-aware dynamic default + options.
+                                _pdict_now = _profile_dict(selected_profile["alias"]) if c_scope == "profile" else None
+                                p_default = resolve_default(binding_inst, p, profile=_pdict_now)
+                                dyn_opts = resolve_options(binding_inst, p, profile=_pdict_now) if (p.get("options") or p.get("options_from")) else []
+                                # Normalise options to a list of strings (or {label,value}).
+                                opt_list: List[Any] = []
+                                for o in (dyn_opts or []):
+                                    if isinstance(o, dict):
+                                        opt_list.append(o)
+                                    else:
+                                        opt_list.append(str(o))
+
+                                with ui.column().classes("w-full gap-0.5") as col_el:
                                     lbl = f"{p_name.replace('_', ' ').title()} {'*' if p_req else ''}"
+                                    # Dedicated widgets for rich types.
                                     if p_type == "bool":
                                         sw = ui.switch(lbl, value=bool(p_default)).props("dense")
                                         input_widgets[p_name] = sw
-                                    elif p_name in ("mmproj_name", "projector_name", "mmproj_filename"):
-                                        proj_names = []
-                                        if binding_inst and hasattr(binding_inst, "list_mmproj_models"):
-                                            try:
-                                                raw_projs = binding_inst.list_mmproj_models()
-                                                proj_names = [m.get("model_name", str(m)) if isinstance(m, dict) else str(m) for m in raw_projs]
-                                            except Exception:
-                                                pass
-                                        if not proj_names and binding_inst and hasattr(binding_inst, "models_dir") and getattr(binding_inst, "models_dir", None):
-                                            try:
-                                                md = Path(binding_inst.models_dir)
-                                                if md.exists():
-                                                    for f in md.glob("*"):
-                                                        if f.is_file() and "mmproj" in f.name.lower() and f.name.lower().endswith((".gguf", ".mmproj", ".bin")):
-                                                            proj_names.append(f.name)
-                                            except Exception:
-                                                pass
+                                    elif p_type in ("select", "voice") or (opt_list and not p_type in ("int", "float", "bool")):
+                                        opts_flat = [o.get("value", o.get("label", "")) if isinstance(o, dict) else str(o) for o in opt_list]
                                         sel = ui.select(
-                                            options=proj_names,
-                                            value=proj_names[0] if proj_names else None,
+                                            options=opts_flat,
+                                            value=str(p_default) if p_default not in (None, "") else (opts_flat[0] if opts_flat else None),
                                             label=lbl,
                                             new_value_mode="add-unique",
                                         ).classes("w-full text-xs").props("outlined dense use-input fill-input clearable")
                                         input_widgets[p_name] = sel
-                                    elif p_name in ("model_name", "filename") and binding_inst and hasattr(binding_inst, "list_models"):
-                                        try:
-                                            raw_models = binding_inst.list_models()
-                                            model_names = [m.get("model_name", str(m)) if isinstance(m, dict) else str(m) for m in raw_models]
-                                        except Exception:
-                                            model_names = []
+                                    elif p_type == "multiselect":
+                                        opts_flat = [o.get("value", o.get("label", "")) if isinstance(o, dict) else str(o) for o in opt_list]
                                         sel = ui.select(
-                                            options=model_names,
-                                            value=model_names[0] if model_names else None,
+                                            options=opts_flat,
+                                            value=[],
+                                            multiple=True,
                                             label=lbl,
-                                            new_value_mode="add-unique",
-                                        ).classes("w-full text-xs").props("outlined dense use-input fill-input clearable")
+                                        ).classes("w-full text-xs").props("outlined dense use-input fill-input")
                                         input_widgets[p_name] = sel
                                     elif p_type in ("int", "float"):
                                         try:
@@ -1411,14 +1551,55 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                                             val_num = 0
                                         num_in = ui.number(lbl, value=val_num, step=1 if p_type == "int" else 0.1).classes("w-full").props("outlined dense")
                                         input_widgets[p_name] = num_in
+                                    elif p_type in ("textarea", "json"):
+                                        ta = ui.textarea(lbl, value=str(p_default or "")).classes("w-full text-xs").props("outlined dense")
+                                        input_widgets[p_name] = ta
+                                    elif p_type == "password":
+                                        pw = ui.input(lbl, value=str(p_default or ""), password=True, password_toggle_button=True).classes("w-full text-xs").props("outlined dense")
+                                        input_widgets[p_name] = pw
+                                    elif p_type == "bool":
+                                        sw = ui.switch(lbl, value=bool(p_default)).props("dense")
+                                        input_widgets[p_name] = sw
                                     else:
-                                        txt_in = ui.input(lbl, value=str(p_default or "")).classes("w-full text-xs").props("outlined dense clearable")
+                                        # file / dir / audio / image / color / str → text
+                                        hint = ""
+                                        if p_type == "file":
+                                            hint = " (file path)"
+                                        elif p_type == "dir":
+                                            hint = " (directory path)"
+                                        elif p_type == "audio":
+                                            hint = " (audio path or recorded clip path)"
+                                        elif p_type == "image":
+                                            hint = " (image path)"
+                                        txt_in = ui.input(lbl, value=str(p_default or "")).classes("w-full text-xs").props(f"outlined dense clearable{' hint=' + hint if hint else ''}")
                                         input_widgets[p_name] = txt_in
 
                                     if p_desc:
                                         ui.label(p_desc).classes("text-[10px] text-slate-400 pl-1")
 
-                    # ── OUTPUT PANE (fills the center) ────────────────────────────
+                                if p_show_if:
+                                    try:
+                                        cond_pairs = []
+                                        for _k, _expected in p_show_if.items():
+                                            _w = input_widgets.get(_k)
+                                            if _w is None:
+                                                continue
+                                            _opts = [_expected] if not isinstance(_expected, (list, tuple, set)) else list(_expected)
+                                            _norm = {str(o).strip().lower() for o in _opts}
+                                            cond_pairs.append((_w, _norm))
+                                        if cond_pairs:
+                                            def _vis(_pairs=cond_pairs):
+                                                for _w, _allowed in _pairs:
+                                                    _v = getattr(_w, "value", None)
+                                                    _vn = str(_v).strip().lower() if isinstance(_v, bool) else str(_v).strip().lower()
+                                                    if _vn not in _allowed:
+                                                        return False
+                                                return True
+                                            col_el.bind_visibility_from(cond_pairs[0][0], "value", lambda _v, _pairs=cond_pairs: _vis(_pairs))
+                                    except Exception:
+                                        pass
+
+                    # ── OUTPUT PANE ───────────────────────────────────────────────
                     last_result: Dict[str, Any] = {"value": None}
                     output_state = {"text": "No output yet — run the command to see its result here."}
 
@@ -1444,16 +1625,87 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                                             ui.menu_item(_lbl, on_click=_make_saver())
                                 copy_btn = ui.button("Copy", icon="content_copy").props("unelevated dense size=sm color=slate-7 no-caps")
 
+                        # Rich-output container (audio/image/options/table/...) sits
+                        # above the raw JSON view.
+                        rich_slot = ui.column().classes("w-full gap-2")
+
                         with ui.scroll_area().classes("w-full flex-1 min-h-0 bg-slate-950 rounded-lg"):
-                            output_code = ui.code(
-                                output_state["text"], language="json"
-                            ).classes("w-full text-xs whitespace-pre-wrap").style("background: transparent")
+                            output_code = ui.code(output_state["text"], language="json").classes("w-full text-xs whitespace-pre-wrap").style("background: transparent")
+
+                        def _render_rich(result_obj: Any, slot=rich_slot) -> None:
+                            try:
+                                slot.clear()
+                            except Exception:
+                                pass
+                            for item in extract_rich_outputs(result_obj):
+                                otype = item.get("type")
+                                label = item.get("label") or item.get("name") or ""
+                                try:
+                                    if otype == "audio":
+                                        src = item.get("src") or item.get("path") or ""
+                                        if src:
+                                            with slot:
+                                                if label:
+                                                    ui.label(label).classes("text-xs text-slate-300")
+                                                ui.audio(src).classes("w-full")
+                                    elif otype == "image":
+                                        src = item.get("src") or item.get("path") or ""
+                                        if src:
+                                            with slot:
+                                                if label:
+                                                    ui.label(label).classes("text-xs text-slate-300")
+                                                ui.image(src).classes("max-w-full rounded")
+                                    elif otype == "video":
+                                        src = item.get("src") or item.get("path") or ""
+                                        if src:
+                                            with slot:
+                                                ui.video(src).classes("w-full")
+                                    elif otype in ("file", "path"):
+                                        path_val = item.get("path") or item.get("src") or ""
+                                        with slot:
+                                            ui.link(f"📄 {label or path_val}", target=path_val).classes("text-xs text-primary")
+                                    elif otype in ("url", "link"):
+                                        u = item.get("url") or item.get("href") or ""
+                                        with slot:
+                                            ui.link(label or u, target=u).classes("text-xs text-primary")
+                                    elif otype == "options":
+                                        opts = item.get("options") or []
+                                        sel_default = item.get("selected")
+                                        with slot:
+                                            if label:
+                                                ui.label(label).classes("text-xs text-slate-300")
+                                            opt_vals = [o.get("value", o.get("label", "")) if isinstance(o, dict) else str(o) for o in opts]
+                                            ui.select(options=opt_vals, value=sel_default, label=item.get("name") or "options").classes("w-full text-xs").props("outlined dense")
+                                    elif otype == "table":
+                                        rows = item.get("rows") or []
+                                        with slot:
+                                            ui.table(
+                                                columns=[{"name": c, "label": c, "field": c} for c in (item.get("columns") or (list(rows[0].keys()) if rows and isinstance(rows[0], dict) else []))],
+                                                rows=rows,
+                                            ).classes("w-full text-xs")
+                                    elif otype in ("text", "markdown"):
+                                        txt = item.get("text") or item.get("markdown") or ""
+                                        with slot:
+                                            ui.label(txt).classes("text-xs text-slate-200 whitespace-pre-wrap")
+                                    elif otype == "progress":
+                                        pct = item.get("percent")
+                                        msg = item.get("message") or item.get("stage") or ""
+                                        with slot:
+                                            if pct is not None:
+                                                ui.linear_progress(value=float(pct) / 100.0).props("color=amber")
+                                            ui.label(str(msg)).classes("text-xs text-slate-300")
+                                except Exception:
+                                    pass
 
                         def _set_output(result_obj: Any) -> None:
                             last_result["value"] = result_obj
                             output_state["text"] = _format_command_output(result_obj, "json")
                             try:
                                 output_code.set_content(output_state["text"])
+                            except Exception:
+                                pass
+                            try:
+                                _render_rich(result_obj)
                             except Exception:
                                 pass
 
@@ -1475,7 +1727,9 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                         with ui.row().classes("w-full items-center justify-between pt-1"):
                             exec_btn = ui.button(f"Execute {c_name}", icon="play_arrow").props("unelevated dense size=sm color=amber no-caps font-semibold")
 
-                            def _make_runner(target_cmd=c_name, widgets=input_widgets, p_bar=progress_bar, s_lbl=status_label, btn=exec_btn, set_output=_set_output):
+                            def _make_runner(target_cmd=c_name, widgets=input_widgets, p_bar=progress_bar,
+                                             s_lbl=status_label, btn=exec_btn, set_output=_set_output,
+                                             scope=c_scope):
                                 async def _run_command():
                                     if not binding_inst:
                                         ui.notify("Binding instance could not be initialized.", type="negative")
@@ -1485,35 +1739,52 @@ def _open_binding_commands_dialog(env: EnvStore, modality: str, alias: str, bind
                                         ui.notify(f"Method '{target_cmd}' is not implemented on binding.", type="negative")
                                         return
 
-                                    # Gather parameters
+                                    def _cond_met(spec):
+                                        cond = spec.get("show_if")
+                                        if not isinstance(cond, dict) or not cond:
+                                            return True
+                                        for _k, _exp in cond.items():
+                                            _w = widgets.get(_k)
+                                            _v = getattr(_w, "value", None) if _w is not None else None
+                                            _vn = str(_v).strip().lower()
+                                            _allowed = _exp if isinstance(_exp, (list, tuple, set)) else [_exp]
+                                            if _vn not in {str(a).strip().lower() for a in _allowed}:
+                                                return False
+                                        return True
+
                                     call_kwargs = {}
-                                    for k, w in widgets.items():
-                                        val = w.value
+                                    for p_spec in c_params:
+                                        p_key = p_spec.get("name")
+                                        if not p_key or p_key not in widgets:
+                                            continue
+                                        if not _cond_met(p_spec):
+                                            continue
+                                        val = widgets[p_key].value
                                         if isinstance(val, str):
                                             val = val.strip()
-                                        call_kwargs[k] = val
+                                        call_kwargs[p_key] = val
 
-                                    # Validate mandatory parameters before execution
                                     missing_mandatory = []
                                     for p_spec in c_params:
                                         p_key = p_spec.get("name")
+                                        if not _cond_met(p_spec):
+                                            continue
                                         if p_spec.get("mandatory") and not call_kwargs.get(p_key):
                                             missing_mandatory.append(p_spec.get("title") or p_key)
                                     if missing_mandatory:
                                         ui.notify(f"Please select or enter: {', '.join(missing_mandatory)}", type="warning")
                                         return
 
-                                    # Wire progress callback if the method accepts it (explicit
-                                    # param OR **kwargs). The command runs in a worker thread,
-                                    # so the callback only updates a shared state dict; a UI
-                                    # timer drains it on the event loop (NiceGUI widget writes
-                                    # from worker threads are not reliably repainted).
+                                    # Inject the profile dict for profile commands.
                                     import inspect
                                     sig = inspect.signature(fn)
-                                    accepts_cb = (
-                                        "progress_callback" in sig.parameters
-                                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                                    )
+                                    var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                                    if scope == "profile" and (not profile_alias or selected_profile["alias"]):
+                                        _pd = _profile_dict(selected_profile["alias"])
+                                        if _pd is not None and ("profile" in sig.parameters or var_kw):
+                                            call_kwargs["profile"] = _pd
+
+                                    accepts_cb = "progress_callback" in sig.parameters or var_kw
                                     prog_state = {"message": "", "progress": None}
                                     if accepts_cb:
                                         def _prog_cb(data):

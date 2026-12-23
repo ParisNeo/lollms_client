@@ -222,41 +222,6 @@ commands:
         type: list
         description: "Parsed {name, backend, index, memory_mb} device entries."
 
-  - name: set_device
-    title: Set Device / GPU Placement
-    description: "Choose the execution placement: backend (cpu/cuda/hip/vulkan/metal/sycl/webgpu/best), device index, device name (e.g. CUDA0), and CPU threads."
-    parameters:
-      - name: backend
-        type: str
-        description: "best | cpu | cuda | hip | vulkan | metal | sycl | webgpu"
-        mandatory: false
-        options: ["best", "cpu", "cuda", "hip", "vulkan", "metal", "sycl", "webgpu"]
-      - name: device
-        type: int
-        description: "Device index (0, 1, ...)."
-        mandatory: false
-      - name: device_name
-        type: str
-        description: "Pick by ggml device name or unique description substring (e.g. CUDA0, RTX 3080)."
-        mandatory: false
-      - name: threads
-        type: int
-        description: "CPU worker threads."
-        mandatory: false
-    output:
-      - name: status
-        type: bool
-      - name: message
-        type: str
-      - name: backend
-        type: str
-      - name: device
-        type: int
-      - name: device_name
-        type: str
-      - name: threads
-        type: int
-
   - name: download_model
     title: Download a Model from the Zoo
     description: "Downloads a model by zoo id (e.g. 'kokoro_82m'), profile name, or HF 'owner/repo[::filename]'."
@@ -434,10 +399,26 @@ commands:
         description: "tts | vdes | clon"
         mandatory: false
         default: "tts"
+        options: ["tts", "vdes", "clon"]
       - name: voice
         type: str
-        description: "Default voice id."
+        description: "Default voice id (fixed-voice / TTS models)."
         mandatory: false
+        show_if:
+          task: ["tts", "vdes"]
+        options_from: list_voices
+      - name: reference_audio
+        type: file
+        description: "Reference audio clip used for voice cloning (clon models)."
+        mandatory: false
+        show_if:
+          task: "clon"
+      - name: reference_text
+        type: str
+        description: "Transcript of the reference clip (optional, improves cloning)."
+        mandatory: false
+        show_if:
+          task: "clon"
       - name: language
         type: str
         description: "Language code."
@@ -559,20 +540,6 @@ commands:
       - name: ready
         type: dict
 
-  - name: set_voice
-    title: Set Default Voice
-    description: "Sets the default voice id used when none is passed per synthesis call."
-    parameters:
-      - name: voice
-        type: str
-        description: "Voice id (e.g. 'af_heart')."
-        mandatory: true
-    output:
-      - name: status
-        type: bool
-      - name: message
-        type: str
-
   - name: unload_model
     title: Unload / Terminate Generation
     description: "Terminates an in-flight generation process to free resources."
@@ -584,3 +551,102 @@ commands:
     output:
       - name: status
         type: bool
+
+profile_commands:
+  - name: set_voice
+    title: Set Profile Voice
+    description: |
+      Select the voice id THIS profile uses for synthesis. The available choices
+      are computed dynamically for this profile (its model/family) via the
+      `list_voices_for_profile` hook, so a UI renders a live dropdown. For
+      voice-cloning models (profile `cloning: true`) leave this blank and use
+      `clone_voice_for_profile` instead.
+    co_commands:
+      - method: list_voices_for_profile
+        title: "Voices available to this profile"
+    parameters:
+      - name: voice
+        type: voice
+        description: "Voice id (e.g. 'af_heart')."
+        mandatory: true
+        options_from: list_voices_for_profile
+        default_from: current_voice
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: outputs
+        type: list
+        description: "Rich outputs: live options list to refresh the UI."
+
+  - name: set_device
+    title: Set Profile Device / GPU Placement
+    description: |
+      Choose THIS profile's execution placement: backend (cpu/cuda/hip/vulkan/
+      metal/sycl/webgpu/best), device index, device name (e.g. CUDA0), and CPU
+      threads. Overrides the binding-level placement for this model only, so two
+      profiles can run on two different devices.
+    parameters:
+      - name: backend
+        type: str
+        description: "best | cpu | cuda | hip | vulkan | metal | sycl | webgpu"
+        mandatory: false
+        options: ["best", "cpu", "cuda", "hip", "vulkan", "metal", "sycl", "webgpu"]
+      - name: device
+        type: int
+        description: "Device index (0, 1, ...)."
+        mandatory: false
+      - name: device_name
+        type: str
+        description: "Pick by ggml device name or unique description substring (e.g. CUDA0, RTX 3080)."
+        mandatory: false
+      - name: threads
+        type: int
+        description: "CPU worker threads."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: backend
+        type: str
+      - name: device
+        type: int
+      - name: device_name
+        type: str
+      - name: threads
+        type: int
+
+  - name: clone_voice_for_profile
+    title: Clone a Voice (Reference Clip)
+    description: |
+      Voice cloning for THIS profile: synthesise text in the voice captured from
+      a reference audio clip. Pick a cloning-capable profile (its model supports
+      task='clon'). Returns a rich `audio` output so a UI can play the result.
+    parameters:
+      - name: text
+        type: str
+        description: "Text to say in the cloned voice."
+        mandatory: true
+      - name: reference_audio
+        type: audio
+        widget: audio-recorder
+        description: "Reference audio clip (WAV/MP3) that defines the target voice."
+        mandatory: true
+      - name: reference_text
+        type: str
+        description: "Optional transcript of the reference clip (improves cloning)."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: outputs
+        type: list
+        description: "Rich outputs: the synthesised audio clip."
+    co_commands:
+      - method: list_voices_for_profile
+        title: "Profile voice configuration"

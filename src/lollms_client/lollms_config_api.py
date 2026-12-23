@@ -60,6 +60,7 @@ __all__ = [
     "set_config_file_path",
     "get_model_profile_schema",
     "get_binding_commands",
+    "get_profile_commands",
     "get_configured_commands",
     "set_binding_params",
     "set_profile_params",
@@ -397,12 +398,15 @@ def get_model_profile_schema(modality: str, binding_name: str) -> List[Dict[str,
 
 def get_binding_commands(modality: str, binding_name: str) -> List[Dict[str, Any]]:
     """
-    Returns the commands a binding declares in its ``description.yaml``.
+    Returns the *binding-scoped* commands a binding declares in its
+    ``description.yaml`` under ``commands:``.
 
-    Each entry has ``name``, ``title``, ``description``, ``parameters`` and
-    ``output``. This is the *declaration* (what the binding can offer); to know
-    which commands are currently *enabled* in a map, use
-    :func:`get_configured_commands`.
+    Each entry is normalized (see :mod:`lollms_client.lollms_command_schema`)
+    and carries ``name``, ``title``, ``description``, ``scope="binding"``,
+    ``parameters`` (rich parameter types + dynamic hooks), ``output``,
+    ``callback``, ``templates`` and ``co_commands``. This is the *declaration*
+    (what the binding can offer); to know which commands are currently *enabled*
+    in a map, use :func:`get_configured_commands`.
     """
     from lollms_client.lollms_config_cli_env import _get_binding_commands
 
@@ -410,7 +414,27 @@ def get_binding_commands(modality: str, binding_name: str) -> List[Dict[str, Any
     binding_name = (binding_name or "").strip()
     if not binding_name:
         return []
-    return _get_binding_commands(binding_name, modality)
+    return _get_binding_commands(binding_name, modality, scope="binding")
+
+
+def get_profile_commands(modality: str, binding_name: str) -> List[Dict[str, Any]]:
+    """
+    Returns the *profile-scoped* commands a binding declares in its
+    ``description.yaml`` under ``profile_commands:``.
+
+    Profile commands operate on a specific model profile — upload/clone a voice,
+    pick from a model's voice catalogue, tune a profile-specific parameter — and
+    are invoked as ``binding.<name>(profile=<profile dict>, **params)``. Each
+    returned entry has the same shape as :func:`get_binding_commands` but with
+    ``scope="profile"``.
+    """
+    from lollms_client.lollms_config_cli_env import _get_binding_commands
+
+    modality = _validate_modality(modality)
+    binding_name = (binding_name or "").strip()
+    if not binding_name:
+        return []
+    return _get_binding_commands(binding_name, modality, scope="profile")
 
 
 def get_configured_commands(

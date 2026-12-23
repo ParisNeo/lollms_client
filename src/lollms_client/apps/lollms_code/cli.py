@@ -116,7 +116,7 @@ CODING_EXECUTION_HARNESS = """
 
 TTI_CAPABILITY_PROMPT = """
 === IMAGE GENERATION (ACTIVE) ===
-To generate an image, emit: `<tool>{"name": "tool_generate_image", "parameters": {"prompt": "..."}}</tool>`.
+To generate an image, emit: `<tool name="tool_generate_image"><prompt>...</prompt></tool>`.
 === END IMAGE GENERATION ===
 """
 
@@ -407,6 +407,10 @@ class CodeAgentConfig:
         self.debug: bool = False
         self.attach_files: list[str] = []
         self.attach_texts: list[str] = []
+        # Set when running in voice mode (--audio): the voice pipeline speaks
+        # replies and transcribes the mic itself, so the LLM must NOT be offered
+        # the TTS/STT tools (it used to call tool_text_to_speech every turn).
+        self.voice_mode: bool = False
 
     @property
     def active_profile_alias(self) -> str:
@@ -759,7 +763,7 @@ class CodeAgentConfig:
             k: v for k, v in self.__dict__.items()
             if not k.startswith("_")
             and k not in PROFILE_KEYS
-            and k not in ("workspace_path", "wizard_completed")
+            and k not in ("workspace_path", "wizard_completed", "voice_mode")
         }
         try:
             APP_CONFIG_FILE.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
@@ -933,13 +937,33 @@ def _resolve_modality_from_config(config: CodeAgentConfig, modality: str) -> dic
         or "http://localhost:9642"
     )
 
-    return {
+    # Per-profile voice selection (audio_cpp / TTS bindings declare a `voice_id`
+    # or `voice` model_input_parameter). It is stored in the profile's
+    # ``binding_config`` (or, for some legacy shapes, at the profile top level).
+    # Forward it so the mounted TTS binding is initialized with the selected
+    # voice — otherwise voice mode falls back to the binding default.
+    voice = None
+    for _src in (m_cfg, model_profile):
+        if not isinstance(_src, dict):
+            continue
+        for _k in ("voice_id", "voice", "voice_name"):
+            _v = _src.get(_k)
+            if isinstance(_v, str) and _v.strip():
+                voice = _v.strip()
+                break
+        if voice:
+            break
+
+    resolved: dict[str, Any] = {
         "binding_name": binding_name,
         "model_name": model_profile.get("model_name", ""),
         "host_address": host_address,
         "api_key": service_key,
         "verify_ssl": b_cfg.get("verify_ssl_certificate", False) or m_cfg.get("verify_ssl_certificate", False),
     }
+    if voice:
+        resolved["voice_id"] = voice
+    return resolved
 
 
 def make_cli_confirm_handler(config: CodeAgentConfig) -> Callable:
@@ -1188,6 +1212,8 @@ def create_client(config: CodeAgentConfig) -> LollmsClient:
                 }
                 if resolved["api_key"]:
                     modality_config["service_key"] = resolved["api_key"]
+                if resolved.get("voice_id"):
+                    modality_config["voice_id"] = resolved["voice_id"]
                 client_kwargs[f"{modality}_binding_name"] = resolved["binding_name"]
                 client_kwargs[f"{modality}_binding_config"] = modality_config
                 modality_label = {"tti": "Image Generation", "tts": "Speech Synthesis", "stt": "Transcription"}[modality]
@@ -1383,9 +1409,31 @@ def build_environment_context(config: CodeAgentConfig) -> str:
         except Exception:
             pass
 
+    # Current local date/time so the model never guesses "now".
+    from datetime import datetime as _datetime
+    _now = _datetime.now()
+    _tz = _now.astimezone().tzname() or "local"
+    _date_str = _now.strftime("%Y-%m-%d")
+    _time_str = _now.strftime("%H:%M:%S")
+    _weekday = _now.strftime("%A")
+    _date_time_info = f"{_date_str} {_time_str} ({_weekday}, {_tz})"
+
+    try:
+        import getpass as _getpass
+        _user = _getpass.getuser()
+    except Exception:
+        _user = "unknown"
+    try:
+        import socket as _socket
+        _host = _socket.gethostname()
+    except Exception:
+        _host = "unknown"
+
     return f"""
 === ENVIRONMENT CONTEXT ===
+- Current Date/Time: {_date_time_info}
 - OS: {os_name} | Python: {python_version} | Shell: `{shell_cmd}` | Separator: `{path_sep}`{git_branch_info}
+- User: `{_user}` | Host: `{_host}` | Working Dir: `{workspace_root}`
 - Execution: Use `python script.py` to run scripts. All relative paths resolve from workspace root '.'.
 - Transient Scripts: Place temporary experiments in `.lollms_code{path_sep}scripts{path_sep}`.
 === END ENVIRONMENT CONTEXT ===
@@ -1491,8 +1539,12 @@ def create_coding_personality(config: CodeAgentConfig, client: LollmsClient) -> 
     ASCIIColors.rich_print(" [green]✓[/green]")
 
     has_tti = hasattr(client, 'tti') and client.tti is not None
-    has_tts = hasattr(client, 'tts') and client.tts is not None
-    has_stt = hasattr(client, 'stt') and client.stt is not None
+    # In voice mode the pipeline speaks replies and transcribes the mic, so the
+    # LLM must not be told about (nor offered) the TTS/STT tools — otherwise it
+    # calls tool_text_to_speech every turn (with empty args → failure spam).
+    _voice_mode = bool(getattr(config, "voice_mode", False))
+    has_tts = (not _voice_mode) and hasattr(client, 'tts') and client.tts is not None
+    has_stt = (not _voice_mode) and hasattr(client, 'stt') and client.stt is not None
 
     caps = CapabilityFlags(
         enable_sub_agents=config.enable_sub_agents,
@@ -1992,6 +2044,22 @@ class StreamRenderer:
                     return
 
                 params = meta.get("parameters", {})
+                # De-duplicate consecutive identical TOOL_START events (same tool +
+                # same params) arriving from multiple emission paths — printing the
+                # parameter table twice is pure noise. A short time window keeps a
+                # genuine later repeat of the same call visible.
+                try:
+                    _sig = (
+                        str(tool_name),
+                        json.dumps(params, sort_keys=True, default=str) if isinstance(params, dict) else str(params),
+                    )
+                    _now = time.time()
+                    _last = getattr(self, "_last_tool_start_sig", None)
+                    if _last and _last[0] == _sig and (_now - _last[1]) < 5.0:
+                        return
+                    self._last_tool_start_sig = (_sig, _now)
+                except Exception:
+                    pass
                 content_parts = []
 
                 if tool_name == "tool_execute_shell_command" and isinstance(params, dict) and "command" in params:
@@ -2570,6 +2638,13 @@ class StreamRenderer:
             ASCIIColors.rich_print(f"[dim]{chunk}[/dim]", end="")
             sys.stdout.flush()
         elif msg_type == MSG_TYPE.MSG_TYPE_INFO:
+            if meta and meta.get("voice_user_transcript"):
+                # Voice mode: show the user's transcription in the stream.
+                ASCIIColors.rich_print(
+                    f"[bold cyan]🎤 You:[/bold cyan] {chunk}"
+                )
+                sys.stdout.flush()
+                return True
             if meta and meta.get("tool_progress"):
                 stream_name = meta.get("stream", "stdout")
                 prefix_color = "dim" if stream_name == "stdout" else "red"
@@ -5040,6 +5115,22 @@ Examples:
     )
 
     parser.add_argument("-i", "--interactive", action="store_true", help="Start in interactive REPL mode.")
+    parser.add_argument(
+        "--play", dest="play", action="store_true", default=True,
+        help="Play the assistant's spoken reply in voice mode (default: on).",
+    )
+    parser.add_argument(
+        "--no-play", dest="play", action="store_false",
+        help="Do NOT play TTS audio in voice mode (still synthesizes + saves WAVs).",
+    )
+    parser.add_argument(
+        "--audio", nargs="?", const="__MIC__", default=None, metavar="FILE",
+        help=(
+            "Voice mode: talk to the agent (STT → LLM → TTS). Requires both an STT and a TTS "
+            "binding to be configured. Speak after the 🎤 prompt (VAD auto-stops on pause). "
+            "Optionally pass an audio FILE to transcribe a single clip instead of the microphone."
+        ),
+    )
     parser.add_argument("--workspace", type=str, default=None, help="Path to the workspace directory. Defaults to current working directory.")
     parser.add_argument(
         "--attach", action="append", dest="attach_files", metavar="PATH", default=[],
@@ -5178,6 +5269,10 @@ def main():
         return _handle_instances_command(args)
 
     config = CodeAgentConfig.load(args)
+    # Voice mode flag: set BEFORE create_coding_personality() so the personality
+    # does not expose the TTS/STT tools to the LLM (the voice pipeline owns them).
+    if getattr(args, "audio", None) is not None:
+        config.voice_mode = True
 
     # First-time configuration gate.
     #
@@ -5279,6 +5374,25 @@ def main():
         if _n_att:
             ASCIIColors.green(f"📎 {_n_att} attachment(s) loaded into context.")
     config.save()
+
+    if getattr(args, "audio", None) is not None:
+        # ── Voice mode: STT → chat() → TTS.
+        # Both modalities are mandatory; fail fast with an actionable message
+        # instead of silently degrading to a text REPL.
+        if not config.is_configured(require_llm=True, require_tts=True, require_stt=True):
+            ASCIIColors.red(
+                "\n❌ --audio (voice mode) needs a TTS binding AND an STT binding.\n"
+                "   Run  lollms-config  to add both, then retry with --audio."
+            )
+            return 1
+        from lollms_client.apps.lollms_code.cli_voice import run_voice_interactive
+
+        audio_file = None if args.audio == "__MIC__" else args.audio
+        return run_voice_interactive(
+            personality, client, config,
+            audio_file=audio_file,
+            play=getattr(args, "play", True),
+        )
 
     if mode == "single":
         return run_single_prompt(personality, client, args.prompt, config)

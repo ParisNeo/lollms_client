@@ -58,11 +58,14 @@ Every turn prints its per-stage timings, and a **session timing** table
 (STT / LLM / TTS / playback — total, average, share, slowest stage) is shown at
 the end (`--no-stats` disables).
 
-The LLM reply is **streamed** and spoken **sentence-by-sentence**: tokens are
-split into sentences as they arrive, each sentence is synthesized on a worker
-thread, and playback starts as soon as the first sentence is ready — the
-assistant begins talking well before the full answer finishes. Pass
-`--no-stream` to wait for the complete reply and synthesize it in one go.
+The LLM reply is **streamed** and spoken **sentence-by-sentence** by a buffered,
+parallel speech engine (`_voice_audio.py`, ported from lollms-code's voice mode):
+three concurrent stages — **chunker → TTS synth → playback** — run over queues,
+so synthesis of the next sentence overlaps playback of the current one. Chunks
+play **gaplessly** through a single persistent output stream (one
+`sounddevice.OutputStream` per reply, no per-chunk device reopen), and barge-in
+aborts synthesis + playback instantly. Pass `--no-stream` to wait for the
+complete reply and synthesize it in one go.
 
 STT and TTS run behind **persistent audio.cpp servers** (`audiocpp_server`,
 model loaded once per role) so nothing is reloaded per turn — warm turns are

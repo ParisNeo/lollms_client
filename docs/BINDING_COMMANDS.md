@@ -382,6 +382,196 @@ When adding a binding or a command:
 
 ---
 
+## 7. Profile commands (`profile_commands:`)
+
+So far a *binding command* acts on the **binding instance** (install the runtime,
+download a model, unload, …). But many operations act on a **single model
+profile** — they read or change that profile's configuration or drive a
+profile-specific feature:
+
+- a TTS model may **clone a voice** by uploading/recording a clip, or require the
+  user to **pick from a static voice catalogue**;
+- an image generator may expose **per-profile style/LoRA selection**;
+- a music generator may let the user **choose a preset/song template**;
+- an LLM profile may carry **per-profile tuning knobs** the user can change with
+  one click.
+
+These are **profile commands**, declared in a peer block **`profile_commands:`**
+of the same `description.yaml`:
+
+```yaml
+profile_commands:
+  - name: upload_voice          # ⇒ binding.upload_voice(profile=<profile>, **params)
+    title: Upload / Clone Voice
+    description: "Register a reference clip to clone a voice for THIS profile."
+    parameters:
+      - name: voice_path
+        type: audio             # rich type → UI can offer an audio picker / recorder
+        widget: audio-recorder  # optional explicit widget hint
+        mandatory: true
+      - name: voice_name
+        type: str
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+    co_commands:
+      - method: list_voices_for_profile     # hook receives the profile
+
+  - name: set_voice
+    title: Set Profile Voice
+    parameters:
+      - name: voice
+        type: voice
+        options_from: list_voices_for_profile   # dynamic, profile-aware
+        mandatory: true
+    co_commands:
+      - method: list_voices_for_profile
+```
+
+### 7.1 The invocation contract
+
+A profile command `foo` is invoked as:
+
+```python
+binding.foo(profile=<profile dict>, **params)
+```
+
+- The **full profile dict** is passed as the `profile` keyword argument. The
+  runner injects it only when the method signature declares a `profile`
+  parameter (or accepts `**kwargs`), so a method that does not care about the
+  profile still works unchanged.
+- The profile dict aggregates every per-profile config key (lower-cased) plus an
+  `alias` entry — e.g. `{"alias": "my_voice", "binding_alias": "xtts1",
+  "model_name": "xtts_v2", "voice": "af_heart", ...}`.
+- The rest of the contract (return shape, `callback`/`progress_callback`,
+  `request_input`, `interactive`, `templates`) is **identical** to binding
+  commands.
+
+### 7.2 Dynamic, profile-aware parameter hooks
+
+Parameters may compute their **options** or **default** at runtime — and those
+hooks receive the whole profile so they know which model they act for:
+
+| Param key | Meaning |
+|---|---|
+| `options_from: <method>` | Name of a binding method that returns the option list (list, tuple or dict). Called with `profile=` when it accepts it. |
+| `default_from: <method>` | Name of a binding method that computes the default value (e.g. the profile's current voice). Called with `profile=`. |
+| `show_if: {other: value\|[values]}` | Conditional visibility (AND across keys). |
+| `widget: <name>` | Optional explicit widget hint (e.g. `audio-recorder`). |
+| `is_secret: true` | Render as a masked field. |
+
+The hooks are dispatched through `lollms_command_schema.invoke_profile_aware(fn,
+profile)`, which inspects the signature and forwards `profile` only when the
+callable accepts it. A `co_command`/`co_commands` entry may likewise name a
+profile-aware method (e.g. `list_voices_for_profile`) to render live context.
+
+```python
+class XTTSClientBinding(LollmsTTSBinding):
+    def list_voices_for_profile(self, profile=None):
+        return self.list_voices()            # receives the profile
+
+    def set_voice(self, voice, profile=None):
+        ...                                   # update the profile's voice
+```
+
+### 7.3 Parameter type vocabulary (cross-binding)
+
+The same normalized vocabulary applies to binding **and** profile commands so a
+UI knows how to render each control:
+
+| Type | UI hint |
+|---|---|
+| `str`, `int`, `float`, `bool` | text / number / switch |
+| `file`, `dir` | file / directory picker |
+| `audio` | audio picker **or recorder** (pair with `widget: audio-recorder`) |
+| `image` | image picker / preview |
+| `voice` | voice id from a catalogue (like `select`, with preview) |
+| `select` | closed dropdown (static `options` or dynamic `options_from`) |
+| `multiselect` | several values from a closed choice |
+| `password` | masked input |
+| `textarea` | multi-line text |
+| `json` | editable JSON blob |
+| `color` | colour value |
+
+### 7.4 Rich output envelope (`outputs`)
+
+A command may keep the simple `{"status": bool, "message": str}` contract and
+**additionally** return a rich `outputs` list so an advanced UI can render
+media, files, or live option lists. Every entry is a small dict with a `type`
+from this cross-binding vocabulary:
+
+| Output `type` | Documented keys |
+|---|---|
+| `text` | `{type, text, title?}` |
+| `markdown` | `{type, markdown, title?}` |
+| `json` | `{type, value, title?}` |
+| `table` | `{type, columns?, rows: [...]}` |
+| `file`, `path` | `{type, path, label?, mime?}` |
+| `url`, `link` | `{type, url, href?, label?}` |
+| `image` | `{type, src\|path\|data, mime?, label?, width?, height?}` |
+| `audio` | `{type, src\|path\|data, mime?, label?, sample_rate?, duration_s?}` |
+| `video` | `{type, src\|path\|data, mime?, label?, poster?}` |
+| `options` | `{type, name, options: [{value, label?, preview?}], selected?, target_param?, label?}` |
+| `action` | `{type, action, label?, args?}` |
+| `progress` | `{type, stage?, message?, completed?, total?, percent?}` |
+
+Example: a voice-clone command returns both a playable reference clip and a
+suggested follow-up action:
+
+```python
+return {
+    "status": True,
+    "message": f"Voice '{assigned}' uploaded.",
+    "outputs": [
+        {"type": "text",  "text": f"Voice '{assigned}' uploaded."},
+        {"type": "audio", "path": str(voice_file), "label": "Reference clip"},
+        {"type": "action", "action": "set_profile_param",
+         "args": {"profile": profile.get("alias"), "parameter": "voice", "value": assigned}},
+    ],
+}
+```
+
+A `set_voice` command returns the live `options` list so a UI can refresh its
+dropdown immediately:
+
+```python
+{"status": True, "message": "Voice selected.",
+ "outputs": [{"type": "options", "name": "voice", "selected": voice,
+              "options": [{"value": v, "label": v} for v in voices]}]}
+```
+
+The helpers `extract_rich_outputs(result)` and `is_command_success(result)` in
+`lollms_command_schema` let any front-end consume the envelope uniformly.
+
+### 7.5 How the consumers handle profile commands
+
+- **`LollmsBaseBinding.get_profile_command_help(command_name=None)`** returns the
+  normalized `profile_commands` (each with `scope="profile"`), mirroring
+  `get_command_help()` for binding commands.
+- **`lollms_config_api.get_profile_commands(modality, binding_name)`** returns the
+  profile-command declarations; `get_binding_commands` now returns only the
+  binding-scope commands (each entry carries a `scope` field).
+- **CLI wizard**: the *Edit profile* menu gains an **⚙️ Run profile commands** entry
+  (`_profile_commands_menu` → `_execute_binding_command(..., profile=...)`).
+  Parameter collection uses the profile-aware resolvers and the outcome renderer
+  prints the rich `outputs` legibly.
+- **lollms-code GUI**: the command dialog merges both scopes, shows a **profile
+  selector** when profile commands exist, renders dedicated widgets for the rich
+  parameter types, forwards the profile to hooks and to the command, and renders
+  the rich `outputs` (audio player, image, download link, option list, table).
+- **lollms-code voice (audio) mode**: `cli_voice._resolve_selected_voice` reads
+  the active TTS profile's voice (`voice_id` for audio.cpp, `voice`/`voice_name`
+  for others) and wraps the TTS binding in `_VoiceSelectingTTS`, which injects
+  `voice=<selected>` into every `generate_audio(text)` call when the binding
+  accepts a `voice` parameter. Selecting a voice in the profile (the **Set
+  Profile Voice** profile command) therefore drives voice-mode speech everywhere;
+  the prompt-audio cache key follows the voice so a change invalidates it.
+
+---
+
 ## Quick reference
 
 | Need | Where |
@@ -389,13 +579,16 @@ When adding a binding or a command:
 | Manifest file | `src/lollms_client/<modality>_bindings/<binding>/description.yaml` |
 | Global params | `global_input_parameters` → `binding_config` |
 | Per-model params | `model_input_parameters` (legacy `model_profiles_input_parameters` merged) → profile kwargs |
-| Commands | `commands[]` → `binding.<name>(**params)` |
-| Help on the instance | `binding.get_command_help()` / `binding.get_command_help("name")` |
+| Binding commands | `commands[]` → `binding.<name>(**params)` |
+| Profile commands | `profile_commands[]` → `binding.<name>(profile=<profile>, **params)` |
+| Command schema module | `lollms_client.lollms_command_schema` (normalizers, vocabularies, profile-aware hooks, rich outputs) |
+| Help on the instance | `binding.get_command_help()` / `binding.get_profile_command_help()` |
 | Read manifest without instantiating | `lollms_bindings_utils.get_binding_desc(binding, modality)` |
 | Discover binding names | `lollms_bindings_utils.list_bindings(modality)` |
 | Manager | `LollmsLLMBindingManager().get_available_bindings()` |
-| Headless schema / commands | `get_binding_schema`, `get_model_profile_schema`, `get_binding_commands` in `lollms_config_api.py` |
-| Wizard command runner | `_commands_menu` → `_execute_binding_command` in `lollms_config_cli_env.py` |
-| Return contract | `{"status": bool, "message": str, ...}` |
+| Headless schema / commands | `get_binding_schema`, `get_model_profile_schema`, `get_binding_commands`, `get_profile_commands` in `lollms_config_api.py` |
+| Wizard command runner | `_commands_menu` / `_profile_commands_menu` → `_execute_binding_command` in `lollms_config_cli_env.py` |
+| Return contract | `{"status": bool, "message": str, ...}` + optional rich `outputs[]` |
 | Progress hook | `callback(data)` / `progress_callback(data)` with `status/message/completed/total` (or `stage/downloaded`) |
 | Interactive hook | `request_input(spec)` with `{title, message, fields[]}` |
+| Dynamic param hooks | `options_from` / `default_from` (profile-aware), `show_if`, `widget`, `is_secret` |

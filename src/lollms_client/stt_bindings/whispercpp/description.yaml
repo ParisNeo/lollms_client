@@ -49,3 +49,43 @@ model_input_parameters:
     description: "The path to the Whisper GGUF model file (e.g., 'ggml-base.bin')."
     mandatory: true
     default: ""
+commands:
+  - name: define_voice_summon
+    title: Define Voice Summon Word (Voice Enrollment)
+    description: "Record a few samples of YOUR voice saying the summon word, embed them into a speaker template so the assistant tells your voice apart from other voices, and save it."
+    interactive: true
+    parameters:
+      - name: summon_word
+        type: str
+        description: "The word/phrase you will say to summon the assistant (e.g. 'Hey Lollms'). Leave blank to be asked."
+        mandatory: false
+        default: ""
+      - name: samples
+        type: int
+        description: "Number of recordings to take for the speaker template."
+        mandatory: false
+        default: 3
+      - name: sample_seconds
+        type: float
+        description: "Duration of each recording in seconds."
+        mandatory: false
+        default: 2.0
+      - name: similarity_threshold
+        type: float
+        description: "Speaker-match threshold 0..1 (higher = stricter, fewer false triggers)."
+        mandatory: false
+        default: 0.55
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+  - name: clear_voice_summon
+    title: Clear Voice Summon Word
+    description: "Delete the enrolled voice summon template (un-enroll your voice)."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str

@@ -258,14 +258,62 @@ class XTTSClientBinding(LollmsTTSBinding):
         response.raise_for_status()
         return response.json().get("voices", [])
 
+    def list_voices_for_profile(self, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+        """Profile-aware ``options_from`` hook: the selectable voices for a profile.
+
+        Receives the full profile so a bindings can filter/normalise what it
+        offers per model. XTTS exposes the same server voice catalogue for every
+        profile, so this simply delegates to :meth:`list_voices`.
+        """
+        return [v for v in self.list_voices() if isinstance(v, str) and v.strip()]
+
+    def set_voice(self, voice: str, profile: Optional[Dict[str, Any]] = None) -> dict:
+        """Profile command: select the voice a profile uses for synthesis.
+
+        Returns a rich ``outputs`` envelope containing the live option list so a
+        UI can refresh its voice dropdown after the selection.
+        """
+        voices: List[str] = []
+        try:
+            voices = self.list_voices_for_profile(profile)
+        except Exception:
+            voices = []
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
+
     def list_models(self, **kwargs) -> list:
         return ["tts_models/multilingual/multi-dataset/xtts_v2"]
 
-    def upload_voice(self, voice_path: str, voice_name: Optional[str] = None) -> dict:
+    def upload_voice(self, voice_path: str, voice_name: Optional[str] = None,
+                     profile: Optional[Dict[str, Any]] = None) -> dict:
+        """Profile command: upload / clone a voice for a profile.
+
+        The reference clip is registered on the XTTS server. When ``profile`` is
+        provided and the upload succeeds, the resulting voice name is written
+        back into the profile's ``voice`` parameter (when writable) and a rich
+        ``audio`` output (the reference clip) is included so a UI can play it
+        back for confirmation.
+        """
         self.ensure_server_is_running(True)
         voice_file = Path(voice_path)
         if not voice_file.exists():
-            return {"success": False, "voice_name": None, "message": f"Voice file not found: {voice_path}"}
+            return {"status": False, "success": False, "voice_name": None,
+                    "message": f"Voice file not found: {voice_path}"}
 
         with open(voice_file, "rb") as f:
             files = {"voice_file": (voice_file.name, f, f"audio/{voice_file.suffix.lstrip('.')}")}
@@ -278,7 +326,29 @@ class XTTSClientBinding(LollmsTTSBinding):
                 timeout=60
             )
             response.raise_for_status()
-            return response.json()
+            payload = response.json()
+
+        assigned = payload.get("voice_name") or voice_name or voice_file.stem
+        ok = payload.get("success", payload.get("status", True))
+        result = dict(payload)
+        result.setdefault("status", bool(ok))
+        result["voice_name"] = assigned
+        result.setdefault("message", f"Voice '{assigned}' uploaded successfully.")
+
+        # Reflect the clone into the profile so the UI can persist it.
+        outputs: List[Dict[str, Any]] = [
+            {"type": "text", "text": str(result.get("message"))},
+            {"type": "audio", "path": str(voice_file), "label": f"Reference clip ({assigned})"},
+        ]
+        if isinstance(profile, dict):
+            outputs.append({
+                "type": "action",
+                "action": "set_profile_param",
+                "label": f"Set profile voice to '{assigned}'",
+                "args": {"profile": profile.get("alias"), "parameter": "voice", "value": assigned},
+            })
+        result["outputs"] = outputs
+        return result
 
     # ── Resource management contract ────────────────────────────────────────
     def is_local(self) -> bool:

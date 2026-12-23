@@ -324,6 +324,146 @@ class LollmsSTTBinding(LollmsBaseBinding):
         """
         return {"status": False, "message": "Not implemented"}
 
+    # ── Voice summon-word enrollment (wizard command `define_voice_summon`) ──
+
+    def voice_summon_template_path(self):
+        """Canonical path of the persisted voice summon-word template."""
+        from lollms_client.lollms_voice_detection import summon_template_path
+        return summon_template_path(getattr(self, "lollms_data_folder", None) or None)
+
+    def define_voice_summon(
+        self,
+        summon_word: str = "",
+        samples: int = 3,
+        sample_seconds: float = 2.0,
+        similarity_threshold: float = 0.55,
+        sample_files: Optional[List[str]] = None,
+        request_input: Optional[Callable] = None,
+        callback: Optional[Callable] = None,
+    ) -> Dict[str, Any]:
+        """Enrolls the USER's voice for the summon word (wizard command).
+
+        Records a few samples of the user saying the summon word, embeds them
+        into a speaker template and persists it (see
+        :func:`lollms_voice_detection.summon_template_path`). The resulting
+        :class:`~lollms_client.lollms_voice_detection.WakeWordDetector` matches
+        the template by speaker-embedding similarity, so it triggers on *this*
+        user's voice and not on other voices or ambient noise.
+
+        Args:
+            summon_word: The word/phrase the user will say (asked if empty).
+            samples: How many recordings to take (>= 1).
+            sample_seconds: Duration of each recording.
+            similarity_threshold: Detector trigger threshold (0..1).
+            sample_files: Optional list of pre-recorded WAV paths (skips the
+                microphone — handy for scripting/tests).
+            request_input: Optional wizard hook ``spec -> str`` used mid-run.
+            callback: Optional progress hook ``fn(fraction, info)``.
+        """
+        from lollms_client.lollms_voice_detection import (
+            WakeWordDetector,
+            record_audio_clip,
+        )
+
+        def _progress(fraction: float, info: str) -> None:
+            if callable(callback):
+                try:
+                    callback(fraction, info)
+                except Exception:
+                    pass
+
+        # 1. Ask for the summon word when it wasn't supplied.
+        word = (summon_word or "").strip()
+        if not word and callable(request_input):
+            try:
+                word = str(
+                    request_input({
+                        "type": "text",
+                        "title": "Voice summon word",
+                        "prompt": "Type the word/phrase you will say to summon the assistant (e.g. 'Hey Lollms'):",
+                    }) or ""
+                ).strip()
+            except Exception:
+                word = ""
+        if not word:
+            return {"status": False, "message": "No summon word provided — enrollment cancelled."}
+
+        count = max(1, int(samples))
+        clips: List[bytes] = []
+
+        # 2. Collect samples — from WAV files when supplied, else from the mic.
+        if sample_files:
+            for path in sample_files:
+                try:
+                    data = Path(str(path)).expanduser().read_bytes()
+                except Exception as exc:
+                    return {"status": False, "message": f"Could not read sample '{path}': {exc}"}
+                clips.append(data)
+        else:
+            for i in range(count):
+                _progress(i / (count + 1), f"Recording sample {i + 1}/{count} — say “{word}” now…")
+                try:
+                    clips.append(record_audio_clip(sample_seconds))
+                except Exception as exc:
+                    return {"status": False, "message": f"Recording failed: {exc}"}
+
+        # 3. Build the speaker template from the samples.
+        _progress(count / (count + 1), "Building the speaker template…")
+        detector = WakeWordDetector(
+            similarity_threshold=similarity_threshold,
+            summon_word=word,
+        )
+        good = 0
+        for clip in clips:
+            if detector.add_template_sample(clip):
+                good += 1
+        if good == 0 or not detector.has_template:
+            return {
+                "status": False,
+                "message": (
+                    "The recordings were too short/silent to build a speaker template "
+                    f"(need at least ~0.25 s of voiced audio per sample; got {len(clips)} clip(s))."
+                ),
+            }
+
+        # 4. Persist the template.
+        path = self.voice_summon_template_path()
+        try:
+            detector.save(path)
+        except Exception as exc:
+            return {"status": False, "message": f"Could not save the template to '{path}': {exc}"}
+        _progress(1.0, "Voice summon word enrolled.")
+        return {
+            "status": True,
+            "message": (
+                f"Voice summon word '{word}' enrolled from {good}/{len(clips)} sample(s). "
+                f"Template saved to: {path}"
+            ),
+            "summon_word": word,
+            "template_path": str(path),
+            "samples": good,
+        }
+
+    def load_voice_summon_detector(self):
+        """Loads the persisted summon-word detector, or ``None`` if not enrolled."""
+        from lollms_client.lollms_voice_detection import WakeWordDetector
+        path = self.voice_summon_template_path()
+        if not path.is_file():
+            return None
+        try:
+            return WakeWordDetector.load(path)
+        except Exception:
+            return None
+
+    def clear_voice_summon(self) -> Dict[str, Any]:
+        """Deletes the persisted summon-word template (un-enrolls the user)."""
+        path = self.voice_summon_template_path()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            return {"status": False, "message": f"Could not delete '{path}': {exc}"}
+        return {"status": True, "message": f"Voice summon template removed ({path})."}
+
 class LollmsSTTBindingManager:
     """Manages STT binding discovery and instantiation."""
 

@@ -1503,10 +1503,21 @@ class ModelSwitcher:
         try:
             # For local bindings with load_model/unload_model
             if hasattr(llm, 'unload_model') and hasattr(llm, 'load_model'):
-                try:
-                    llm.unload_model()
-                except Exception:
-                    pass
+                # Shared-server-aware bindings (llama_cpp_server: registry-based
+                # attach + LRU capacity) MUST NOT be force-unloaded here —
+                # unload_model() with no args kills EVERY running server of the
+                # binding, including one another lollms-code instance is using.
+                # Such bindings attach to an already-running model or evict the
+                # LRU themselves when capacity requires it.
+                _supports_sharing = (
+                    hasattr(llm, 'is_model_loaded')
+                    and hasattr(llm, 'get_loaded_models')
+                )
+                if not _supports_sharing:
+                    try:
+                        llm.unload_model()
+                    except Exception:
+                        pass
                 success = llm.load_model(model_name)
                 if not success:
                     # Try to restore original
@@ -1898,7 +1909,7 @@ class BindingToolsBuilder:
 
     @staticmethod
     def _make_tts_tool(tts_binding, workspace_path: Optional[Path]) -> Dict[str, Any]:
-        def tool_text_to_speech(text: str, voice: str = "", language: str = "en", file_name: str = "") -> dict:
+        def tool_text_to_speech(text: str = "", voice: str = "", language: str = "en", file_name: str = "") -> dict:
             """
             Convert text to speech audio using the TTS binding.
 
@@ -1908,6 +1919,12 @@ class BindingToolsBuilder:
                 language (str, optional): Language code (e.g., 'en', 'fr'). Defaults to 'en'.
                 file_name (str, optional): Output filename (without extension). Auto-generated if empty.
             """
+            # Self-heal: the model sometimes emits an argument-less/empty-arg
+            # call (<tool_text_to_speech/>). Coerce to a clean error dict instead
+            # of crashing the whole tool dispatch with a TypeError.
+            text = text if isinstance(text, str) else ""
+            if not text.strip():
+                return {"success": False, "error": "TTS failed: no text provided to synthesize."}
             try:
                 audio_bytes = tts_binding.generate_audio(text=text, voice=voice or None, language=language)
                 if not audio_bytes:
@@ -5575,8 +5592,8 @@ class LollmsPersonality:
                 f"[SYSTEM DIRECTIVE: You wrote conversational text without executing an action tag or emitting `<done/>`.{recent_ctx}\n"
                 "Conversational declarations and apologies DO NOT execute tools or create files.\n"
                 "MANDATORY: Output the functional XML tag (`<tool>`, `<generate_image>`, `<artifact>`, `<unlock_file>`) as the FIRST token of your reply NOW.\n"
-                "- If generating an image: `<generate_image>prompt</generate_image>` or `<tool>{{\"name\": \"tool_generate_image\", \"parameters\": {{\"prompt\": \"...\"}}}}</tool>`\n"
-                "- If running tests/commands: `<tool>{{\"name\": \"tool_execute_shell_command\", \"parameters\": {{\"command\": \"...\"}}}}</tool>`\n"
+                "- If generating an image: `<generate_image>prompt</generate_image>` or `<tool name=\"tool_generate_image\"><prompt>...</prompt></tool>`\n"
+                "- If running tests/commands: `<tool name=\"tool_execute_shell_command\"><command>...</command></tool>`\n"
                 "- If modifying code: `<artifact name=\"file.py\">...</artifact>`\n"
                 "DO NOT apologize. DO NOT write another introductory sentence. Output the XML tag NOW.]"
             )
@@ -9091,7 +9108,7 @@ JSON:"""
                 "### FEW-SHOT EXECUTION PATTERNS (MANDATORY DEMONSTRATIONS):\n"
                 "User: \"Execute the migration plan mapping.yaml\"\n"
                 "Assistant:\n"
-                "<tool>{\"name\": \"tool_organize_files_from_plan\", \"parameters\": {\"plan_file\": \"mapping.yaml\", \"move_files\": true}}</tool>\n\n"
+                "<tool name=\"tool_organize_files_from_plan\">\n<plan_file>mapping.yaml</plan_file>\n<move_files>true</move_files>\n</tool>\n\n"
                 "User: \"Create hello.py\"\n"
                 "Assistant:\n"
                 "<artifact name=\"hello.py\" type=\"code\" language=\"python\">\n"
@@ -9202,7 +9219,8 @@ JSON:"""
             compact_tools = getattr(self, 'compact_tool_descriptions', False)
             tool_sections = [
                 "\n=== ACTIVE TOOLS (Lean Schema) ===",
-                "Emit on a clean line: `<tool>{\"name\": \"...\", \"parameters\": {...}}</tool>`\n"
+                "Emit on a clean line: `<tool name=\"tool_name\"><param>value</param></tool>` "
+                "(name in the `name` attribute, one child tag per parameter, bodies verbatim)\n"
             ]
             rendered_count = 0
 
@@ -9327,6 +9345,18 @@ JSON:"""
                 docs_scope = ""
 
         parts = [sys_prompt]
+        # Current date/time — small models otherwise echo "what time is it?"
+        # back verbatim because they have no clock. One short, always-fresh line.
+        try:
+            _now_block = (
+                f"=== CURRENT DATE & TIME ===\n"
+                f"Now: {time.strftime('%Y-%m-%d %H:%M')} "
+                f"({time.strftime('%A')}), local time {time.strftime('%Z') or 'local'}.\n"
+                f"Use this for any time/date question ('what time is it', 'today', 'tomorrow', etc.)."
+            )
+            parts.append(_now_block)
+        except Exception:
+            pass
         if onboarding_block:
             parts.append(onboarding_block)
         if operating_protocol:
@@ -10312,7 +10342,7 @@ JSON:"""
                     f"[SYSTEM DIRECTIVE: USER CONFIRMED PLAN APPROVAL]\n"
                     f"The user approved the migration plan '{plan_file}'.\n"
                     f"You MUST now execute Phase 4 immediately:\n"
-                    f"Call `<tool>{{\"name\": \"tool_organize_files_from_plan\", \"parameters\": {{\"plan_file\": \"{plan_file}\", \"move_files\": true}}}}</tool>` as your very first token now!\n"
+                    f"Call `<tool name=\"tool_organize_files_from_plan\">\n<plan_file>{plan_file}</plan_file>\n<move_files>true</move_files>\n</tool>` as your very first token now!\n"
                     f"Do NOT output conversational preambles or step lists without the tool call tag."
                 )
 
@@ -10331,6 +10361,11 @@ JSON:"""
         workspace_changes: List[Dict[str, Any]] = []
         base_temperature = temperature
         active_temperature = temperature
+        # How many times we have re-prompted the model for a user-facing answer
+        # after it emitted a silent <done/> following tool work. Bounded so a
+        # stubborn model cannot spin forever.
+        silent_done_nudges = 0
+        _MAX_SILENT_DONE_NUDGES = 2
 
         consecutive_connection_errors = 0
         last_connection_error_desc = ""
@@ -10978,7 +11013,10 @@ JSON:"""
                                     command_str = self._normalize_shell_command(tool_params.get("command", ""))
                                     context_aware_sig = f"{tool_name}::{command_str}"
                                 else:
-                                    normalized_params = dict(tool_params)
+                                    normalized_params = {
+                                        k: (re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else v)
+                                        for k, v in tool_params.items()
+                                    }
                                     param_sig = json.dumps(normalized_params, sort_keys=True, default=str)
                                     context_aware_sig = f"{tool_name}::{param_sig}"
                                     file_name = tool_params.get("file_name", "")
@@ -11032,12 +11070,9 @@ JSON:"""
                                             pass
                                     continue
 
-                                if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback:
-                                    try:
-                                        streaming_callback("", MSG_TYPE.MSG_TYPE_TOOL_START, {"tool_name": tool_name, "parameters": tool_params})
-                                    except Exception as ex:
-                                        ASCIIColors.warning(f"Failed to emit tool start: {ex}")
-
+                                # NOTE: TOOL_START was already emitted by _AgentStreamState at
+                                # parse time (single source of truth). Emitting it again here
+                                # would print the parameter table TWICE per tool call.
                                 try:
                                     tool_res = self._execute_tool(tool_name, tool_params, active_tools)
                                 except Exception as exec_crash:
@@ -11367,9 +11402,12 @@ JSON:"""
                         elif action["type"] == "malformed_json":
                             raw_body = action.get("raw_body", "")
                             fail_msg = (
-                                f"❌ MALFORMED TOOL CALL: The tool payload could not be parsed as valid JSON.\n"
+                                f"❌ MALFORMED TOOL CALL: The `<tool>` block could not be parsed.\n"
                                 f"Raw payload:\n```\n{raw_body[:400]}\n```\n"
-                                "You MUST use valid JSON inside the tool tag: `<tool>{\"name\": \"...\", \"parameters\": {...}}</tool>`."
+                                "Use the pure-XML tool format: the tool name goes in the `name` "
+                                "attribute and each parameter is its own child tag with the RAW value "
+                                "(no JSON, no quotes, no escaping):\n"
+                                "`<tool name=\"tool_name\"><param>value</param></tool>`."
                             )
                             action_reports.append(fail_msg)
                             if (event_mode.has_callbacks or event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE)) and streaming_callback:
@@ -11639,14 +11677,75 @@ JSON:"""
                         if streaming_callback:
                             streaming_callback(final_response, MSG_TYPE.MSG_TYPE_CHUNK, {})
                     elif round_count == 1:
-                        ASCIIColors.warning(f"[{self.name}] 🚫 Empty response with <done/> detected on round 1. Forcing continuation.")
+                        ASCIIColors.warning(f"[{self.name}] Empty response with <done/> detected on round 1. Forcing continuation.")
+                        _r1_had_actions = bool(
+                            tool_calls_this_turn or workspace_changes or ss.completed_actions
+                        )
+                        if _r1_had_actions:
+                            _r1_nudge = (
+                                "[SYSTEM: You finished your tool work but did not tell the user "
+                                "anything. Reply to the user NOW in plain conversational text — "
+                                "summarize what you found/did and the result. Do NOT call any tool "
+                                "unless it is truly required to answer, and do NOT end with a bare "
+                                "`<done/>` before writing the answer.]"
+                            )
+                        else:
+                            _r1_nudge = (
+                                "[SYSTEM: You emitted `<done/>` without providing any answer or "
+                                "conversational response to the user. You MUST answer the user's "
+                                "message in conversational text first before emitting `<done/>`.]"
+                            )
                         virtual_history.append(SimpleNamespace(
                             sender_type="user",
-                            content="[SYSTEM: You emitted `<done/>` without providing any answer or conversational response to the user. You MUST answer the user's message in conversational text first before emitting `<done/>`.]"
+                            content=_r1_nudge
                         ))
                         ss = _AgentStreamState(callback=streaming_callback, event_mode=event_mode)
                         continue
                     else:
+                        # A silent `<done/>` AFTER real work this turn has a user
+                        # waiting for an answer. The agent must ALWAYS report back
+                        # in conversational text before finishing — so instead of
+                        # accepting a silent termination, nudge the model to write
+                        # its final answer (bounded: a stubborn model can't spin).
+                        had_prior_actions = bool(
+                            tool_calls_this_turn or workspace_changes or ss.completed_actions
+                        )
+                        if had_prior_actions and silent_done_nudges < _MAX_SILENT_DONE_NUDGES:
+                            silent_done_nudges += 1
+                            ASCIIColors.info(
+                                f"[{self.name}] Silent <done/> after action(s) — nudging the "
+                                f"model to write its final answer to the user "
+                                f"({silent_done_nudges}/{_MAX_SILENT_DONE_NUDGES})."
+                            )
+                            virtual_history.append(SimpleNamespace(
+                                sender_type="user",
+                                content=(
+                                    "[SYSTEM: You finished your tool work but did not tell the user "
+                                    "anything. Reply to the user NOW in plain conversational text — "
+                                    "summarize what you found/did and the result. Do NOT call any tool "
+                                    "unless it is truly required to answer, and do NOT end with a bare "
+                                    "`<done/>` before writing the answer.]"
+                                )
+                            ))
+                            ss = _AgentStreamState(callback=streaming_callback, event_mode=event_mode)
+                            continue
+                        if had_prior_actions:
+                            # Nudge budget exhausted — accept the silent finish, but
+                            # still try to recover a prior assistant text as the answer.
+                            if getattr(self, 'debug_mode', False):
+                                ASCIIColors.info(
+                                    f"[{self.name}] Silent <done/> after prior actions and "
+                                    f"{silent_done_nudges} nudge(s) — accepting completion."
+                                )
+                            if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
+                                try:
+                                    streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_END, {
+                                        "round_id": round_count,
+                                        "status": "completed"
+                                    })
+                                except Exception:
+                                    pass
+                            break
                         if getattr(self, 'debug_mode', False):
                             self._dump_error(
                                 error=Exception("Empty clean text after <done/>"),
@@ -11744,7 +11843,14 @@ JSON:"""
                                 command_str = self._normalize_shell_command(tool_params.get("command", ""))
                                 context_aware_sig = f"{tool_name}::{command_str}"
                             else:
-                                normalized_params = dict(tool_params)
+                                # Normalize string values (strip + collapse internal runs of
+                                # whitespace) before hashing the signature — a re-emitted call
+                                # with only cosmetic whitespace differences MUST be deduped
+                                # (small models re-emit near-identical prompts).
+                                normalized_params = {
+                                    k: (re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else v)
+                                    for k, v in tool_params.items()
+                                }
                                 param_sig = json.dumps(normalized_params, sort_keys=True, default=str)
                                 context_aware_sig = f"{tool_name}::{param_sig}"
                                 file_name = tool_params.get("file_name", "")
@@ -11858,7 +11964,7 @@ JSON:"""
                                         f"The command string itself is malformed — it likely contains a hallucinated prompt prefix (e.g. a leading '$', '>' or 'PS>') "
                                         f"or an invalid path separator. Re-emit the tool call with a CLEAN command: no '$' prefix, no prompt symbols, "
                                         f"use forward slashes or escaped backslashes for paths. Example: "
-                                        f"<tool>{{\"name\": \"tool_execute_shell_command\", \"parameters\": {{\"command\": \"type backend/routers/discussion/rag.py\"}}}}</tool>"
+                                        f"<tool name=\"tool_execute_shell_command\">\n<command>type backend/routers/discussion/rag.py</command>\n</tool>"
                                     )
 
                             if tool_success:
@@ -12518,7 +12624,7 @@ JSON:"""
                         "[SYSTEM: CRITICAL FORMAT ERROR. You emitted a tool call using XML self-closing syntax like `<tool_read_document_content file_name=\"...\" />`. "
                         "This is WRONG. The system does NOT execute XML-attribute tool calls. "
                         "You MUST use the JSON format inside a `<tool>` tag. The correct syntax is:\n"
-                        "<tool>{\"name\": \"tool_read_document_content\", \"parameters\": {\"file_name\": \"...\", \"page_or_sheet\": \"...\", \"max_chars\": 15000}}</tool>\n"
+                        "<tool name=\"tool_read_document_content\">\n<file_name>...</file_name>\n<page_or_sheet>...</page_or_sheet>\n<max_chars>15000</max_chars>\n</tool>\n"
                         "Output the corrected tool call NOW using the JSON format. Do NOT repeat the XML syntax.]"
                     )
                 ))
@@ -12611,7 +12717,7 @@ JSON:"""
                     content=(
                         "[SYSTEM GUIDANCE: Please proceed directly with your task.\n"
                         "- If creating or updating files, emit a valid `<artifact name=\"filename.ext\" type=\"code\">...</artifact>` tag.\n"
-                        "- If calling a tool, use `<tool>{\"name\": \"...\", \"parameters\": {...}}</tool>`.\n"
+                        "- If calling a tool, use `<tool name=\"tool_name\"><param>value</param></tool>` (pure XML).\n"
                         "- If awaiting user confirmation or replying conversationally, conclude your response with `<done/>`.\n"
                         "Do not apologize or output introductory apologies.]"
                     )
@@ -12792,8 +12898,7 @@ JSON:"""
                         "WITHOUT invoking any tool.\n"
                         "The pipeline you claim is 'running' WAS NEVER STARTED — you must launch it NOW.\n"
                         "MANDATORY NEXT ACTION: Emit the concrete execution tool call as your FIRST token:\n"
-                        "- To run/verify the script: `<tool>{\"name\": \"tool_execute_shell_command\", "
-                        "\"parameters\": {\"command\": \"python3 <script>.py ...\"}}</tool>`\n"
+                        "- To run/verify the script: `<tool name=\"tool_execute_shell_command\">\n<command>python3 script.py ...</command>\n</tool>`\n"
                         "- If your fix is complete and verified: provide your final answer and emit `<done/>`.\n"
                         "Do NOT emit another trailing-text preamble. EITHER invoke a tool OR emit `<done/>`.]"
                     )
@@ -12863,10 +12968,10 @@ JSON:"""
                     content=(
                         "[SYSTEM DIRECTIVE: You stated an intent to perform an action but did not execute a tag or finish with `<done/>`.\n"
                         "Conversational text DOES NOT execute actions. You MUST emit the functional XML tag as the FIRST token of your reply:\n"
-                        "- To generate an image: `<generate_image>detailed prompt</generate_image>` or `<tool>{\"name\": \"tool_generate_image\", \"parameters\": {\"prompt\": \"...\"}}</tool>`\n"
+                        "- To generate an image: `<generate_image>detailed prompt</generate_image>` or `<tool name=\"tool_generate_image\">\n<prompt>...</prompt>\n</tool>`\n"
                         "- To create/edit code: `<artifact name=\"filename.ext\" type=\"code\">content</artifact>`\n"
                         "- To read files: `<unlock_file>filename</unlock_file>`\n"
-                        "- To run commands: `<tool>{\"name\": \"tool_execute_shell_command\", \"parameters\": {\"command\": \"...\"}}</tool>`\n"
+                        "- To run commands: `<tool name=\"tool_execute_shell_command\"><command>...</command></tool>`\n"
                         "DO NOT apologize. DO NOT write another introductory sentence. Output the XML tag NOW.]"
                     )
                 ))
@@ -12893,7 +12998,7 @@ JSON:"""
                     sender_type="user",
                     content=(
                         "[SYSTEM GUIDANCE: Ensure all functional tags use standard syntax:\n"
-                        "- To call a tool: `<tool>{\"name\": \"...\", \"parameters\": {...}}</tool>`\n"
+                        "- To call a tool: `<tool name=\"tool_name\"><param>value</param></tool>`\n"
                         "- To write a file: `<artifact name=\"...\" type=\"...\">...</artifact>`\n"
                         "Do not apologize or explain formatting errors — output your response directly.]"
                     )
@@ -13156,9 +13261,17 @@ JSON:"""
             if was_cancelled:
                 clean_persisted = (clean_persisted + "\n\n[⏹️ Generation stopped by user]").strip() if clean_persisted else "[⏹️ Generation stopped by user]"
 
-            if clean_persisted and not _is_synthetic_agent_response(clean_persisted):
+            # Always persist the USER turn so the next turn keeps context, even
+            # when the assistant produced no usable text (malformed tool call,
+            # termination, cancelled generation…). Dropping the whole exchange
+            # made the agent look amnesic between turns.
+            if prompt:
+                if clean_persisted and not _is_synthetic_agent_response(clean_persisted):
+                    assistant_persisted = clean_persisted
+                else:
+                    assistant_persisted = "(no final answer was produced for this request)"
                 self._conversation.append({"role": "user", "content": prompt})
-                self._conversation.append({"role": "assistant", "content": clean_persisted})
+                self._conversation.append({"role": "assistant", "content": assistant_persisted})
                 if hasattr(self, "_project_history_file") and self._project_history_file:
                     self.save_history_to_disk(self._project_history_file)
 

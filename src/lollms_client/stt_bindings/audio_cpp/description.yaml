@@ -124,3 +124,98 @@ commands:
         type: bool
       - name: message
         type: str
+  - name: define_voice_summon
+    title: Define Voice Summon Word (Voice Enrollment)
+    description: "Record a few samples of YOUR voice saying the summon word, embed them into a speaker template so the assistant tells your voice apart from other voices, and save it."
+    interactive: true
+    parameters:
+      - name: summon_word
+        type: str
+        description: "The word/phrase you will say to summon the assistant (e.g. 'Hey Lollms'). Leave blank to be asked."
+        mandatory: false
+        default: ""
+      - name: samples
+        type: int
+        description: "Number of recordings to take for the speaker template."
+        mandatory: false
+        default: 3
+      - name: sample_seconds
+        type: float
+        description: "Duration of each recording in seconds."
+        mandatory: false
+        default: 2.0
+      - name: similarity_threshold
+        type: float
+        description: "Speaker-match threshold 0..1 (higher = stricter, fewer false triggers)."
+        mandatory: false
+        default: 0.55
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+  - name: clear_voice_summon
+    title: Clear Voice Summon Word
+    description: "Delete the enrolled voice summon template (un-enroll your voice)."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+
+profile_commands:
+  - name: set_device
+    title: Set Profile Device / GPU Placement
+    description: |
+      Choose THIS profile's transcription placement: backend (auto/best/cpu/
+      cuda/hip/vulkan/metal/sycl/webgpu), device index, device name (e.g.
+      CUDA0) and CPU threads. Overrides the binding-level placement for this ASR
+      model only, so two profiles can run on two different devices.
+    parameters:
+      - name: backend
+        type: str
+        description: "auto | best | cpu | cuda | hip | vulkan | metal | sycl | webgpu"
+        mandatory: false
+        options: ["auto", "best", "cpu", "cuda", "hip", "vulkan", "metal", "sycl", "webgpu"]
+      - name: device
+        type: int
+        description: "Device index (0, 1, ...)."
+        mandatory: false
+      - name: device_name
+        type: str
+        description: "Pick by ggml device name or unique description substring (e.g. CUDA0)."
+        mandatory: false
+      - name: threads
+        type: int
+        description: "CPU worker threads."
+        mandatory: false
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: outputs
+        type: list
+        description: "Rich outputs: text + action to apply the placement to this profile."
+
+  - name: set_language
+    title: Set Profile Transcription Language
+    description: |
+      Pick the language THIS profile transcribes in (auto = detect). Useful when a
+      profile is dedicated to one language so the model skips language detection.
+    parameters:
+      - name: language
+        type: select
+        description: "Language code (auto = detect)."
+        mandatory: true
+        default: "auto"
+        options_from: list_languages_for_profile
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: outputs
+        type: list
+        description: "Rich outputs: live options list + action to apply to this profile."

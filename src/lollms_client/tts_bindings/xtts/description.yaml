@@ -48,25 +48,67 @@ generate_audio_parameters:
     description: "Whether to split the text into sentences for better stability with long inputs."
 
 commands:
+  - name: "list_voices"
+    title: "List Available Voices"
+    description: "Lists the voice names currently available on the XTTS server (static + cloned voices)."
+    parameters: []
+    output:
+      - name: status
+        type: bool
+      - name: voices
+        type: list
+
+profile_commands:
   - name: "upload_voice"
-    title: "Upload Voice"
-    description: "Upload a custom voice file (WAV or MP3) to the server for voice cloning."
+    title: "Upload / Clone Voice"
+    description: |
+      Upload a reference audio clip (WAV or MP3, 5-30 s recommended) to clone a
+      person's voice for THIS profile. The clip is registered on the XTTS server
+      and the resulting voice name is written back into the profile's `voice`
+      parameter so subsequent generation uses it.
     parameters:
       - name: "voice_path"
-        type: "str"
-        description: "Path to the voice file to upload (WAV or MP3, 5-30 seconds recommended)."
+        type: "audio"
+        widget: "audio-recorder"
+        description: "Path to the reference audio file (WAV or MP3). Advanced UIs may record a clip directly."
         mandatory: true
       - name: "voice_name"
         type: "str"
         description: "Optional name for the voice. If not provided, uses the filename."
         mandatory: false
     output:
-      - name: "success"
-        type: "bool"
-        description: "Whether the upload was successful."
-      - name: "voice_name"
-        type: "str"
-        description: "The name assigned to the uploaded voice for use in generation."
-      - name: "message"
-        type: "str"
-        description: "Status message about the upload."
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: voice_name
+        type: str
+        description: "The name assigned to the uploaded voice."
+    co_commands:
+      - method: list_voices_for_profile
+        title: "Current voices"
+
+  - name: "set_voice"
+    title: "Set Profile Voice"
+    description: |
+      Select the voice this profile uses for synthesis. The available choices
+      are computed dynamically for THIS profile (its model/language) via the
+      `list_voices_for_profile` hook, so a UI can render a live dropdown.
+    parameters:
+      - name: "voice"
+        type: "voice"
+        description: "Voice id to use for this profile."
+        mandatory: true
+        options_from: list_voices_for_profile
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+      - name: outputs
+        type: list
+        description: "Rich outputs (options list to refresh the UI)."
+    co_commands:
+      - method: list_voices_for_profile
+        title: "Voices available to this profile"
+

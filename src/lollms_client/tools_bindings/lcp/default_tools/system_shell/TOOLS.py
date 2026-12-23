@@ -471,6 +471,67 @@ def _get_safe_commands() -> set:
         cmds.update({"rm", "cp", "mv", "touch", "grep", "clear", "export", "find", "sort"})
     return cmds
 
+# ── POSIX-on-Windows pre-flight guard ──────────────────────────────────────
+# Small models routinely emit POSIX utilities (`mv`, `cp`, `cat`, `ls`, …)
+# that simply do not exist on the Windows host shell, which then returns an
+# opaque "not recognised" error the model flails on.  This map lets us
+# REFUSE the command *before* running it, with an explicit, actionable
+# replacement so the model can re-emit a valid Windows command immediately.
+_POSIX_ON_WINDOWS_MAP: Dict[str, Tuple[str, str]] = {
+    # utility: (cmd.exe suggestion, PowerShell suggestion)
+    "mv":     ("move <src> <dst>",                  "Move-Item <src> <dst>"),
+    "cp":     ("copy <src> <dst>",                  "Copy-Item <src> <dst>"),
+    "rm":     ("del <file>  (or: rmdir /s /q <dir>)", "Remove-Item <path>"),
+    "cat":    ("type <file>",                        "Get-Content <file>"),
+    "ls":     ("dir  (or: dir /b)",                  "Get-ChildItem"),
+    "touch":  ("type nul > <file>",                  "New-Item -ItemType File <file>"),
+    "grep":   ("findstr <pattern> <file>",           "Select-String <pattern> <file>"),
+    "head":   ("more <file>",                        "Get-Content <file> -First <n>"),
+    "tail":   ("(no cmd equivalent)",                "Get-Content <file> -Tail <n>"),
+    "wc":     ("find /c /v \"\" <file>  (line count)", "Measure-Object -Line"),
+    "find":   ("dir /s /b <pattern>",                "Get-ChildItem -Recurse -Filter <pattern>"),
+    "which":  ("where <program>",                    "Get-Command <program>"),
+    "ps":     ("tasklist",                           "Get-Process"),
+    "kill":   ("taskkill /PID <pid> /F",             "Stop-Process -Id <pid> -Force"),
+    "chmod":  ("(no direct equivalent)",             "icacls <file> /grant <user>:<perms>"),
+    "ln":     ("mklink <link> <target>",             "New-Item -ItemType SymbolicLink -Path <link> -Target <target>"),
+    "sed":    ("(no direct equivalent)",             "PowerShell: (Get-Content <file>) -replace '<a>','<b>'"),
+    "awk":    ("(no direct equivalent)",             "PowerShell or Python - not available in cmd.exe"),
+    "clear":  ("cls",                                "Clear-Host"),
+}
+
+
+def _windows_posix_command_hint(command: str, is_windows: bool) -> Optional[str]:
+    """Returns an actionable re-emit hint when ``command`` is a POSIX utility
+    that will NOT work on Windows cmd.exe.  ``None`` when the command is OK
+    (or looks Windows-native)."""
+    if not is_windows or not isinstance(command, str):
+        return None
+    stripped = command.strip()
+    if not stripped:
+        return None
+    # Only look at the LEADING token (optionally after a prompt-prefix $ / > etc.)
+    head = re.sub(r'^(?:[$>#%]|PS>)\s*', '', stripped)
+    head_parts = head.split()
+    if not head_parts:
+        return None
+    base = os.path.basename(head_parts[0]).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    suggestion = _POSIX_ON_WINDOWS_MAP.get(base)
+    if not suggestion:
+        return None
+    cmd_tip, ps_tip = suggestion
+    return (
+        f"The command '{command}' starts with '{base}', which is a POSIX utility "
+        f"and does NOT exist on Windows cmd.exe.\n"
+        f"Use instead:\n"
+        f"  • cmd.exe:    {cmd_tip}\n"
+        f"  • PowerShell: {ps_tip}\n"
+        f"Re-emit the corrected command."
+    )
+
+
 def _classify_shell_command(command: str) -> tuple[bool, Optional[str]]:
     """
     Evaluates shell command safety in safe mode.
@@ -770,6 +831,18 @@ def tool_execute_shell_command(
     tool_ctx = getattr(env, "tool_context", None) if env else None
     is_windows = platform.system() == "Windows"
     autonomy_level = AUTONOMY_LEVEL
+
+    # ── Pre-flight POSIX-on-Windows guard ─────────────────────────────
+    # Catch a POSIX utility (`mv`, `cp`, `ls`, `cat`, …) BEFORE hitting the
+    # gate or the shell: the model gets an explicit, actionable correction
+    # instead of an opaque "not recognised" crash-message.
+    _posix_hint = _windows_posix_command_hint(command, is_windows)
+    if _posix_hint:
+        return {
+            "success": False,
+            "output": _posix_hint,
+            "error": _posix_hint,
+        }
 
     # ── Foreground timeout resolution (bounded) ──────────────────────────────
     fg_timeout = _FOREGROUND_DEFAULT_TIMEOUT

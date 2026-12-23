@@ -1790,7 +1790,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 f"[SYSTEM DIRECTIVE: USER CONFIRMED PLAN APPROVAL]\n"
                 f"The user approved the migration plan '{plan_file}'.\n"
                 f"You MUST now execute Phase 4 immediately:\n"
-                f"Call `<tool>{{\"name\": \"tool_organize_files_from_plan\", \"parameters\": {{\"plan_file\": \"{plan_file}\", \"move_files\": true}}}}</tool>` as your very first token now!\n"
+                f"Call `<tool name=\"tool_organize_files_from_plan\"><plan_file>{plan_file}</plan_file><move_files>true</move_files></tool>` as your very first token now!\n"
                 f"Do NOT output conversational preambles or step lists without the tool call tag."
             )
             ASCIIColors.info(f"[ChatPage] Hydrated approval prompt with migration execution directive for '{plan_file}'.")

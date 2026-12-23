@@ -1158,7 +1158,7 @@ class LollmsMemoryManager:
             "\n"
             "**❌ WRONG (DO NOT DO THIS)**:\n"
             "```\n"
-            "<tool>{\"name\": \"memory_search\", \"parameters\": {\"query\": \"daughter\"}}</tool>\n"
+            "<tool name=\"memory_search\"><query>daughter</query></tool>\n"
             "```\n"
             "\n"
             "**✅ CORRECT (USE THIS)**:\n"

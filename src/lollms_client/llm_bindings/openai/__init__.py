@@ -3088,7 +3088,7 @@ class OpenAIBinding(LollmsLLMBinding):
                             params = json.loads(raw_args) if raw_args else {}
                         except (json.JSONDecodeError, TypeError):
                             params = {"raw": raw_args}
-                        xml = f"<tool>{json.dumps({'name': name, 'parameters': params})}</tool>"
+                        xml = build_tool_call_xml(name, params if isinstance(params, dict) else {"value": params})
                         native_payloads.append((tc_id, name, xml))
 
                 if native_payloads:

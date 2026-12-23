@@ -673,14 +673,17 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
         val_flash = _clean(kwargs.get("flash_attn"))
         self.flash_attn: bool = _convert_to_bool(val_flash) if val_flash is not None else False
 
+        # NOTE: _clean() returns the raw string for no-parser values, and
+        # bool("false") is True — so string booleans MUST go through
+        # _convert_to_bool (or a "false" profile value would enable the flag).
         val_mmap = _clean(kwargs.get("mmap"))
-        self.mmap: bool = bool(val_mmap) if val_mmap is not None else True
+        self.mmap: bool = _convert_to_bool(val_mmap) if val_mmap is not None else True
 
         val_mlock = _clean(kwargs.get("mlock"))
-        self.mlock: bool = bool(val_mlock) if val_mlock is not None else False
+        self.mlock: bool = _convert_to_bool(val_mlock) if val_mlock is not None else False
 
         val_multi = _clean(kwargs.get("multimodal"))
-        self.multimodal: bool = bool(val_multi) if val_multi is not None else True
+        self.multimodal: bool = _convert_to_bool(val_multi) if val_multi is not None else True
 
 
         # Reasoning mode defaults come from the per-profile declaration now;
@@ -1677,6 +1680,21 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
+
+    def get_server_pid(self, model_name: Optional[str] = None) -> Optional[int]:
+        """OS PID of the live ``llama-server`` for *model_name* (default: active)."""
+        name = model_name or self.model_name
+        if not name:
+            return None
+        try:
+            info = self._get_server_info(name)
+            if isinstance(info, dict):
+                pid = info.get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    return pid
+        except Exception:
+            pass
+        return None
 
     def _get_server_info(self, model_name: str) -> Optional[Dict]:
         """

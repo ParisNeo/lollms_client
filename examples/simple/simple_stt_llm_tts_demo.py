@@ -584,59 +584,39 @@ def _tts_once(client, args, text: str, pool=None) -> bytes:
 def _speak_streaming(client, args, prompt: str, out_path: Path,
                      timings: Dict[str, float], pool=None,
                      interrupt_event: Optional[threading.Event] = None) -> str:
-    """Streams the LLM reply and speaks it sentence-by-sentence as it arrives.
+    """Streams the LLM reply and speaks it via the buffered parallel engine.
 
-    The streaming callback splits incoming tokens into sentences and pushes each
-    complete sentence onto a TTS queue *during* generation (true incremental).
-    A worker thread synthesizes and plays chunks in order, so speech starts long
-    before the full reply is finished. Returns the full reply text.
+    Uses :class:`_voice_audio.StreamingSpeaker`, which runs three parallel
+    stages — chunker → TTS synth → continuous playback — so synthesis of the
+    next sentence overlaps playback of the current one and chunks play
+    gaplessly through a single persistent output stream. The injected
+    ``synthesize`` callable keeps the demo's binding / server-pool logic.
 
-    If ``interrupt_event`` is set (the user started talking over the assistant),
-    synthesis/playback stops and the remaining queued chunks are dropped.
+    If ``interrupt_event`` is set (the user talked over the assistant) the
+    speaker aborts synthesis + playback immediately.
+
+    Returns the full reply text.
     """
-    tts_q: "queue.Queue[Optional[Any]]" = queue.Queue()
+    from _voice_audio import StreamingSpeaker
+
     _interrupted = interrupt_event or threading.Event()
-
-    def _tts_worker():
-        while True:
-            item = tts_q.get()
-            if item is None:
-                tts_q.task_done()
-                return
-            if _interrupted.is_set():
-                tts_q.task_done()
-                continue
-            text, on_audio = item
-            t0 = time.perf_counter()
-            try:
-                with _suppressed():
-                    blob = _tts_once(client, args, text, pool=pool)
-                timings["tts"] = timings.get("tts", 0.0) + (time.perf_counter() - t0)
-                on_audio(blob)
-            except Exception as exc:  # noqa: BLE001
-                ASCIIColors.warning(f"  ⚠  TTS failed for a chunk: {exc}")
-            tts_q.task_done()
-
-
     audio_parts: List[bytes] = []
 
-    def _on_audio(blob: bytes):
-        audio_parts.append(blob)
-        if not args.play or _interrupted.is_set():
-            return
+    def _synthesize(speakable: str) -> bytes:
         t0 = time.perf_counter()
-        try:
-            tmp = out_path.with_suffix(f".part{len(audio_parts)}.wav")
-            tmp.write_bytes(blob)
-            _play_wav(tmp, stop_event=_interrupted)
-            tmp.unlink(missing_ok=True)
-        except Exception as exc:  # noqa: BLE001
-            ASCIIColors.warning(f"  ⚠  could not play reply chunk: {exc}")
-        timings["play"] = timings.get("play", 0.0) + (time.perf_counter() - t0)
+        with _suppressed():
+            blob = _tts_once(client, args, speakable, pool=pool)
+        timings["tts"] = timings.get("tts", 0.0) + (time.perf_counter() - t0)
+        audio_parts.append(blob)
+        return blob
 
-    worker = threading.Thread(target=_tts_worker, daemon=True)
-    worker.start()
-
+    speaker = StreamingSpeaker(
+        _synthesize,
+        play=bool(args.play),
+        out_dir=out_path.parent if args.play else None,
+        stamp=time.strftime("%Y%m%d-%H%M%S"),
+        stop_event=_interrupted,
+    )
 
     pieces: List[str] = []
     state = {"pending": "", "printed": False}
@@ -644,11 +624,6 @@ def _speak_streaming(client, args, prompt: str, out_path: Path,
     # tokens arrive while stdout is captured. Echo the reply text to the REAL
     # terminal handle captured here, so it is visible while being spoken.
     real_stdout = sys.stdout
-
-
-    def _enqueue(chunks: List[str]):
-        for c in chunks:
-            tts_q.put((c, _on_audio))
 
     def _on_token(token: str):
         pieces.append(token)
@@ -662,9 +637,8 @@ def _speak_streaming(client, args, prompt: str, out_path: Path,
 
         state["pending"] += token
         chunks, state["pending"] = _split_sentences(state["pending"], flush=False)
-        if chunks:
-            _enqueue(chunks)
-
+        for c in chunks:
+            speaker.feed(c)
 
     t_llm0 = time.perf_counter()
     llm = getattr(client, "llm", None)
@@ -690,49 +664,34 @@ def _speak_streaming(client, args, prompt: str, out_path: Path,
             _dbg(f"turn: llm.generate_text raised: {exc!r}")
         _dbg(f"turn: llm.generate_text done streamed={streamed} tokens={len(pieces)}")
 
-
     if not streamed:
         # No streaming available → one-shot reply, then split & speak it.
         with _suppressed():
             reply_text = _generate_reply(client, args.system, prompt)
         if reply_text:
             _on_token(reply_text)
-    # Flush the trailing fragment.
+
+    # Flush the trailing fragment into the speaker and drain it.
     tail_chunks, state["pending"] = _split_sentences(state["pending"], flush=True)
-    if tail_chunks:
-        _enqueue(tail_chunks)
+    for c in tail_chunks:
+        speaker.feed(c)
 
-    tts_q.put(None)
-    # Bounded join: if a TTS worker wedged (hung server call), don't block the
-    # whole conversation forever — give up after a generous grace period and
-    # let the daemon thread die on its own. This prevents per-turn hangs from
-    # accumulating into a frozen, memory-growing session.
-    _dbg(f"turn: joining tts worker (threads={threading.active_count()})")
-    # Watchdog: if the join takes an abnormal amount of time, dump every
-    # thread's stack to stderr so a hang's exact blocking call is visible.
-    def _dump_stacks():
-        time.sleep(min(20.0, max(5.0, args.tts_worker_timeout / 2)))
-        if worker.is_alive():
-            import traceback
-            sys.stderr.write("[LOLLMS_DEBUG] WATCHDOG: worker still alive — thread stacks:\n")
-            for tid, frame in sys._current_frames().items():
-                sys.stderr.write(f"--- thread {tid} ---\n")
-                sys.stderr.write("".join(traceback.format_stack(frame)))
-            sys.stderr.flush()
+    timings["llm"] = time.perf_counter() - t_llm0
+    reply = "".join(pieces).strip()
+    if _interrupted.is_set():
+        speaker.abort()
+        return reply
 
-    threading.Thread(target=_dump_stacks, daemon=True).start()
-    worker.join(timeout=args.tts_worker_timeout)
-    _dbg(f"turn: tts worker joined={not worker.is_alive()}")
-    if worker.is_alive():
+    # Bounded finish: a wedged synth/server call must not freeze the session.
+    finisher = threading.Thread(target=speaker.finish, daemon=True)
+    finisher.start()
+    finisher.join(timeout=args.tts_worker_timeout)
+    if finisher.is_alive():
         ASCIIColors.warning(
-            f"  ⚠  TTS worker still busy after {args.tts_worker_timeout:.0f}s — "
+            f"  ⚠  speech engine still busy after {args.tts_worker_timeout:.0f}s — "
             "moving on (the shared daemon may be slow to load the model)."
         )
-        _interrupted.set()
-    timings["llm"] = time.perf_counter() - t_llm0
-
-
-    reply = "".join(pieces).strip()
+        speaker.abort()
 
     if audio_parts:
         _concat_wavs(audio_parts, out_path)

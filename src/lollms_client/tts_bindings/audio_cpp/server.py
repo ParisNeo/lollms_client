@@ -159,6 +159,7 @@ class AudioCppSharedServer:
         # Stable port keyed by role + root + model so every process agrees on
         # the same daemon address for the same configuration.
         self._port_file = self.root / f"audiocpp_{role}_server.port"
+        self._pid_file = self.root / f"audiocpp_{role}_server.pid"
         self._lock_path = self.root / f"audiocpp_{role}_server_spawn.lock"
         base_port = port or _read_port_file(self._port_file) or _stable_port(
             f"{role}:{self.root}:{self.model_path or family}"
@@ -168,6 +169,31 @@ class AudioCppSharedServer:
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def pid(self) -> Optional[int]:
+        """Process id of the daemon backing this role, or None when unknown.
+
+        When *we* spawned it, ``_proc.pid`` is authoritative. When we merely
+        attached to a shared daemon (another process spawned it), fall back to
+        the pid file written by the spawner, validated for liveness via psutil.
+        """
+        if self._proc is not None and self._proc.pid:
+            return int(self._proc.pid)
+        try:
+            raw = self._pid_file.read_text(encoding="utf-8").strip()
+            pid = int(raw)
+        except Exception:
+            return None
+        try:
+            import psutil  # type: ignore
+
+            if psutil.pid_exists(pid):
+                return pid
+        except Exception:
+            # psutil unavailable — trust the pid file as-is.
+            return pid if pid > 0 else None
+        return None
 
     # ── Liveness ────────────────────────────────────────────────────────────
     def is_running(self) -> bool:
@@ -219,6 +245,10 @@ class AudioCppSharedServer:
             popen_kwargs["start_new_session"] = True
         self._proc = subprocess.Popen(self._args(), **popen_kwargs)
         _write_port_file(self._port_file, self.port)
+        try:
+            self._pid_file.write_text(str(self._proc.pid), encoding="utf-8")
+        except Exception:
+            pass
 
     def _wait_healthy(self, timeout_s: float = _START_TIMEOUT_S) -> bool:
         deadline = time.time() + timeout_s
@@ -249,13 +279,29 @@ class AudioCppSharedServer:
                 self.port = _next_free_port(self.port)
                 _write_port_file(self._port_file, self.port)
             self._spawn()
-            if not self._wait_healthy(timeout_s):
+            if self._wait_healthy(timeout_s):
+                return "started"
+            self._terminate_proc()
+
+            # GPU couldn't start (out of memory / busy): retry once on CPU so
+            # the modality still comes up instead of failing the session.
+            dev = (str(self.device) if self.device is not None else "").strip().lower()
+            if dev and dev not in ("cpu", "none"):
+                print(f"[audio_cpp:{self.role}] GPU start failed — retrying on CPU.")
+                self.device = "cpu"
+                self.device_name = None
+                if not _port_is_free(self.port) and not self.is_running():
+                    self.port = _next_free_port(self.port)
+                    _write_port_file(self._port_file, self.port)
+                self._spawn()
+                if self._wait_healthy(timeout_s):
+                    return "started"
                 self._terminate_proc()
-                raise RuntimeError(
-                    f"audiocpp_server ({self.role}) did not become healthy on "
-                    f"{self.base_url} within {timeout_s:.0f}s."
-                )
-            return "started"
+
+            raise RuntimeError(
+                f"audiocpp_server ({self.role}) did not become healthy on "
+                f"{self.base_url} within {timeout_s:.0f}s."
+            )
 
         if FileLock is None:
             return _launch()

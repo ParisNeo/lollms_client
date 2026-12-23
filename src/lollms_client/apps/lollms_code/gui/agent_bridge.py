@@ -120,9 +120,28 @@ def build_environment_context(workspace_path: str) -> str:
         except Exception:
             pass
 
+    # Current local date/time so the model never guesses "now".
+    from datetime import datetime as _datetime
+    _now = _datetime.now()
+    _tz = _now.astimezone().tzname() or "local"
+    _date_time_info = f"{_now.strftime('%Y-%m-%d')} {_now.strftime('%H:%M:%S')} ({_now.strftime('%A')}, {_tz})"
+
+    try:
+        import getpass as _getpass
+        _user = _getpass.getuser()
+    except Exception:
+        _user = "unknown"
+    try:
+        import socket as _socket
+        _host = _socket.gethostname()
+    except Exception:
+        _host = "unknown"
+
     return f"""
 === ENVIRONMENT CONTEXT ===
+- Current Date/Time: {_date_time_info}
 - OS: {os_name} | Python: {python_version} | Shell: `{shell_cmd}` | Separator: `{path_sep}`{git_branch_info}
+- User: `{_user}` | Host: `{_host}` | Working Dir: `{workspace_root}`
 - Execution: Use `python script.py` to run scripts. All relative paths resolve from workspace root '.'.
 - Transient Scripts: Place temporary experiments in `.lollms_code{path_sep}scripts{path_sep}`.
 - Dev Tools (when mounted): `tool_dev_console_start/read/write/stop` watch a running app console; `tool_dev_tail_log`/`tool_dev_search_log` read existing logs; `tool_dev_screenshot` captures the screen/window/region (attached to your vision) to inspect visual output; `tool_dev_run_tests` and `tool_dev_lint` detect and run tests/linters across Python, Node, Go, Rust, .NET, PHP, Ruby, Java and C++.

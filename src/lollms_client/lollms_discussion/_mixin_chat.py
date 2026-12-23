@@ -1129,8 +1129,13 @@ def _binding_supports_native_tools(binding: Any) -> bool:
         return False
 
     # Shared single-source-of-truth resolver: binding tier + per-model tier.
-    # It honours ``supports_native_tool_calling()`` and the capability/parser
-    # attributes itself, and degrades known-non-native models to the XML tier.
+    # Routed through the central tool system so the chat mixin, the personality
+    # loop and every binding share ONE tier decision (``native`` vs ``xml``).
+    try:
+        from lollms_client.lollms_tool_system import TOOL_TIER_NATIVE, resolve_tool_tier
+        return resolve_tool_tier(binding) == TOOL_TIER_NATIVE
+    except Exception:
+        pass
     try:
         from lollms_client.llm_bindings._tool_capability import (
             resolve_native_tool_support,
@@ -5255,9 +5260,7 @@ class _StreamState:
                 f"* ⚠️ REJECTED: '{title}' is an Office file. An <artifact> tag writes plain text — "
                 f"it can NEVER produce a valid .pptx/.docx/.xlsx. Use the office tools instead:\n"
                 f"  - `tool_office_build` (create) / `tool_office_edit` (modify) / `tool_office_read` (inspect)\n"
-                f"  - Example: <tool>{{\"name\": \"tool_office_build\", \"parameters\": {{\"file\": \"{title}\", "
-                f"\"recipe\": \"<python-pptx recipe>\"}}}}</tool>\n"
-                f"Do NOT re-emit the <artifact> tag for this file.\n"
+                f"  - Example: <tool name=\"tool_office_build\">\n<file>{title}</file>\n<recipe>...</recipe>\n</tool>\n"
                 f"<!-- status:failure -->\n</processing>\n"
             )
             self.ai_message.content += proc_close
@@ -11421,7 +11424,7 @@ class ChatMixin:
                 "to preserve the context budget (typical for large projects and repositories).\n"
                 "1. **DISCOVER FIRST**: Before referencing, reading, editing, or claiming the existence "
                 "of any workspace file, call the tool `tool_show_workspace_tree`:\n"
-                "   `<tool>{\"name\": \"tool_show_workspace_tree\", \"parameters\": {\"folder\": \"\", \"depth\": 2}}</tool>`\n"
+                "   `<tool name=\"tool_show_workspace_tree\">\n<folder></folder>\n<depth>2</depth>\n</tool>`\n"
                 "   - `folder`: relative path to explore (empty = workspace root).\n"
                 "   - `depth`: 1-6 levels of descent (start at 2, increase only when needed).\n"
                 "   - `max_items`: maximum files shown per directory (default 40).\n"
@@ -11673,7 +11676,7 @@ class ChatMixin:
                     "pending. You MUST respond now with actual content.\n"
                     f"{tool_context}\n"
                     "If the user's request requires a tool, emit the appropriate "
-                    "`<tool>{\"name\": \"...\", \"parameters\": {...}}</tool>` call. "
+                    "`<tool name=\"tool_name\"><param>value</param></tool>` call. "
                     "Otherwise answer in prose. Empty responses are invalid — do not "
                     "emit an empty round again.]"
                 )
@@ -13512,7 +13515,7 @@ class ChatMixin:
                         "A round that contains no action tag MUST still end with `<done/>` "
                         "so the turn closes cleanly. This is not optional.\n\n"
                         "You have exactly two valid moves:\n"
-                        "1. EMIT a functional tag now (`<tool>{...}</tool>`, "
+                        "1. EMIT a functional tag now (`<tool name=\"tool_name\"><param>value</param></tool>`, "
                         "`<artifact name=\"...\">...</artifact>`, etc.) to continue the work.\n"
                         "2. EMIT ONLY the `<done/>` tag on its own line — do NOT repeat or "
                         "rephrase your previous answer.\n\n"
@@ -14382,11 +14385,11 @@ class ChatMixin:
                         # Inject a correction into the virtual history so the LLM knows it failed
                         correction_msg = (
                             "=== ⚠️ TOOL CALL FORMAT ERROR ===\n"
-                            "Your last tool call was malformed or missing the 'name' field. "
+                            "Your last tool call was malformed or missing the tool name. "
                             f"Raw received: `{tool_call_json_str[:150]}`\n"
-                            "You MUST output a valid JSON object with a 'name' key matching an available tool, "
-                            "and a 'parameters' key containing the arguments.\n"
-                            "Example: <tool>{\"name\": \"tool_wikipedia_search\", \"parameters\": {\"query\": \"Einstein\"}}</tool>\n"
+                            "Use the pure-XML tool format: the tool name in the `name` attribute and "
+                            "one child tag per parameter with the RAW value (no JSON, no quotes, no escaping).\n"
+                            "Example: <tool name=\"tool_wikipedia_search\">\n<query>Einstein</query>\n</tool>\n"
                             "Please output the corrected tool call now."
                         )
 
@@ -14455,7 +14458,7 @@ class ChatMixin:
                         # Inject a targeted correction into virtual history
                         correction_msg = (
                             f"=== ⚠️ CRITICAL: MEMORY TAG MISUSE ===\n"
-                            f"You attempted to call `{tool_name}` as a tool using `<tool>{{\"name\": \"{tool_name}\", ...}}</tool>`.\n"
+                            f"You attempted to call `{tool_name}` as a tool using `<tool name=\"{tool_name}\">...</tool>`.\n"
                             f"This is **WRONG**. `{tool_name}` is a **MEMORY SYSTEM TAG**, not a tool.\n\n"
                             f"**CORRECT USAGE**:\n"
                             f"Memory tags are used directly as XML tags, NOT wrapped in `<tool>` blocks.\n\n"
@@ -14470,7 +14473,7 @@ class ChatMixin:
                                 f"```\n"
                                 f"NOT:\n"
                                 f"```\n"
-                                f"<tool>{{\"name\": \"memory_search\", \"parameters\": {{\"query\": \"...\"}}}}</tool>\n"
+                                f"<tool name=\"memory_search\"><query>...</query></tool>\n"
                                 f"```\n\n"
                             )
                         elif "new" in tool_name.lower():
@@ -14481,7 +14484,7 @@ class ChatMixin:
                                 f"```\n"
                                 f"NOT:\n"
                                 f"```\n"
-                                f"<tool>{{\"name\": \"mem_new\", \"parameters\": {{...}}}}</tool>\n"
+                                f"<tool name=\"mem_new\"><content>...</content></tool>\n"
                                 f"```\n\n"
                             )
                         elif "load" in tool_name.lower():
@@ -14492,7 +14495,7 @@ class ChatMixin:
                                 f"```\n"
                                 f"NOT:\n"
                                 f"```\n"
-                                f"<tool>{{\"name\": \"mem_load\", \"parameters\": {{\"id\": \"...\"}}}}</tool>\n"
+                                f"<tool name=\"mem_load\"><id>...</id></tool>\n"
                                 f"```\n\n"
                             )
 
@@ -16320,19 +16323,16 @@ class ChatMixin:
                             "MANDATORY FOR THIS ROUND:\n"
                             "1. `<done/>` is FORBIDDEN this round — you have not yet executed "
                             "the announced action, so the turn cannot end.\n"
-                            "2. You MUST emit a `<tool>{...}</tool>` block that performs the "
+                            "2. You MUST emit a `<tool name=\"tool_name\">...</tool>` block that performs the "
                             "action you just described, OR a `<artifact name=\"...\">...</artifact>` "
                             "if the action is a file write.\n"
                             "3. If you do not know the exact tool name, choose the closest one "
                             f"from the mounted tools: {_available_tool_names}.\n"
                             "4. Do NOT re-announce the action in prose. Emit the tag directly.\n\n"
-                            "Example — announced 'I will run a Python script':\n"
-                            "<tool>{\"name\": \"tool_execute_python_code\", \"parameters\": "
-                            "{\"code\": \"print('Hello, World!')\"}}</tool>\n"
-                            "Example — announced 'I will write hello.py':\n"
-                            "<tool>{\"name\": \"tool_create_and_execute_python_file\", "
-                            "\"parameters\": {\"file_name\": \"hello.py\", \"code\": "
-                            "\"print('Hello, World!')\"}}</tool>\n"
+                            "Example: announced 'I will run a Python script':\n"
+                            "<tool name=\"tool_execute_python_code\">\n<code>print('Hello, World!')</code>\n</tool>\n"
+                            "Example: announced 'I will write hello.py':\n"
+                            "<tool name=\"tool_create_and_execute_python_file\">\n<file_name>hello.py</file_name>\n<code>print('Hello, World!')</code>\n</tool>\n"
                             "Emit the tag NOW."
                         )
                     ))
@@ -16343,7 +16343,7 @@ class ChatMixin:
                             "[SYSTEM: TERMINATION PROTOCOL]\n"
                             "Your last message contained no action and no `<done/>` tag.\n"
                             "You have exactly two valid moves:\n"
-                            "1. EMIT a functional tag now (`<tool>{...}</tool>`, "
+                            "1. EMIT a functional tag now (`<tool name=\"tool_name\"><param>value</param></tool>`, "
                             "`<artifact name=\"...\">...</artifact>`, `<agent>...</agent>`, "
                             "`<unlock_file>...</unlock_file>`, etc.) to perform the work.\n"
                             "2. FINISH: if your previous message ALREADY contains your complete "

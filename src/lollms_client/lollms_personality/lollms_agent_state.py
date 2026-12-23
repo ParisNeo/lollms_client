@@ -1491,6 +1491,81 @@ class _AgentStreamState:
                         })
                     return True
 
+        # Intercept bare brace-call syntax: tool_<name>{arg: val, ...}
+        # Small models (gemma-2B, etc.) frequently emit `tool_generate_image{prompt: "..."}`
+        # as a bare line WITHOUT <tool> wrapper and WITHOUT parens around args. Convert
+        # it into a proper tool call so downstream parsing succeeds.
+        if not self._in_think_block and not self._is_accumulating_tool and not self._is_accumulating_artifact:
+            bare_brace_match = re.search(
+                r'(?m)^[ \t]*(?:```(?:python|xml|json)?\s*)?(?:`{1,3}\s*)?(?:>\s*)?(?:`{1,3}\s*)?(tool_\w+)\s*\{(.*?)\}\s*$',
+                self._pending_buffer,
+                re.DOTALL | re.IGNORECASE
+            )
+            if bare_brace_match:
+                _brace_fn = bare_brace_match.group(1)
+                _brace_args = bare_brace_match.group(2)
+
+                line_prefix = self._pending_buffer[:bare_brace_match.start()].rsplit("\n", 1)[-1]
+                if "<tool" not in line_prefix.lower():
+                    _parsed_args: Dict[str, Any] = {}
+                    # Tolerant key:value scanner — allows UNQUOTED keys (JS-style,
+                    # which gemma emits) and quoted/unquoted values. Delimiter is
+                    # a comma OUTSIDE any quoted string.
+                    _kv_re = re.compile(
+                        r'([a-zA-Z_]\w*)\s*:\s*(?:'
+                        r'"((?:[^"\\]|\\.)*)"'
+                        r"|'((?:[^'\\]|\\.)*)'"
+                        r'|(true|false|null|None|True|False)'
+                        r'|(-?\d+(?:\.\d+)?)'
+                        r'|([^,}]+)'
+                        r')',
+                        re.IGNORECASE
+                    )
+                    for _am in _kv_re.finditer(_brace_args):
+                        _akey = _am.group(1)
+                        if _am.group(2) is not None:
+                            _aval: Any = _am.group(2)
+                        elif _am.group(3) is not None:
+                            _aval = _am.group(3)
+                        elif _am.group(4) is not None:
+                            _tok = _am.group(4).lower()
+                            _aval = {"true": True, "false": False, "none": None, "null": None}.get(_tok, _am.group(4))
+                        elif _am.group(5) is not None:
+                            _num = _am.group(5)
+                            try:
+                                _aval = int(_num) if "." not in _num else float(_num)
+                            except ValueError:
+                                _aval = _num
+                        else:
+                            _aval = str(_am.group(6) or "").strip()
+                        if _akey.lower() in ("path", "file_path", "filepath", "filename"):
+                            _akey = "file_name"
+                        _parsed_args[_akey] = _aval
+
+                    _normalized = json.dumps({"name": _brace_fn, "parameters": _parsed_args})
+                    self.completed_actions.append({"type": "tool", "json": _normalized})
+                    self.tool_json_data = _normalized
+                    self.tool_trigger = True
+                    self._action_dispatched = True
+
+                    _before = self._pending_buffer[:bare_brace_match.start()]
+                    if _before.strip():
+                        self.content += _before
+                        self._cb(_before)
+
+                    self._pending_buffer = self._pending_buffer[bare_brace_match.end():]
+
+                    ASCIIColors.info(
+                        f"[AgentStreamState] Normalized bare brace call '{_brace_fn}{{...}}' → JSON tool call."
+                    )
+                    if self.is_callback_mode:
+                        self._cb("", MSG_TYPE.MSG_TYPE_TOOL_START, {
+                            "tool_name": _brace_fn,
+                            "parameters": _parsed_args,
+                            "stream_complete": True
+                        })
+                    return True
+
         # Intercept direct XML tool calls (e.g. <tool_load_skill title="..." /> or `><tool_...>)
         if not self._in_think_block and not self._is_accumulating_tool and not self._is_accumulating_artifact:
             direct_tool_match = re.search(r'(?m)^\s*(?:[-=]{3,}\s*)?(?:`{1,3}\s*)?(?:>\s*)?(?:`{1,3}\s*)?(?:```(?:xml|json)?\s*)?<(tool_\w+)\b([^>]*?)(?:>(.*?)</\1>|/?>)', self._pending_buffer, re.DOTALL | re.IGNORECASE)
@@ -1779,36 +1854,20 @@ class _AgentStreamState:
         return None
 
     def _parse_xml_tool_block(self, content_between_tags: str) -> Optional[Dict[str, Any]]:
-        """
-        Parses the XML-based tool calling protocol.
-        Supports <parameters>{"json": "..."}</parameters> and <parameter name="...">raw text</parameter>.
-        """
-        import re as _re
-        import json as _json
+        """Parse a tool call body with the CENTRAL lollms tool system.
 
-        tool_name_match = _re.search(r'<tool_name\s+name=["\']([^"\']+)["\']\s*/>', content_between_tags, _re.IGNORECASE)
-        if not tool_name_match:
+        Delegates to :func:`lollms_client.lollms_tool_system.parse_tool_call_block`
+        so the streaming interceptor speaks the same pure-XML grammar as the rest
+        of the client (canonical ``<param>value</param>`` children), while the
+        legacy ``<tool_name name="…"/>`` / ``<parameters>{json}</parameters>``
+        shapes stay tolerated for small models that drift. Returns ``None`` when
+        no call at all could be recovered.
+        """
+        try:
+            from lollms_client.lollms_tool_system import parse_tool_call_block
+            return parse_tool_call_block(content_between_tags)
+        except Exception:
             return None
-
-        tool_name = tool_name_match.group(1).strip()
-        params = {}
-
-        json_params_match = _re.search(r'<parameters>(.*?)</parameters>', content_between_tags, _re.DOTALL | _re.IGNORECASE)
-        if json_params_match:
-            json_str = json_params_match.group(1).strip()
-            try:
-                parsed_json = _json.loads(json_str)
-                if isinstance(parsed_json, dict):
-                    params.update(parsed_json)
-            except _json.JSONDecodeError:
-                pass
-
-        for m in _re.finditer(r'<parameter\s+name=["\']([^"\']+)["\']\s*>(.*?)</parameter>', content_between_tags, _re.DOTALL | _re.IGNORECASE):
-            param_name = m.group(1).strip()
-            param_value = m.group(2).strip()
-            params[param_name] = param_value
-
-        return {"name": tool_name, "parameters": params}
 
     def _try_complete_tool(self) -> None:
         close_match = re.search(r'</tool>\s*', self._tool_buffer, re.IGNORECASE)
@@ -1860,13 +1919,21 @@ class _AgentStreamState:
                     except Exception:
                         pass
 
-        xml_data = self._parse_xml_tool_block(content_between_tags)
-        if xml_data:
-            raw_data = xml_data
-            resolved_tool_name = raw_data.get("name", "malformed_tool_call")
-            resolved_params = raw_data.get("parameters", {})
+        # The CENTRAL tool system parses the full block (opener + body): canonical
+        # pure XML, legacy <tool_name/>/<parameters> shapes, and a bare-name body
+        # (<tool>tool_list_files</tool>) all resolve here.
+        try:
+            from lollms_client.lollms_tool_system import parse_tool_call_block
+            _central_call = parse_tool_call_block(full_tool_call)
+        except Exception:
+            _central_call = None
+
+        if _central_call and _central_call.get("name"):
+            resolved_tool_name = str(_central_call.get("name") or "").strip()
+            resolved_params = _central_call.get("parameters") or {}
             if not isinstance(resolved_params, dict):
                 resolved_params = {}
+            raw_data = {"name": resolved_tool_name, "parameters": resolved_params}
         elif attr_tool_name:
             resolved_tool_name = attr_tool_name
             json_body = self._extract_balanced_json(content_between_tags)
@@ -1881,68 +1948,192 @@ class _AgentStreamState:
                 resolved_params = attr_params
             raw_data = {"name": resolved_tool_name, "parameters": resolved_params}
         else:
-            json_body = self._extract_balanced_json(content_between_tags)
-            if json_body is None:
-                json_body = content_between_tags.strip()
-                if not json_body:
-                    json_body = "{}"
+            _peeled_bare_call = False
+            # ── 🩹 COMPOSITE NAME+BRACE BODY (e.g. `tool_generate_image{prompt: "..."`) ──
+            # When the model puts a bare `tool_name{args}` inside `<tool>...</tool>`,
+            # the body is neither canonical XML nor JSON. Peel the leading name
+            # NOW (before balanced-JSON extraction) so the JSON chain below sees
+            # just the `{...}` object with a proper attr_tool_name set.
+            _composite = re.match(
+                r'^\s*(tool_[a-zA-Z0-9_]+)\s*(\{.*\})\s*$',
+                content_between_tags,
+                re.DOTALL,
+            )
+            if _composite and not attr_tool_name:
+                attr_tool_name = _composite.group(1)
+                content_between_tags = _composite.group(2)
 
-            def _fix_unescaped_backslashes(text: str) -> str:
-                valid_json_escapes = r'\\(["\\/bfnrtu])'
-                def replacer(m):
-                    if m.group(1) in ('"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'):
-                        return m.group(0)
-                    return '\\\\' + m.group(1)
-                return re.sub(valid_json_escapes, replacer, text)
+            # ── 🩹 COMPOSITE NAME+PAREN BODY (e.g. `tool_generate_image(prompt="..."`) ──
+            # Same idea for a parenthesised call — INCLUDING a truncated one
+            # (out-of-token-budget mid-args, no closing `)`). Parse name + args
+            # with the tolerant `key=value` scanner and SKIP the JSON chain.
+            _paren_call = re.match(
+                r'^\s*(tool_[a-zA-Z0-9_]+)\s*\((.*?)(?:\)|\Z)\s*$',
+                content_between_tags,
+                re.DOTALL,
+            )
+            if _paren_call and not attr_tool_name:
+                attr_tool_name = _paren_call.group(1)
+                _args_str = _paren_call.group(2).strip()
+                _parsed: Dict[str, Any] = {}
+                if _args_str:
+                    for _am in re.finditer(
+                        r'([a-zA-Z_]\w*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|"([^"]*)\Z|\'([^\']*)\Z|([^,\)]+))',
+                        _args_str,
+                    ):
+                        _ak = _am.group(1).strip()
+                        if _am.group(2) is not None:
+                            _av: Any = _am.group(2)
+                        elif _am.group(3) is not None:
+                            _av = _am.group(3)
+                        elif _am.group(4) is not None:
+                            _av = _am.group(4)
+                        elif _am.group(5) is not None:
+                            _av = _am.group(5)
+                        else:
+                            _av = (_am.group(6) or "").strip()
+                        if _ak.lower() in ("path", "file_path", "filepath", "filename"):
+                            _ak = "file_name"
+                        _parsed[_ak] = _av
+                resolved_tool_name = attr_tool_name
+                resolved_params = _parsed
+                raw_data = {"name": resolved_tool_name, "parameters": resolved_params}
+                content_between_tags = ""  # JSON chain will be a no-op
+                _peeled_bare_call = True
 
-            sanitized_json_body = _fix_unescaped_backslashes(json_body)
+            if not _peeled_bare_call:
+                json_body = self._extract_balanced_json(content_between_tags)
+                if json_body is None:
+                    json_body = content_between_tags.strip()
+                    if not json_body:
+                        json_body = "{}"
 
-            # ── 🛠️ HYBRID TOLERANCE PARSER (JSON -> Python AST Literal -> Repair) ──
-            raw_data = None
-            try:
-                raw_data = json.loads(sanitized_json_body)
-            except Exception:
-                pass
+                def _fix_unescaped_backslashes(text: str) -> str:
+                    valid_json_escapes = r'\\(["\\/bfnrtu])'
+                    def replacer(m):
+                        if m.group(1) in ('"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'):
+                            return m.group(0)
+                        return '\\\\' + m.group(1)
+                    return re.sub(valid_json_escapes, replacer, text)
 
-            if not isinstance(raw_data, dict):
+                sanitized_json_body = _fix_unescaped_backslashes(json_body)
+
+                # ── 🩹 QUOTE UNQUOTED KEYS (JS-style `{key: "val"}` → `{"key": "val"}`) ──
+                # Small models (gemma-2B, etc.) emit brace-block tool payloads with
+                # unquoted keys: `{prompt: "a rabbit"}`. That is valid JavaScript but
+                # NOT valid JSON nor a valid Python literal — both `json.loads` and
+                # `ast.literal_eval` refuse it. Quote the bare keys first so the
+                # standard parse chain succeeds.
+                def _quote_unquoted_keys(text: str) -> str:
+                    out = []
+                    i = 0
+                    n = len(text)
+                    in_str: Optional[str] = None
+                    while i < n:
+                        c = text[i]
+                        if in_str:
+                            out.append(c)
+                            if c == "\\" and i + 1 < n:
+                                out.append(text[i + 1])
+                                i += 2
+                                continue
+                            if c == in_str:
+                                in_str = None
+                            i += 1
+                            continue
+                        if c in ('"', "'"):
+                            in_str = c
+                            out.append(c)
+                            i += 1
+                            continue
+                        # Check for `{` or `,` followed by optional ws, an identifier, ws, `:`
+                        if c in ("{", ","):
+                            out.append(c)
+                            i += 1
+                            ws = ""
+                            while i < n and text[i].isspace():
+                                ws += text[i]
+                                i += 1
+                            ident_start = i
+                            while i < n and (text[i].isalnum() or text[i] == "_"):
+                                i += 1
+                            ident = text[ident_start:i]
+                            # Skip trailing ws after the identifier to check for `:`
+                            p = i
+                            while p < n and text[p].isspace():
+                                p += 1
+                            if ident and p < n and text[p] == ":" and not ident[0].isdigit():
+                                out.append(ws + '"' + ident + '"')
+                                i = p
+                            else:
+                                out.append(ws + ident)
+                            continue
+                        out.append(c)
+                        i += 1
+                    return "".join(out)
+
                 try:
-                    # Safely evaluates Python dict syntax with single quotes and True/False/None
-                    parsed_ast = ast.literal_eval(sanitized_json_body)
-                    if isinstance(parsed_ast, dict):
-                        raw_data = parsed_ast
-                        ASCIIColors.success("[AgentStreamState] Recovered tool call payload via Python literal evaluation.")
+                    sanitized_json_body = _quote_unquoted_keys(sanitized_json_body)
                 except Exception:
                     pass
 
-            if not isinstance(raw_data, dict):
-                repaired = sanitized_json_body
-                while repaired.count('{') > repaired.count('}'):
-                    repaired += '}'
-                while repaired.count('[') > repaired.count(']'):
-                    repaired += ']'
+                # ── 🛠️ HYBRID TOLERANCE PARSER (JSON -> Python AST Literal -> Repair) ──
+                raw_data = None
                 try:
-                    raw_data = json.loads(repaired)
+                    raw_data = json.loads(sanitized_json_body)
                 except Exception:
+                    pass
+
+                if not isinstance(raw_data, dict):
                     try:
-                        repaired_payload = _repair_llm_tool_json(sanitized_json_body)
-                        raw_data = json.loads(repaired_payload)
+                        # Safely evaluates Python dict syntax with single quotes and True/False/None
+                        parsed_ast = ast.literal_eval(sanitized_json_body)
+                        if isinstance(parsed_ast, dict):
+                            raw_data = parsed_ast
+                            ASCIIColors.success("[AgentStreamState] Recovered tool call payload via Python literal evaluation.")
                     except Exception:
-                        raw_data = None
+                        pass
 
-            if isinstance(raw_data, dict):
-                resolved_tool_name = raw_data.get("name", "malformed_tool_call") or "malformed_tool_call"
-                if "parameters" in raw_data and isinstance(raw_data["parameters"], dict):
-                    resolved_params = raw_data["parameters"]
+                if not isinstance(raw_data, dict):
+                    repaired = sanitized_json_body
+                    while repaired.count('{') > repaired.count('}'):
+                        repaired += '}'
+                    while repaired.count('[') > repaired.count(']'):
+                        repaired += ']'
+                    try:
+                        raw_data = json.loads(repaired)
+                    except Exception:
+                        try:
+                            repaired_payload = _repair_llm_tool_json(sanitized_json_body)
+                            raw_data = json.loads(repaired_payload)
+                        except Exception:
+                            raw_data = None
+
+                if isinstance(raw_data, dict):
+                    # Prefer a `name` inside the JSON; otherwise fall back to an
+                    # `attr_tool_name` recovered earlier (composite `tool_x{...}`
+                    # form peeled at the top of this branch).
+                    resolved_tool_name = raw_data.get("name") or attr_tool_name or "malformed_tool_call"
+                    if "parameters" in raw_data and isinstance(raw_data["parameters"], dict):
+                        resolved_params = raw_data["parameters"]
+                    else:
+                        resolved_params = {k: v for k, v in raw_data.items() if k != "name"}
                 else:
-                    resolved_params = {k: v for k, v in raw_data.items() if k != "name"}
-            else:
-                resolved_tool_name = "malformed_tool_call"
-                resolved_params = {}
-                ASCIIColors.warning(f"[AgentStreamState] Failed to parse tool call payload: {sanitized_json_body[:200]}")
+                    if attr_tool_name:
+                        # JSON chain failed but a valid tool name was recovered
+                        # (e.g. from the composite `tool_x{...}` form peeled earlier).
+                        resolved_tool_name = attr_tool_name
+                        resolved_params = {}
+                    else:
+                        resolved_tool_name = "malformed_tool_call"
+                        resolved_params = {}
+                        ASCIIColors.warning(f"[AgentStreamState] Failed to parse tool call payload: {sanitized_json_body[:200]}")
 
-            # ── 🧼 TOOL NAME NORMALIZATION (Extract tool_name from tool_name(args=...)) ──
-            if resolved_tool_name and "(" in resolved_tool_name and resolved_tool_name.endswith(")"):
-                call_match = re.match(r'^([a-zA-Z_]\w*)\s*\((.*)\)$', resolved_tool_name.strip())
+            # 🛠️ TOOL NAME NORMALIZATION (Extract tool_name from tool_name(args=...)) ──
+            # Tolerate a TRUNCATED call (out-of-token-budget mid-args): `tool_x(prompt="...`
+            # has no closing `)` / quote — still extract the name and salvage the args.
+            if resolved_tool_name and "(" in resolved_tool_name:
+                call_match = re.match(r'^\s*([a-zA-Z_]\w*)\s*\((.*?)(?:\)|\Z)\s*$', resolved_tool_name.strip(), re.DOTALL)
                 if call_match:
                     clean_fn_name = call_match.group(1).strip()
                     inline_args_str = call_match.group(2).strip()
@@ -1950,9 +2141,27 @@ class _AgentStreamState:
                     resolved_tool_name = clean_fn_name
 
                     if inline_args_str:
-                        for arg_m in re.finditer(r'([a-zA-Z_]\w*)\s*=\s*(?:["\']([^"\']*)["\']|([^,\)]+))', inline_args_str):
+                        # Skip a trailing unterminated fragment cleanly: the regex
+                        # captures to `\Z` so an unclosed quoted string yields the
+                        # partial value up to the end (best-effort).
+                        # Alternatives (in order): closed double-quote, closed single-quote,
+                        # UNTERMINATED double / single (truncated call — capture to end),
+                        # bare value. The unterminated branches also clean the value.
+                        for arg_m in re.finditer(
+                            r'([a-zA-Z_]\w*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|"([^"]*)\Z|\'([^\']*)\Z|([^,\)]+))',
+                            inline_args_str,
+                        ):
                             arg_k = arg_m.group(1).strip()
-                            arg_v = arg_m.group(2) if arg_m.group(2) is not None else arg_m.group(3).strip()
+                            if arg_m.group(2) is not None:
+                                arg_v = arg_m.group(2)
+                            elif arg_m.group(3) is not None:
+                                arg_v = arg_m.group(3)
+                            elif arg_m.group(4) is not None:
+                                arg_v = arg_m.group(4)
+                            elif arg_m.group(5) is not None:
+                                arg_v = arg_m.group(5)
+                            else:
+                                arg_v = (arg_m.group(6) or "").strip()
                             if arg_k not in resolved_params:
                                 if arg_v.lower() == "true":
                                     resolved_params[arg_k] = True

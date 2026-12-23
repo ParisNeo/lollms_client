@@ -136,7 +136,8 @@ class LollmsBaseBinding(ABC):
                 ASCIIColors.error(f"Failed to load description.yaml for {self.binding_name}: {e}")
         return {}
 
-    def get_command_help(self, command_name: Optional[str] = None) -> Union[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    def get_command_help(self, command_name: Optional[str] = None,
+                         scope: str = "binding") -> Union[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """Return UI-ready help metadata for this binding's ``description.yaml`` commands.
 
         The ``commands`` block of a binding's ``description.yaml`` already
@@ -165,43 +166,58 @@ class LollmsBaseBinding(ABC):
               - ``output``: optional list of output-field descriptions
               - ``callback``: optional list of streaming-callback field descriptions
               - ``templates``: optional list of ``{name, description, size, parameters}``
+              - ``co_commands``: optional list of helpers that generate text shown
+                BEFORE the command runs (static str, callable, or
+                ``{title, method, text?, args?}``; e.g. ``list_voices``); a
+                parameter may also carry ``options_from`` = a binding method name
+                whose return value builds its select menu dynamically
+              - ``scope``: ``"binding"`` (this block) or ``"profile"`` (when
+                called through ``get_profile_command_help``)
+              - ``interactive``: whether optional params are deferred to a
+                mid-run ``request_input`` prompt
               - ``invocable``: whether the binding actually exposes the command as
                 a callable method (helps the UI gray out declared-but-missing ones)
+
+            A parameter entry additionally carries ``options_from``,
+            ``default_from``, ``show_if``, ``widget`` and ``is_secret`` — see
+            ``lollms_command_schema.normalize_parameter``.
         """
-        commands = (self.description or {}).get("commands") or []
-        if not isinstance(commands, list):
+        from lollms_client.lollms_command_schema import (
+            normalize_command,
+            is_invocable,
+            SCOPE_BINDING,
+            SCOPE_PROFILE,
+        )
+
+        # Scope selects which declared block is read: binding ``commands:``
+        # (default, backward compatible) or ``profile_commands:``.
+        if scope == SCOPE_PROFILE:
+            raw_commands = (self.description or {}).get("profile_commands")
+            eff_scope = SCOPE_PROFILE
+        else:
+            raw_commands = (self.description or {}).get("commands")
+            eff_scope = SCOPE_BINDING
+        if not isinstance(raw_commands, list):
             return None if command_name else []
 
-        def _normalize_param(param: Dict[str, Any]) -> Dict[str, Any]:
-            param = param or {}
-            return {
-                "name": param.get("name", ""),
-                "type": param.get("type", "str"),
-                "description": param.get("description", ""),
-                "mandatory": bool(param.get("mandatory", False)),
-                "default": param.get("default"),
-                "options": param.get("options"),
-            }
-
-        def _normalize_command(cmd: Dict[str, Any]) -> Dict[str, Any]:
-            cmd = cmd or {}
-            name = cmd.get("name", "")
-            return {
-                "name": name,
-                "title": cmd.get("title") or name,
-                "description": cmd.get("description", "") or "",
-                "parameters": [_normalize_param(p) for p in (cmd.get("parameters") or [])],
-                "output": [_normalize_param(p) for p in (cmd.get("output") or [])] if cmd.get("output") else None,
-                "callback": [_normalize_param(p) for p in (cmd.get("callback") or [])] if cmd.get("callback") else None,
-                "templates": cmd.get("templates") or [],
-                "invocable": bool(name) and callable(getattr(self, name, None)),
-            }
+        def _norm(cmd: Dict[str, Any]) -> Dict[str, Any]:
+            name = str((cmd or {}).get("name", "") or "")
+            return normalize_command(cmd, scope=eff_scope, invocable=is_invocable(self, name))
 
         if command_name:
-            match = next((c for c in commands if (c or {}).get("name") == command_name), None)
-            return _normalize_command(match) if match is not None else None
+            match = next((c for c in raw_commands if (c or {}).get("name") == command_name), None)
+            return _norm(match) if match is not None else None
 
-        return [_normalize_command(c) for c in commands]
+        return [_norm(c) for c in raw_commands]
+
+    def get_profile_command_help(self, command_name: Optional[str] = None) -> Union[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Return UI-ready help metadata for this binding's ``profile_commands``.
+
+        Profile commands operate on a specific model profile and are invoked as
+        ``binding.<name>(profile=<profile dict>, **params)``. Each returned dict
+        carries ``scope="profile"`` and has the same shape as a binding command.
+        """
+        return self.get_command_help(command_name=command_name, scope="profile")
 
     # ── Resource Management Contract ──────────────────────────────────────────
 

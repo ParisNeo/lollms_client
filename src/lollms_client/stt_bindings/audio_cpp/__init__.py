@@ -287,6 +287,28 @@ class AudioCppSTTBinding(LollmsSTTBinding):
         with tempfile.TemporaryDirectory(prefix="audiocpp_stt_") as td:
             td_path = Path(td)
             wav_path = self._stage_audio(audio_source, td_path)
+
+            # Preferred path: the shared audio.cpp daemon (one persistent
+            # process per model, attachable by other lollms-code instances).
+            if (
+                bool(self.config.get("use_shared_server", True))
+                and not extra_args and not timestamp
+            ):
+                try:
+                    _srv = self._shared_server()
+                    if _srv.exe is not None:
+                        _srv.ensure()
+                        _text = _srv.transcribe(wav_path)
+                        if _text is not None:
+                            try:
+                                get_resource_manager().mark_used("audio_cpp_stt")
+                            except Exception:
+                                pass
+                            return _text
+                except Exception as _shared_exc:
+                    if getattr(self, "debug", False):
+                        ASCIIColors.info(f"[audio_cpp] shared STT daemon unavailable, using CLI: {_shared_exc}")
+
             text_out = td_path / "transcript.txt"
             segments_out = td_path / "segments.json"
             words_out = td_path / "words.json"
@@ -407,13 +429,15 @@ class AudioCppSTTBinding(LollmsSTTBinding):
             threads=self.threads,
         )
 
-    def resource_port(self) -> Optional[int]:
-        """Stable loopback port of the shared audio.cpp STT daemon."""
+    def get_process_pid(self) -> Optional[int]:
+        """OS PID of the shared ``audiocpp_server`` (STT daemon), else None."""
         try:
-            return self._shared_server().port
+            return self._shared_server().pid
         except Exception:
             return None
 
+    def resource_port(self) -> int:
+        return self._shared_server().port
     def resource_unload_endpoint(self) -> Optional[str]:
         return "/v1/tasks/unload_all_models"
 
@@ -553,6 +577,124 @@ class AudioCppSTTBinding(LollmsSTTBinding):
 
         report["ready"] = report["cli"]["ok"] and not report["missing"]
         return report
+
+    # ── Profile commands (profile-scoped) ────────────────────────────────────
+
+    #: Static language catalogue offered by the profile ``set_language`` command.
+    _PROFILE_LANGUAGES = [
+        "auto", "en", "fr", "es", "de", "it", "pt", "nl", "ru", "ar",
+        "zh", "ja", "ko", "hi", "tr", "pl",
+    ]
+
+    def list_languages_for_profile(self, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+        """Profile-aware ``options_from`` hook: the languages this profile may use.
+
+        Receives the full profile so a binding could restrict languages per model;
+        audio.cpp ASR accepts the same language set for every model, so this
+        returns the static catalogue.
+        """
+        return list(self._PROFILE_LANGUAGES)
+
+    def set_device(self, backend: Optional[str] = None, device: Optional[int] = None,
+                   device_name: Optional[str] = None, threads: Optional[int] = None,
+                   profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Set the execution placement for a profile (backend/device/threads).
+
+        Binding scope (no ``profile``) updates the binding-wide placement. Profile
+        scope returns the resolved placement plus an ``action`` output so a UI can
+        persist it into this profile's ``backend``/``device``/``device_name``/
+        ``threads``.
+        """
+        resolved_backend = (
+            presets.normalize_backend(backend) if backend is not None else self.backend
+        )
+        resolved_device = device if device is not None else self.device
+        resolved_device_name = device_name if device_name is not None else self.device_name
+        resolved_threads = threads if threads is not None else self.threads
+
+        if profile is None:
+            if backend is not None:
+                self.backend = resolved_backend
+            if device is not None:
+                self.device = device
+            if device_name is not None:
+                self.device_name = device_name
+            if threads is not None:
+                self.threads = threads
+            resolved_backend = self.backend
+            resolved_device = self.device
+            resolved_device_name = self.device_name
+            resolved_threads = self.threads
+
+        message = (
+            f"placement: backend={resolved_backend} device={resolved_device} "
+            f"device_name={resolved_device_name} threads={resolved_threads}"
+        )
+        result: Dict[str, Any] = {
+            "status": True,
+            "message": message,
+            "backend": resolved_backend,
+            "device": resolved_device,
+            "device_name": resolved_device_name,
+            "threads": resolved_threads,
+        }
+        if isinstance(profile, dict):
+            alias = profile.get("alias")
+            result["profile"] = alias
+            result["outputs"] = [
+                {"type": "text", "text": message},
+                {
+                    "type": "action",
+                    "action": "set_profile_params",
+                    "label": "Apply placement to this profile",
+                    "args": {
+                        "profile": alias,
+                        "params": {
+                            "backend": resolved_backend,
+                            "device": resolved_device,
+                            "device_name": resolved_device_name,
+                            "threads": resolved_threads,
+                        },
+                    },
+                },
+            ]
+        return result
+
+    def set_language(self, language: str, profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Set the transcription language for a profile (``auto`` = detect).
+
+        Returns a rich ``options`` output reflecting the selection so a UI can
+        refresh its dropdown and persist it into the profile's ``language`` key.
+        """
+        if profile is None:
+            self.language = language
+            return {"status": True, "message": f"language set to '{language}'"}
+
+        alias = profile.get("alias")
+        options = self.list_languages_for_profile(profile)
+        message = f"Language '{language}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "language": language,
+            "profile": alias,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "language",
+                    "label": "Profile language",
+                    "selected": language,
+                    "options": [{"value": v, "label": v} for v in options],
+                },
+                {"type": "text", "text": message},
+                {
+                    "type": "action",
+                    "action": "set_profile_param",
+                    "label": f"Set profile language to '{language}'",
+                    "args": {"profile": alias, "parameter": "language", "value": language},
+                },
+            ],
+        }
 
 
 if __name__ == "__main__":  # pragma: no cover - manual smoke check

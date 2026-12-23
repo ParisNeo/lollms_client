@@ -47,6 +47,9 @@ class CommandParameter:
     required: bool = False
     default: Any = None
     choices: Optional[List[Any]] = None
+    # Dynamic choices: name of a binding method (e.g. ``list_voices``) called
+    # to build the select menu from live data. ``choices`` is the static fallback.
+    choices_from: Optional[str] = None
 
 
 @dataclass
@@ -63,6 +66,10 @@ class CommandSpec:
     parameters: List[CommandParameter] = field(default_factory=list)
     dangerous: bool = False
     method_name: Optional[str] = None
+    # Optional helpers that generate text shown BEFORE the command runs
+    # (e.g. the list of supported voices). Each entry is a str or a dict with
+    # {"title", "method", "text"?, "args"?}; see lollms_config_cli_env.
+    co_commands: List[Any] = field(default_factory=list)
 
 
 def _normalize_effort_list(value):
@@ -227,6 +234,59 @@ class LollmsLLMBinding(LollmsBaseBinding):
             # If the shared resolver is unavailable for any reason, fall back
             # to the binding-level answer (historically permissive).
             return self.supports_native_tool_calling()
+
+    # ── Voice / wake-word detection capability ────────────────────────────────
+
+    def supports_voice_detection(self) -> bool:
+        """Whether this binding implements voice/wake-word detection INTERNALLY.
+
+        A binding that streams voice-activity or wake-word events (e.g. a
+        server-side VAD) overrides this to ``True``. When it returns ``False``
+        the main binding layer falls back to the generic embedding-based
+        :class:`lollms_voice_detection.WakeWordDetector` returned by
+        :meth:`get_voice_detector`.
+
+        Default: defer to the shared resolver (``_voice_capability``), which
+        also honours capability flags and a duck-typed detector attribute.
+        Never raises.
+        """
+        try:
+            from lollms_client.llm_bindings._voice_capability import (
+                resolve_voice_detection_support,
+            )
+            return resolve_voice_detection_support(self)
+        except Exception:
+            return False
+
+    def get_voice_detector(self, **kwargs) -> Any:
+        """Returns a voice/wake-word detector — internal if available, else the
+        generic fallback from the main binding layer.
+
+        Resolution:
+          1. If the binding implements detection internally (see
+             :meth:`supports_voice_detection`), return its detector object
+             (via :func:`_voice_capability.get_internal_detector`).
+          2. Otherwise return a new generic
+             :class:`lollms_voice_detection.WakeWordDetector` (embedding-based
+             sliding-window matcher). The caller records template samples of
+             the summon word, then feeds live audio frames.
+
+        Never raises; returns ``None`` only if neither path is usable.
+        """
+        try:
+            from lollms_client.llm_bindings._voice_capability import (
+                get_internal_detector,
+            )
+            internal = get_internal_detector(self)
+            if internal is not None:
+                return internal
+        except Exception:
+            pass
+        try:
+            from lollms_client.lollms_voice_detection import WakeWordDetector
+            return WakeWordDetector(**kwargs)
+        except Exception:
+            return None
 
     def supports_native_tool_calling(self) -> bool:
         """Whether this binding can drive native (provider-level) tool calls.

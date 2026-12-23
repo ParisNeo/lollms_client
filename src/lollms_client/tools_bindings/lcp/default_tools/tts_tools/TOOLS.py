@@ -20,7 +20,7 @@ def _resolve_tts(env: Optional[Any] = None, client: Optional[Any] = None) -> Opt
 
 
 def tool_text_to_speech(
-    text: str,
+    text: Optional[str] = None,
     voice: Optional[str] = None,
     env: Any = None,
     lollms_client_instance: Any = None,
@@ -33,6 +33,11 @@ def tool_text_to_speech(
     Returns:
         dict with keys: success, output (saved audio path), error (when success is False).
     """
+    # Self-heal: the model can emit an argument-less call (<tool_text_to_speech/>);
+    # coerce a missing/empty text into a clean error dict instead of a TypeError.
+    text = text if isinstance(text, str) else ""
+    if not text.strip():
+        return {"success": False, "error": "TTS failed: no text provided to synthesize."}
     tts = _resolve_tts(env=env, client=lollms_client_instance)
     if tts is None:
         return {"success": False, "error": "No TTS binding configured."}
