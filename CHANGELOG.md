@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-23 03:20]
+
+- chore: bump version to 1.25.0
+
 ## [2026-12-23 03:05]
 
 - feat: add profile commands, audio_cpp STT/TTS bindings, and agent GUI improvements
