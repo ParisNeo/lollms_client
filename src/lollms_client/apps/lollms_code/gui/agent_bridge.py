@@ -17,6 +17,18 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import re
 from gui_prefs import GuiPrefs
 from env_config import EnvStore
+try:
+    from ascii_colors import ASCIIColors
+except Exception:  # pragma: no cover - ascii_colors is a hard dep elsewhere
+    class ASCIIColors:  # type: ignore
+        @staticmethod
+        def info(*a, **k): pass
+        @staticmethod
+        def success(*a, **k): pass
+        @staticmethod
+        def warning(*a, **k): pass
+        @staticmethod
+        def error(*a, **k): pass
 
 CODING_SYSTEM_PROMPT_PATH_NOTE = (
     # Import the full CODING_SYSTEM_PROMPT constant from your existing
@@ -269,7 +281,8 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
 
     host_tool_configs = {
         "system_shell": {"autonomy_level": prefs.shell_autonomy_level},
-        "execute_python": {"autonomy_level": prefs.shell_autonomy_level},
+        "execute_python": {"autonomy_level": getattr(prefs, "python_autonomy_level", prefs.shell_autonomy_level)},
+        "execute_node": {"autonomy_level": getattr(prefs, "node_autonomy_level", prefs.shell_autonomy_level)},
     }
 
     lollms_system_dir = (Path.home() / ".lollms_client").resolve()
@@ -288,6 +301,10 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
             "cwd": str(lollms_system_dir),
         },
         "debug": prefs.debug,
+        # Defer eager default instantiation of non-LLM modalities so project open
+        # is fast; they lazy-mount on first use (capability detection below also
+        # consults the registered profiles, not just instantiated bindings).
+        "lazy_modalities": {"tts", "tti", "stt", "ttv", "ttm", "connection", "rag", "tools"},
     }
 
     # ── Other Modalities (TTI, TTS, STT, CONNECTION, RAG) using unified profiles ──
@@ -299,13 +316,21 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
             client_kwargs[f"{modality}_binding_profiles"] = b_profs
             client_kwargs[f"{modality}_model_profiles"] = m_profs
 
+    import time as _ab_time
+    import logging as _ab_logging
+    _ab_log = _ab_logging.getLogger("lollms_code.gui")
+    _ct0 = _ab_time.time()
     client = LollmsClient(**client_kwargs)
+    _ct1 = _ab_time.time()
+    _ab_log.info(f"[LOLLMS_DEBUG] create_client LollmsClient() init took {(_ct1 - _ct0):.2f}s")
 
     if prefs.enable_shell_execution and client.tools:
         try:
             client.tools.mount_tool_library("system_shell")
         except Exception:
             pass
+    _ct2 = _ab_time.time()
+    _ab_log.info(f"[LOLLMS_DEBUG] create_client mount system_shell took {(_ct2 - _ct1):.2f}s")
 
     # Dev-loop toolset: console watching, screenshots, multi-language tests/lint.
     if getattr(prefs, "enable_dev_tools", True) and client.tools:
@@ -336,9 +361,18 @@ def create_personality(prefs: GuiPrefs, client):
     ensure_handbag_structure(prefs)
     ensure_sandbox_structure(prefs)
 
-    has_tti = hasattr(client, 'tti') and client.tti is not None
-    has_tts = hasattr(client, 'tts') and client.tts is not None
-    has_stt = hasattr(client, 'stt') and client.stt is not None
+    # Capability detection: a modality is available if its binding is instantiated
+    # OR if it has a registered profile (lazy-mounted on first use). This keeps
+    # capability flags correct even when the client defers eager instantiation.
+    def _modality_available(binding_attr: str, registry_attr: str) -> bool:
+        if hasattr(client, binding_attr) and getattr(client, binding_attr) is not None:
+            return True
+        reg = getattr(client, registry_attr, None)
+        return bool(reg)
+
+    has_tti = _modality_available("tti", "tti_model_profiles_registry")
+    has_tts = _modality_available("tts", "tts_model_profiles_registry")
+    has_stt = _modality_available("stt", "stt_model_profiles_registry")
     has_rag = (hasattr(client, 'rag') and client.rag is not None) or bool(getattr(client, 'rag_model_profiles_registry', None))
 
     caps = CapabilityFlags(
@@ -357,7 +391,10 @@ def create_personality(prefs: GuiPrefs, client):
         enable_stt=has_stt,
     )
 
+    import time as _cp_time
+    _pt0 = _cp_time.time()
     personality = LollmsPersonality.from_handbag(prefs.handbag_path, lollms_client=client)
+    ASCIIColors.info(f"[LOLLMS_DEBUG] create_personality from_handbag took {(_cp_time.time() - _pt0):.2f}s")
     personality.lollms_client = client
     personality.workspace_path = Path(prefs.workspace_path)
     personality.system_prompt = (
@@ -1537,6 +1574,10 @@ def run_agent_turn_in_thread(
                     f"[AgentBridge] Could not propagate RSI flags: {ex_flags}"
                 )
 
+            # enforce_end_tag is a HARD INVARIANT in lollms_code: a model must
+            # always emit the end tag. Drop any caller override so no chat_kwargs
+            # path can silently turn it off.
+            chat_kwargs.pop("enforce_end_tag", None)
             result = personality.chat(
                 prompt=prompt,
                 lollms_client=client,

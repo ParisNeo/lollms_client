@@ -205,6 +205,12 @@ class LollmsClient():
         rag_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
         tools_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
 
+        # Modalities whose default model should NOT be instantiated eagerly at
+        # construction (lazy-mounted on first use). ``None`` ⇒ legacy behavior
+        # (eagerly instantiate every modality's default). GUI apps pass the
+        # non-LLM modalities here to keep client construction fast at project open.
+        lazy_modalities: Optional[set] = None,
+
         **kwargs
         ):
         """
@@ -446,15 +452,22 @@ class LollmsClient():
                 "These profiles will fall back to the server's default model."
             )
 
-        _eagerly_instantiate_default(self.llm_model_profiles_registry, self.switch_model, "LLM")
-        _eagerly_instantiate_default(self.tts_model_profiles_registry, self.switch_tts, "TTS")
-        _eagerly_instantiate_default(self.tti_model_profiles_registry, self.switch_tti, "TTI")
-        _eagerly_instantiate_default(self.stt_model_profiles_registry, self.switch_stt, "STT")
-        _eagerly_instantiate_default(self.ttv_model_profiles_registry, self.switch_ttv, "TTV")
-        _eagerly_instantiate_default(self.ttm_model_profiles_registry, self.switch_ttm, "TTM")
-        _eagerly_instantiate_default(self.connection_model_profiles_registry, self.switch_connection, "CONNECTION")
-        _eagerly_instantiate_default(self.rag_model_profiles_registry, self.switch_rag, "RAG")
-        _eagerly_instantiate_default(self.tools_model_profiles_registry, self.switch_tools, "TOOLS")
+        _lazy = {str(m).lower() for m in (lazy_modalities or set())}
+
+        def _maybe_eager(registry, switch_method, modality_name):
+            if modality_name.lower() in _lazy:
+                return
+            _eagerly_instantiate_default(registry, switch_method, modality_name)
+
+        _maybe_eager(self.llm_model_profiles_registry, self.switch_model, "LLM")
+        _maybe_eager(self.tts_model_profiles_registry, self.switch_tts, "TTS")
+        _maybe_eager(self.tti_model_profiles_registry, self.switch_tti, "TTI")
+        _maybe_eager(self.stt_model_profiles_registry, self.switch_stt, "STT")
+        _maybe_eager(self.ttv_model_profiles_registry, self.switch_ttv, "TTV")
+        _maybe_eager(self.ttm_model_profiles_registry, self.switch_ttm, "TTM")
+        _maybe_eager(self.connection_model_profiles_registry, self.switch_connection, "CONNECTION")
+        _maybe_eager(self.rag_model_profiles_registry, self.switch_rag, "RAG")
+        _maybe_eager(self.tools_model_profiles_registry, self.switch_tools, "TOOLS")
 
         # Post-init: Surface silent failures for modalities with profiles but no active binding
         modalities_to_check = [
@@ -466,6 +479,10 @@ class LollmsClient():
             ("TOOLS", self.tools_model_profiles_registry, self.tools, "tools"),
         ]
         for name, registry, binding, key in modalities_to_check:
+            # Skip modalities the caller asked to lazy-instantiate: their binding
+            # being None at construction is intentional (mounted on first use).
+            if key.lower() in _lazy:
+                continue
             if not binding and registry:
                 err = self._binding_init_errors.get(key, "Unknown initialization error")
                 ASCIIColors.error(

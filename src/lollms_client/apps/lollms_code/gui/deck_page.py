@@ -135,7 +135,7 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
     SURFACE = "bg-slate-100/90 dark:bg-slate-900/90"
     CANVAS = "bg-slate-50 dark:bg-slate-950"
     BORDER = "border-slate-200 dark:border-slate-800"
-    HEADER_H = 42
+
 
     # Collect configured LLM model profiles for the header selector
     llm_profiles = env.get_model_profiles("llm") if hasattr(env, "get_model_profiles") else {}
@@ -158,67 +158,16 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
         model_options["default"] = model_str
         active_alias = "default"
 
-    # ---- Top Navigation Bar ----
-    with ui.row().classes(
-        f"w-full items-center justify-between px-4 flex-nowrap bg-primary text-white shrink-0 shadow-sm"
-    ).style(f"min-height: {HEADER_H}px; height: {HEADER_H}px;"):
-        with ui.row().classes("items-center gap-2.5"):
-            ui.icon("view_carousel", size="20px")
-            ui.label("lollms_code").classes("text-sm font-bold tracking-wide")
-            ui.label("·").classes("opacity-40 text-xs")
-            ui.label("Projects Deck").classes("text-xs font-semibold opacity-90")
-            ui.label("·").classes("opacity-40 text-xs")
-
-            def on_deck_model_change(e):
-                new_alias = e.value
-                if not new_alias:
-                    return
-                if hasattr(env, "set_default_profile"):
-                    env.set_default_profile("llm", new_alias)
-                ui.notify(f"Default model set to: {model_options.get(new_alias, new_alias)}", type="positive")
-
-            deck_model_select = ui.select(
-                model_options,
-                value=active_alias,
-            ).props(
-                'dense options-dense rounded outlined size="sm" color="white"'
-            ).classes(
-                "hdr-field text-xs font-semibold min-w-[180px] max-w-[300px]"
-            ).tooltip("Select default LLM model profile")
-            deck_model_select.on_value_change(on_deck_model_change)
-
-        with ui.row().classes("items-center gap-2"):
-            ui.button("New Project", icon="add", on_click=lambda: open_add_workspace_dialog()).props(
-                "unelevated dense size=sm color=white text-color=primary no-caps font-bold"
-            ).classes("px-3 shadow-sm")
-            ui.button(
-                "Zoo Hub", icon="pets",
-                on_click=lambda: _open_deck_zoo_dialog(),
-            ).props("flat dense size=sm no-caps").tooltip("Open Zoo Package Hub: browse and install community tools, skills, and personas")
-            ui.button(
-                "Chat Active", icon="chat",
-                on_click=lambda: ui.navigate.to("/chat"),
-            ).props("flat dense size=sm no-caps").tooltip("Go to currently open workspace chat")
-            ui.button(
-                "Settings", icon="settings",
-                on_click=lambda: ui.navigate.to("/settings"),
-            ).props("flat dense size=sm no-caps").tooltip("Open Settings & Model Configuration")
-            ui.button(
-                "Clear Settings", icon="restart_alt",
-                on_click=lambda: open_clear_settings_dialog(),
-            ).props("flat dense size=sm no-caps color=red text-color=white").tooltip("Reset & Clear all LLM/modality configurations")
-            ui.button(
-                icon="fullscreen",
-                on_click=lambda: _toggle_fs(),
-            ).props("flat round dense size=sm").tooltip("Toggle Fullscreen (F11)")
-            ui.button(
-                icon="dark_mode" if not prefs.dark_mode else "light_mode",
-                on_click=lambda: toggle_theme(),
-            ).props("flat round dense size=sm").tooltip("Toggle Theme")
-            ui.button(
-                icon="close",
-                on_click=lambda: _confirm_exit(),
-            ).props("flat round dense size=sm color=red text-color=white").tooltip("Exit Application")
+    # The former top header bar was removed (redundant with the body actions);
+    # its unique widgets (model selector, Zoo Hub, fullscreen, theme) live in the
+    # body header row below.
+    def on_deck_model_change(e):
+        new_alias = e.value
+        if not new_alias:
+            return
+        if hasattr(env, "set_default_profile"):
+            env.set_default_profile("llm", new_alias)
+        ui.notify(f"Default model set to: {model_options.get(new_alias, new_alias)}", type="positive")
 
     def _toggle_fs():
         try:
@@ -233,9 +182,7 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
             "else { if (document.exitFullscreen) { document.exitFullscreen(); } }"
         )
 
-    def _confirm_exit():
-        from main import confirm_exit_dialog
-        confirm_exit_dialog()
+
 
     def _open_deck_zoo_dialog():
         from lollms_client.apps.lollms_code.zoo import ZooManager
@@ -296,10 +243,18 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
                     "text-xs text-slate-500 dark:text-slate-400"
                 )
 
-            with ui.row().classes("items-center gap-3"):
+            with ui.row().classes("items-center gap-3 flex-wrap"):
                 search_input = ui.input(placeholder="Filter projects…").props(
                     ':dark="Quasar.Dark.isActive" outlined dense clearable input-debounce=100'
                 ).classes("w-64 text-xs bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100")
+                # Model selector relocated from the removed header bar.
+                deck_model_select = ui.select(
+                    model_options,
+                    value=active_alias,
+                ).props('dense options-dense rounded outlined size="sm" :dark="Quasar.Dark.isActive"').classes(
+                    "text-xs font-semibold min-w-[180px] max-w-[300px] text-slate-900 dark:text-slate-100"
+                ).tooltip("Select default LLM model profile")
+                deck_model_select.on_value_change(on_deck_model_change)
                 ui.button(
                     "Settings", icon="settings",
                     on_click=lambda: ui.navigate.to("/settings"),
@@ -308,6 +263,16 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
                     "Clear Settings", icon="restart_alt",
                     on_click=lambda: open_clear_settings_dialog(),
                 ).props("flat dense size=sm no-caps color=red").tooltip("Reset & Clear all configured settings")
+                ui.button(icon="pets", on_click=lambda: _open_deck_zoo_dialog()).props(
+                    "flat round dense size=sm"
+                ).tooltip("Open Zoo Package Hub")
+                ui.button(icon="fullscreen", on_click=lambda: _toggle_fs()).props(
+                    "flat round dense size=sm"
+                ).tooltip("Toggle Fullscreen (F11)")
+                ui.button(
+                    icon="dark_mode" if not prefs.dark_mode else "light_mode",
+                    on_click=lambda: toggle_theme(),
+                ).props("flat round dense size=sm").tooltip("Toggle Theme")
 
         # Container for project cards
         cards_slot = ui.row().classes("w-full max-w-6xl mx-auto grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5")

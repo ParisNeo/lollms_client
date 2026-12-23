@@ -56,80 +56,15 @@ def build_settings_page(
     TEXT_MAIN = "text-slate-900 dark:text-slate-100"
     TEXT_MUTED = "text-slate-600 dark:text-slate-400"
 
-    HEADER_H = 42
+
 
     dark_mode = ui.dark_mode(value=prefs.is_dark())
 
     # Active Navigation State
     nav_state = {"section": "llm"}
 
-    # ---- Top Navigation Header (Identical to Main Chat Bar) ----
-    resolved = env.resolve_default_connection("llm")
-    with ui.row().classes(
-        f"w-full items-center justify-between px-3 flex-nowrap bg-primary text-white shrink-0 shadow-sm"
-    ).style(f"min-height: {HEADER_H}px; height: {HEADER_H}px;"):
-        with ui.row().classes("items-center gap-2 flex-nowrap overflow-hidden"):
-            if on_back:
-                ui.button(icon="arrow_back", on_click=on_back).props("flat round dense size=sm").tooltip("Back to Chat")
-            ui.icon("settings", size="18px")
-            ui.label("Settings & Configuration").classes("text-sm font-bold shrink-0")
-            ui.label("·").classes("text-xs opacity-40 shrink-0")
-            ui.label(prefs.workspace_path).classes("text-xs opacity-80 truncate max-w-xs")
-            ui.label("·").classes("text-xs opacity-40 shrink-0")
-            model_info = f"{resolved.get('binding_name') or '?'} / {resolved.get('model_name') or '?'}"
-            ui.label(model_info).classes("text-xs opacity-80 truncate max-w-xs")
-
-        with ui.row().classes("items-center gap-2 shrink-0"):
-            def toggle_theme():
-                new_dark = not prefs.is_dark()
-                prefs.theme_mode = "dark" if new_dark else "light"
-                prefs.dark_mode = new_dark
-                dark_mode.set_value(new_dark)
-                try:
-                    ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
-                except Exception:
-                    pass
-                try:
-                    prefs.save()
-                except Exception:
-                    pass
-                ui.notify(f"Theme: {'Dark' if new_dark else 'Light'}", type="info", timeout=1200)
-
-            def _toggle_fs():
-                try:
-                    import webview
-                    if webview.windows and len(webview.windows) > 0:
-                        webview.windows[0].toggle_fullscreen()
-                        return
-                except Exception:
-                    pass
-                ui.run_javascript(
-                    "if (!document.fullscreenElement) { document.documentElement.requestFullscreen(); } "
-                    "else { if (document.exitFullscreen) { document.exitFullscreen(); } }"
-                )
-
-            ui.button(
-                icon="fullscreen",
-                on_click=_toggle_fs,
-            ).props("flat round dense size=sm").tooltip("Toggle Fullscreen (F11)")
-
-            ui.button(
-                icon="dark_mode" if not prefs.dark_mode else "light_mode",
-                on_click=toggle_theme,
-            ).props("flat round dense size=sm").tooltip("Toggle Theme")
-
-            if on_back:
-                ui.button("Back to Chat", icon="chat", on_click=on_back).props("flat dense size=sm no-caps")
-
-            ui.button(
-                icon="close",
-                on_click=lambda: _exit_from_settings(),
-            ).props("flat round dense size=sm color=red text-color=white").tooltip("Exit Application")
-
-    def _exit_from_settings():
-        from main import confirm_exit_dialog
-        confirm_exit_dialog()
-
+    # The former top header bar was removed: the body already provides navigation
+    # (sidebar, back buttons, footer Cancel) and the Settings title is self-evident.
     # ---- Main Two-Pane Body ----
     with ui.row().classes(f"w-full flex-1 min-h-0 items-stretch overflow-hidden flex-nowrap gap-0 {CANVAS}"):
 

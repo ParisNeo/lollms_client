@@ -42,6 +42,10 @@ class GuiPrefs:
     enable_dev_tools: bool = True
     allow_computer_use: bool = False
     shell_autonomy_level: str = "safe"
+    # Independent security levels for the Python and Node execution engines.
+    # Defaults mirror the shell level for backward compatibility.
+    python_autonomy_level: str = "safe"
+    node_autonomy_level: str = "safe"
     enable_sub_agents: bool = True
     max_sub_agent_depth: int = 2
     max_sub_agents_per_turn: int = 3

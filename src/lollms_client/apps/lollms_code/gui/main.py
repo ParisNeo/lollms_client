@@ -29,7 +29,6 @@ logger = logging.getLogger("lollms_code.gui")
 logger.info("Starting lollms_code GUI session...")
 
 import pipmaster as pm
-pm.ensure_packages(["wheel", "setuptools"], always_update=True)
 pm.ensure_packages(["click", "nicegui", "pywebview"])
 from nicegui import ui, app as nicegui_app
 from ascii_colors import ASCIIColors, trace_exception
@@ -510,7 +509,6 @@ def chat_page_route():
             ignore=[]
         )
 
-        HEADER_H = 40
         _sess_t0 = _t.time()
         session = get_or_create_session(env, prefs)
         logger.info(f"[LOLLMS_DEBUG] /chat get_or_create_session took {_t.time()-_sess_t0:.2f}s")
@@ -537,62 +535,26 @@ def chat_page_route():
             active_alias = "default"
 
         with ui.column().classes("w-full h-screen max-h-screen p-0 m-0 gap-0 flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"):
-            # Header strip
-            with ui.row().classes(
-                "w-full items-center justify-between px-3 flex-nowrap bg-primary text-white shrink-0 shadow-sm"
-            ).style(f"min-height: {HEADER_H}px; height: {HEADER_H}px;"):
-                with ui.row().classes("items-center gap-2 flex-nowrap overflow-hidden"):
-                    ui.button(
-                        "Workspaces", icon="view_carousel",
-                        on_click=lambda: ui.navigate.to("/"),
-                    ).props("flat dense size=sm no-caps").tooltip("Back to Projects Deck")
-                    ui.label("·").classes("text-xs opacity-40 shrink-0")
-                    ui.icon("terminal", size="18px")
-                    ui.label("lollms_code").classes("text-sm font-bold shrink-0")
-                    ui.label("·").classes("text-xs opacity-40 shrink-0")
-                    ui.label(prefs.workspace_path).classes("text-xs opacity-80 truncate").style("max-width: 240px;").tooltip(prefs.workspace_path)
-                    ui.label("·").classes("text-xs opacity-40 shrink-0")
-
-                    # Interactive Model Profile Selector (sets active model as default)
-                    def on_header_model_select(e):
-                        new_alias = e.value
-                        if not new_alias:
-                            return
-                        env.set_default_profile("llm", new_alias)
-                        if session:
-                            session.reset_client()
-                        ui.notify(f"Default model set to: {model_options.get(new_alias, new_alias)}", type="positive")
-
-                    header_model_select = ui.select(
-                        model_options,
-                        value=active_alias,
-                    ).props(
-                        'dense options-dense rounded outlined size="sm" color="white"'
-                    ).classes(
-                        "hdr-field text-xs font-semibold min-w-[180px] max-w-[320px]"
-                    ).tooltip("Select active LLM binding & model profile (sets as default)")
-                    header_model_select.on_value_change(on_header_model_select)
-
-                with ui.row().classes("items-center gap-1 shrink-0"):
-                    ui.button("Settings", icon="settings", on_click=lambda: ui.navigate.to("/settings")).props(
-                        "flat dense size=sm no-caps"
-                    )
-                    ui.button(
-                        icon="fullscreen",
-                        on_click=toggle_fullscreen,
-                    ).props("flat round dense size=sm").tooltip("Toggle Fullscreen (F11)")
-                    ui.button(
-                        icon="dark_mode" if not prefs.dark_mode else "light_mode",
-                        on_click=lambda: toggle_dark(prefs),
-                    ).props("flat round dense size=sm").tooltip("Toggle Theme")
-                    ui.button(
-                        icon="close",
-                        on_click=confirm_exit_dialog,
-                    ).props("flat round dense size=sm color=red text-color=white").tooltip("Exit Application")
+            # The former top header bar was removed — its only unique widget (the
+            # model selector) is now placed inside the chat page toolbar; the rest
+            # (Projects, Settings, theme, workspace path) already live there.
+            def on_header_model_select(e):
+                new_alias = e.value
+                if not new_alias:
+                    return
+                env.set_default_profile("llm", new_alias)
+                if session:
+                    session.reset_client()
+                ui.notify(f"Default model set to: {model_options.get(new_alias, new_alias)}", type="positive")
 
             with ui.element("div").classes("w-full flex-1 min-h-0 flex flex-col overflow-hidden"):
                 _bcp_t0 = _t.time()
-                build_chat_page(env, prefs, session=session)
+                build_chat_page(
+                    env, prefs, session=session,
+                    header_model_options=model_options,
+                    header_active_model=active_alias,
+                    header_on_model_change=on_header_model_select,
+                )
                 logger.info(f"[LOLLMS_DEBUG] /chat build_chat_page SYNCHRONOUS render took {_t.time()-_bcp_t0:.2f}s (route total {_t.time()-_route_t0:.2f}s)")
 
     except Exception as e:

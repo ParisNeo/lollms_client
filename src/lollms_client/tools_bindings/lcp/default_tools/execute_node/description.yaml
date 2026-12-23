@@ -1,0 +1,44 @@
+
+binding_name: execute_node
+title: Execute Node.js
+author: ParisNeo & Lollms
+version: 1.0.0
+description: >
+  Node.js execution toolset. Requires a Node.js runtime ('node') available on PATH;
+  when node is not installed the tools return a clean 'Node.js is not installed'
+  refusal instead of failing hard. Two tools live in the single library file
+  TOOLS.py:
+  - tool_create_and_execute_node_file: writes the given 'code' to a workspace .js/.mjs
+    file and executes it with node in ONE call. PREFERRED for substantial scripts.
+  - tool_execute_node_code: executes INLINE JavaScript source ('code'); strictly for
+    short, punctual, throwaway snippets. Nothing is written to disk.
+
+  AUTONOMY LEVELS (host_tool_configs["execute_node"]["autonomy_level"]):
+  - "strict": risky operations are refused outright (no prompt), benign still prompts.
+  - "safe" (default): prompts per risky operation (process / filesystem / network
+    heuristics) unless explicitly allowed.
+  - "full_access": runs everything without prompting.
+input_parameters:
+  - name: code
+    type: str
+    description: "JavaScript source. For tool_create_and_execute_node_file: the complete program to write and run. For tool_execute_node_code: a short throwaway snippet."
+    mandatory: false
+  - name: file_name
+    type: str
+    description: "Target .js/.mjs file name (bare name, no directories). Used by tool_create_and_execute_node_file."
+    mandatory: false
+  - name: args
+    type: list
+    description: Command-line arguments exposed via process.argv.slice(2).
+    mandatory: false
+commands:
+  - name: tool_create_and_execute_node_file
+    title: Create and Execute Node File
+    description: >
+      PREFERRED for substantial Node.js scripts. Writes 'code' to a workspace .js/.mjs
+      file and runs it with node in ONE call, capturing stdout/stderr.
+  - name: tool_execute_node_code
+    title: Execute Node Code
+    description: >
+      Executes a SHORT, PUNCTUAL inline JavaScript snippet with node. STRICTLY for
+      brief throwaway code. Nothing is saved to disk.

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from nicegui import ui
 
-from gui_prefs import GuiPrefs
+from gui_prefs import GuiPrefs, SHELL_AUTONOMY_LEVELS
 from env_config import EnvStore
 import agent_bridge
 try:
@@ -133,7 +133,10 @@ class ChatSession:
         self.client = None
         self.personality = None
         self.event_queue: "queue.Queue[agent_bridge.AgentEvent]" = queue.Queue()
-        self.busy = False
+        self._busy = False
+        # UI observers invoked whenever `busy` flips (so send/stop buttons stay
+        # in sync everywhere without touching each call site).
+        self._busy_observers: List[Any] = []
         self._chunk_buffer = ""
         self.current_round: int = 0
         self.live_skills_count: int = -1
@@ -151,6 +154,22 @@ class ChatSession:
         self.load_prompt_history()
         if session_id:
             self.load_from_disk(session_id)
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        new_val = bool(value)
+        if new_val == getattr(self, "_busy", False):
+            return
+        self._busy = new_val
+        for cb in list(getattr(self, "_busy_observers", [])):
+            try:
+                cb(new_val)
+            except Exception:
+                pass
 
     @classmethod
     def get_sessions_dir(cls, workspace_path: str) -> Path:
@@ -246,18 +265,20 @@ class ChatSession:
                 pass
         return False
 
-    def save_to_disk(self) -> None:
+    def save_to_disk(self, debug_log_snapshot=None, conversation_snapshot=None) -> None:
         try:
             s_dir = self.get_sessions_dir(self.prefs.workspace_path)
             f_path = s_dir / f"{self.session_id}.json"
-            conv = []
-            if self.personality and hasattr(self.personality, "_conversation") and self.personality._conversation:
+            debug_log = debug_log_snapshot if debug_log_snapshot is not None else self.debug_log
+            if conversation_snapshot is not None:
+                conv = conversation_snapshot
+            elif self.personality and hasattr(self.personality, "_conversation") and self.personality._conversation:
                 conv = self.personality._conversation
             else:
                 conv = self.reconstruct_conversation_from_debug_log()
 
             if self.session_title == "New Discussion":
-                for entry in self.debug_log:
+                for entry in debug_log:
                     if entry.get("type") == "user":
                         t = entry.get("text", "").strip()
                         if t and not t.startswith("/"):
@@ -270,10 +291,12 @@ class ChatSession:
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "workspace_path": self.prefs.workspace_path,
-                "debug_log": self.debug_log,
+                "debug_log": debug_log,
                 "conversation": conv,
             }
-            f_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            # Compact JSON (no indent): a long session's debug_log can be large and
+            # pretty-printing it on every save (per tool event) blocked the event loop.
+            f_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 
@@ -362,8 +385,15 @@ class ChatSession:
                 except Exception:
                     pass
 
+            import logging as _er_logging
+            _er_log = _er_logging.getLogger("lollms_code.gui")
+            _et0 = time.time()
             self.client = agent_bridge.create_client(self.env, self.prefs)
+            _et1 = time.time()
+            _er_log.info(f"[LOLLMS_DEBUG] ensure_ready create_client took {(_et1 - _et0):.2f}s")
             self.personality = agent_bridge.create_personality(self.prefs, self.client)
+            _et2 = time.time()
+            _er_log.info(f"[LOLLMS_DEBUG] ensure_ready create_personality took {(_et2 - _et1):.2f}s")
             if old_conv is not None and self.personality is not None:
                 self.personality._conversation = old_conv
             self._last_config_signature = curr_sig
@@ -398,7 +428,60 @@ class ChatSession:
             ASCIIColors.warning(f"[ChatSession] Recreating client deferred: {ex}")
 
 
-def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: Optional[ChatSession] = None) -> None:
+def _schedule_save_off_loop(session: "ChatSession") -> None:
+    """Debounced, off-event-loop session save.
+
+    Serializing a long session's debug_log/conversation and writing it to disk on
+    the event loop (once per tool event) froze the GUI during agent turns. This
+    coalesces save requests to at most one every ~1s and runs the write on a
+    worker thread. Callers on the UI thread stay non-blocking.
+    """
+    state = getattr(session, "_offloop_save_state", None)
+    if state is None:
+        state = {"pending": False, "last_ts": 0.0}
+        session._offloop_save_state = state
+    now = time.time()
+    if state["pending"] or (now - state["last_ts"] < 1.0):
+        # Mark that more changes arrived; a later tick will flush them.
+        state["pending"] = True
+        return
+    state["last_ts"] = now
+
+    # Snapshot the mutable collections on the calling (UI) thread so the worker
+    # thread serializes a consistent view without racing the UI appends.
+    try:
+        _dl_snapshot = list(session.debug_log)
+    except Exception:
+        _dl_snapshot = None
+    try:
+        _conv_snapshot = list(session.personality._conversation) if (
+            session.personality and getattr(session.personality, "_conversation", None)
+        ) else None
+    except Exception:
+        _conv_snapshot = None
+
+    def _do_save():
+        try:
+            session.save_to_disk(
+                debug_log_snapshot=_dl_snapshot,
+                conversation_snapshot=_conv_snapshot,
+            )
+        finally:
+            state["pending"] = False
+
+    import threading
+    threading.Thread(target=_do_save, daemon=True, name="lollms-save").start()
+
+
+def build_chat_page(
+    env: EnvStore,
+    prefs: GuiPrefs,
+    tools_toggle=None,
+    session: Optional[ChatSession] = None,
+    header_model_options: Optional[Dict[str, str]] = None,
+    header_active_model: Optional[str] = None,
+    header_on_model_change: Optional[Any] = None,
+) -> None:
     import time as _bct
     _bcp_t0 = _bct.time()
     ASCIIColors.info("[LOLLMS_DEBUG] build_chat_page START")
@@ -442,6 +525,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
     prompt_input = None
     transcript = None
     scroll_area = None
+    loading_overlay = None
     input_counter = None
     theme_btn = None
     thinking_indicator = None
@@ -667,6 +751,17 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     on_click=lambda: (session.save_to_disk(), ui.navigate.to("/")),
                 ).props("flat dense size=sm no-caps text-color=primary font-semibold").tooltip("Return to Workspace Deck")
 
+                # Model profile selector (relocated from the removed header bar).
+                if header_model_options:
+                    _hm_select = ui.select(
+                        header_model_options,
+                        value=header_active_model,
+                    ).props('dense options-dense rounded outlined size="sm" :dark="Quasar.Dark.isActive"').classes(
+                        "text-xs font-semibold min-w-[150px] max-w-[280px] text-slate-900 dark:text-slate-100"
+                    ).tooltip("Select active LLM binding & model profile (sets as default)")
+                    if header_on_model_change:
+                        _hm_select.on_value_change(header_on_model_change)
+
                 tree_toggle_btn = ui.button(
                     "Tree", icon="folder",
                     on_click=lambda: toggle_tree_visibility(),
@@ -747,6 +842,49 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 status_label = ui.label("Idle").classes(f"text-xs {MUTED} font-mono font-medium pl-1")
                 elapsed_label = ui.label("").classes(f"text-xs {MUTED_DIM} font-mono")
 
+                # Quick max-rounds control: click to change how many reasoning
+                # rounds a turn may run (0 = unlimited), without leaving /chat.
+                def _open_max_rounds_dialog():
+                    d = ui.dialog()
+                    with d, ui.card().classes(
+                        f"w-[340px] p-4 gap-3 {SURFACE} {STRONG} border {BORDER} rounded-xl shadow-xl"
+                    ).props(':dark="Quasar.Dark.isActive"'):
+                        ui.label("Maximum rounds per turn").classes(f"text-sm font-bold {STRONG}")
+                        ui.label("How many reasoning/action rounds a single turn may run. 0 = unlimited.").classes(f"text-[11px] {MUTED_DIM}")
+                        num = ui.number(
+                            value=int(getattr(prefs, "max_reasoning_steps", 100) or 0),
+                            min=0, max=500, step=1,
+                        ).props('outlined dense :dark="Quasar.Dark.isActive"').classes(f"w-full {STRONG}")
+                        with ui.row().classes("w-full justify-end gap-2 pt-1"):
+                            ui.button("Cancel", on_click=d.close).props("flat dense no-caps")
+                            def _save():
+                                try:
+                                    val = int(num.value or 0)
+                                except Exception:
+                                    val = 100
+                                val = max(0, val)
+                                prefs.max_reasoning_steps = val
+                                try:
+                                    prefs.save()
+                                except Exception:
+                                    pass
+                                _max_rounds_chip.set_text("∞" if val == 0 else str(val))
+                                ui.notify(
+                                    "Max rounds = unlimited" if val == 0 else f"Max rounds = {val}",
+                                    type="positive", timeout=1500,
+                                )
+                                d.close()
+                            ui.button("Save", on_click=_save).props("unelevated dense no-caps color=primary")
+                    d.open()
+
+                with ui.element("div").classes("pl-1"):
+                    _max_rounds_chip = ui.button(
+                        icon="loop",
+                        on_click=_open_max_rounds_dialog,
+                    ).props("flat dense size=xs no-caps").tooltip("Set maximum rounds per turn")
+                    _mr_cfg = int(getattr(prefs, "max_reasoning_steps", 100) or 0)
+                    _max_rounds_chip.text = "∞" if _mr_cfg == 0 else str(_mr_cfg)
+
             # ── Right Group: Telemetry, Effort, Grouped Workspace Hub, and Utility Icons ──
             with ui.row().classes("items-center gap-2 flex-nowrap shrink-0"):
                 rounds_label = ui.label("").classes(f"text-xs {MUTED} font-mono font-medium truncate")
@@ -820,6 +958,10 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                             with ui.row().classes("items-center gap-2"):
                                 ui.icon("manage_search", size="16px").classes("text-cyan-500")
                                 ui.label("Inspect Context (Ctrl+I)").classes("text-xs font-medium")
+                        with ui.menu_item(on_click=lambda: open_capabilities_dialog()).classes("rounded py-1"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.icon("extension", size="16px").classes("text-orange-500")
+                                ui.label("Capabilities & Security").classes("text-xs font-medium")
                         with ui.menu_item(on_click=lambda: open_memory_explorer_dialog(session, prefs) if open_memory_explorer_dialog else ui.notify("Memory Explorer not available", type="warning")).classes("rounded py-1"):
                             with ui.row().classes("items-center gap-2"):
                                 ui.icon("psychology", size="16px").classes("text-purple-500")
@@ -1020,7 +1162,36 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             scroll_area.on_scroll(handle_transcript_scroll)
 
             with scroll_area:
+                loading_overlay = ui.column().classes(
+                    "fixed inset-0 z-50 items-center justify-center gap-3 "
+                    "bg-slate-50/95 dark:bg-slate-950/95"
+                )
+                with loading_overlay:
+                    ui.spinner(size="48px", color="primary")
+                    ui.label("Loading project\u2026").classes(
+                        "text-sm font-semibold text-slate-700 dark:text-slate-200"
+                    )
+                loading_overlay.set_visibility(False)
+
                 transcript = ui.column().classes("w-full gap-3 p-4 pb-16")
+
+            def _show_loading_overlay(message: str = "Loading project\u2026") -> None:
+                """Hides the transcript and shows the blocking loading spinner."""
+                if transcript is not None:
+                    transcript.set_visibility(False)
+                if loading_overlay is not None:
+                    try:
+                        loading_overlay.default_slot.children[1].set_text(message)
+                    except Exception:
+                        pass
+                    loading_overlay.set_visibility(True)
+
+            def _hide_loading_overlay() -> None:
+                """Reveals the transcript once the whole discussion is loaded."""
+                if loading_overlay is not None:
+                    loading_overlay.set_visibility(False)
+                if transcript is not None:
+                    transcript.set_visibility(True)
 
             # ---- Right-hand live panels ----
             live_sidebar = ui.column().classes(
@@ -1100,8 +1271,21 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             stop_button = ui.button(icon="stop", on_click=lambda: stop_generation()).props(
                 "round dense size=md color=negative"
             ).tooltip("Stop generation")
-            stop_button.bind_visibility_from(session, "busy")
+            # NOTE: session.busy is a plain attribute, not a NiceGUI observable, so
+            # `bind_visibility_from` is a no-op. Drive both buttons explicitly.
+            stop_button.set_visibility(bool(getattr(session, "busy", False)))
             send_button = ui.button(icon="send").props("round dense size=md color=primary")
+
+            def _sync_busy_ui(_busy: Optional[bool] = None):
+                """Reflects session.busy in the send/stop buttons (stop only while busy)."""
+                b = bool(getattr(session, "busy", False)) if _busy is None else bool(_busy)
+                try:
+                    stop_button.set_visibility(b)
+                    send_button.set_visibility(not b)
+                except Exception:
+                    pass
+            session._busy_observers.append(_sync_busy_ui)
+
 
     # ---- Upload dialog (files → uploads/ + into context; text → note_<ts>.md + into context) ----
     def _load_paths_into_context(paths: List[Path]) -> List[Path]:
@@ -1337,6 +1521,15 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             except Exception:
                 pass
 
+    def _format_params_block(params: Any) -> str:
+        """Pretty-prints a tool-call parameters dict for display in a panel."""
+        if not params:
+            return ""
+        try:
+            return json.dumps(params, ensure_ascii=False, indent=2, default=str)
+        except Exception:
+            return str(params)
+
     def add_event_panel(
         title: str,
         subtitle: str,
@@ -1345,9 +1538,12 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         icon: str,
         with_spinner: bool = False,
         expanded: bool = False,
-        record: bool = True
+        record: bool = True,
+        params: Optional[Any] = None,
     ) -> ui.expansion:
         entry = {"type": "event", "title": title, "subtitle": subtitle, "body": body}
+        if params:
+            entry["params"] = params
         if record:
             debug_log.append(entry)
         border_color_class = f"border-{color}" if color.startswith("red") or color.startswith("green") or color.startswith("blue") or color.startswith("amber") or color.startswith("purple") else "border-primary"
@@ -1378,6 +1574,12 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     ).props("flat round dense size=xs color=grey")
                     copy_btn.tooltip("Copy panel content")
 
+                # Tool-call parameters (visible, compact) — shown above the output.
+                params_label = ui.label(_format_params_block(params)).classes(
+                    "w-full text-[11px] p-2 rounded-lg border font-mono whitespace-pre-wrap select-all leading-snug max-h-40 overflow-auto block "
+                    "bg-slate-50 text-slate-700 border-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700"
+                )
+                params_label.set_visibility(bool(params))
                 # High-contrast reactive code box adapting to light/dark themes
                 code_box = ui.label(body or "(waiting for output...)").classes(
                     "w-full text-xs p-3 rounded-lg border font-mono whitespace-pre-wrap select-all leading-relaxed max-h-96 overflow-auto block "
@@ -1389,6 +1591,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         panel._header_icon = header_icon
         panel._spinner = spinner
         panel._code_box = code_box
+        panel._params_label = params_label
         panel._debug_entry = entry
         panel._user_toggled = False
 
@@ -2571,11 +2774,17 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         nonlocal current_agent_md, agent_text_buffer
 
         drained_any = False
-        while True:
+        # Bound the work done in a single timer tick so a burst of events (e.g. a
+        # verbose shell command emitting many progress lines) can never freeze the
+        # event loop; any leftover events are picked up by the next 0.15s tick.
+        _MAX_EVENTS_PER_TICK = 150
+        _processed = 0
+        while _processed < _MAX_EVENTS_PER_TICK:
             try:
                 ev = session.event_queue.get_nowait()
             except queue.Empty:
                 break
+            _processed += 1
             drained_any = True
 
             if ev.kind == "chunk":
@@ -2678,7 +2887,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     status_icon
                 )
                 status_label.set_text("Idle")
-                session.save_to_disk()
+                _schedule_save_off_loop(session)
 
             elif ev.kind == "info":
                 if ev.data.get("tool_progress"):
@@ -2690,15 +2899,23 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
                         panel = last_active.get("panel")
                         if panel:
-                            code_box = getattr(panel, "_code_box", None)
-                            if code_box:
-                                live_display = "\n".join(output_lines)
-                                update_code_box(code_box, live_display)
+                            # Throttle the live code-box repaint: re-sending the entire
+                            # accumulated output on every single progress line is O(n^2)
+                            # over the websocket and jams the UI. Coalesce to <= ~4/s;
+                            # the final tool_end always paints the full output.
+                            _now = time.time()
+                            _last_paint = last_active.get("last_paint_ts", 0.0)
+                            if _now - _last_paint >= 0.25:
+                                code_box = getattr(panel, "_code_box", None)
+                                if code_box:
+                                    live_display = "\n".join(output_lines)
+                                    update_code_box(code_box, live_display)
+                                last_active["last_paint_ts"] = _now
                             if hasattr(panel, "_sub_label"):
-                                panel._sub_label.set_text(f"• {line_txt[:60]}")
+                                panel._sub_label.set_text(f"\u2026 {line_txt[:60]}")
                                 panel._sub_label.set_visibility(True)
 
-                    status_label.set_text(f"⚡ {line_txt[:50]}")
+                    status_label.set_text(f"\u2026 {line_txt[:50]}")
                     if scroll_state.get("auto_follow", True) and scroll_area:
                         scroll_area.scroll_to(percent=1.0)
                     continue
@@ -2743,13 +2960,14 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     subtitle = f"{params['file_name']} · executing…"
 
                 panel = add_event_panel(
-                    f"🛠️ Running: {name}",
+                    f"�Y>�� Running: {name}",
                     subtitle,
                     "(waiting for output...)",
                     "blue-500",
                     "build",
                     with_spinner=True,
-                    expanded=True
+                    expanded=True,
+                    params=params,
                 )
                 active_tool_panels[name] = {"panel": panel, "params": params, "output_lines": []}
                 status_label.set_text(f"Running {name}…")
@@ -2805,24 +3023,32 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                             panel._sub_label.set_visibility(True)
                         if hasattr(panel, "_code_box"):
                             update_code_box(panel._code_box, body_content)
+                        if hasattr(panel, "_params_label"):
+                            pblock = _format_params_block(params)
+                            if pblock:
+                                panel._params_label.set_text(pblock)
+                                panel._params_label.set_visibility(True)
                         if hasattr(panel, "_debug_entry"):
-                            panel._debug_entry["title"] = f"{'✅' if success else '❌'} Finished: {name}"
+                            panel._debug_entry["title"] = f"{'�o.' if success else '�?O'} Finished: {name}"
                             panel._debug_entry["subtitle"] = subtitle
                             panel._debug_entry["body"] = body_content
+                            if params:
+                                panel._debug_entry["params"] = params
                 else:
                     add_event_panel(
-                        f"{'✅' if success else '❌'} Finished: {name}",
+                        f"{'�o.' if success else '�?O'} Finished: {name}",
                         subtitle,
                         body_content,
                         color,
-                        "build_circle"
+                        "build_circle",
+                        params=params,
                     )
 
                 _paint_round(
                     timeline_slots, session.current_round,
                     "bg-green-500" if success else "bg-red-500"
                 )
-                session.save_to_disk()
+                _schedule_save_off_loop(session)
 
             elif ev.kind == "context_update":
                 files = ev.data.get("files", [])
@@ -2847,7 +3073,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     color,
                     "folder_open",
                 )
-                session.save_to_disk()
+                _schedule_save_off_loop(session)
 
             elif ev.kind == "scratchpad_update":
                 seal_current_text_block()
@@ -3063,7 +3289,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                         with_spinner=False,
                         expanded=False
                     )
-                session.save_to_disk()
+                _schedule_save_off_loop(session)
 
             elif ev.kind == "round_start":
                 seal_current_text_block()
@@ -3109,8 +3335,8 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 send_button.props(remove="loading")
                 status_label.set_text("Idle")
 
-                # Auto-save session state to disk immediately
-                session.save_to_disk()
+                # Auto-save session state to disk (off-loop, debounced)
+                _schedule_save_off_loop(session)
 
                 # Fallback display guarantee: if no agent text was rendered, display result response
                 final_resp = (result.get("response") or "").strip()
@@ -3203,10 +3429,10 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         now = time.time()
         if session.busy and session.turn_start_ts is not None:
             elapsed_label.set_text(f"{now - session.turn_start_ts:.1f}s")
-            # Continuous live auto-save every 2.5s while actively generating
+            # Continuous live auto-save every 2.5s while actively generating (off-loop)
             if now - _last_periodic_save > 2.5:
                 _last_periodic_save = now
-                session.save_to_disk()
+                _schedule_save_off_loop(session)
 
     ui.timer(0.2, _tick_elapsed)
 
@@ -3990,9 +4216,16 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
     def _get_loaded_files_set() -> set:
         """Ask agent_bridge which files are currently FULL-visibility in context.
+
+        NEVER triggers session.ensure_ready(): this runs during the tree refresh
+        (0.01s timer) which fires BEFORE the deferred off-loop client/toolkit init.
+        Constructing the client here executed the whole LCP toolset mount on the
+        event loop and froze the GUI / killed the websocket for ~50s. Only consult
+        an already-built personality; until it exists, nothing is loaded yet.
         Paths are normalised to forward slashes, relative to the workspace root."""
         try:
-            session.ensure_ready()
+            if session.personality is None:
+                return set()
             stats = agent_bridge.get_workspace_stats(session.personality)
             out = set()
             for f in stats.get("loaded_files", []):
@@ -4471,11 +4704,11 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                         tree_loading.discard(rel)
 
                 _paint_tree()
-
-                try:
-                    refresh_subws_tree()
-                except Exception:
-                    pass
+                # NOTE: do NOT call refresh_subws_tree()/refresh_subws_panel() here.
+                # This runs on the 0.01s tree-refresh timer BEFORE the deferred
+                # off-loop init; refreshing the sub-workspace panel would trigger
+                # session.ensure_ready() (LCP toolset mount) on the event loop and
+                # freeze the GUI. The panel is populated by _deferred_initial_init.
             finally:
                 _refreshing_tree = False
                 if _pending_refresh:
@@ -4889,6 +5122,112 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         dialog.open()
 
     # ── Paste Text as Reference Dialog ────────────────────────────────
+    def open_capabilities_dialog():
+        """Fast-access panel: activate tool libraries (capabilities) and set the
+        security/autonomy level for the shell, Python and Node execution engines."""
+        dlg = ui.dialog().props("maximized")
+        with dlg, ui.card().classes(
+            f"w-full h-full flex flex-col p-4 {CANVAS} text-slate-900 dark:text-slate-100 gap-3"
+        ):
+            with ui.row().classes(f"w-full items-center justify-between pb-2 border-b {BORDER} shrink-0"):
+                with ui.row().classes("items-center gap-2.5"):
+                    ui.icon("extension", size="28px").classes("text-orange-500")
+                    with ui.column().classes("gap-0"):
+                        ui.label("Capabilities & Security").classes("text-base font-bold")
+                        ui.label("Activate tool libraries and set execution-engine security levels.").classes(f"text-xs {MUTED_DIM}")
+                ui.button(icon="close", on_click=dlg.close).props("flat dense round size=sm")
+
+            # ---- Security levels (shell / python / node) ----
+            with ui.card().classes(f"w-full no-shadow border {BORDER} {SURFACE} gap-2"):
+                ui.label("Security levels").classes(f"text-sm font-bold {STRONG}")
+                ui.label("Control how autonomously each execution engine may act.").classes(f"text-[11px] {MUTED_DIM}")
+                with ui.row().classes("w-full gap-4 items-end flex-wrap"):
+                    def _engine_select(label: str, attr: str, icon: str):
+                        cur = getattr(prefs, attr, "safe") or "safe"
+                        sel = ui.select(
+                            SHELL_AUTONOMY_LEVELS, value=cur, label=label,
+                        ).props("dense outlined options-dense").classes("min-w-[180px]")
+                        def _on_change(e, _attr=attr):
+                            val = e.value if e.value in SHELL_AUTONOMY_LEVELS else "safe"
+                            setattr(prefs, _attr, val)
+                            try:
+                                prefs.save()
+                            except Exception:
+                                pass
+                            # Rebuild the client so the new level reaches host_tool_configs.
+                            try:
+                                session.reset_client()
+                            except Exception:
+                                pass
+                            ui.notify(f"{label} = {val}", type="info", timeout=1500)
+                        sel.on_value_change(_on_change)
+                        return sel
+                    _engine_select("Shell", "shell_autonomy_level", "terminal")
+                    _engine_select("Python", "python_autonomy_level", "code")
+                    _engine_select("Node.js", "node_autonomy_level", "javascript")
+
+            # ---- Capabilities: tool libraries from the catalogue ----
+            libs_scroll = ui.scroll_area().classes("w-full flex-1 min-h-0")
+            with libs_scroll:
+                libs_container = ui.column().classes("w-full gap-2 pr-1")
+            libs_container.clear()
+
+            def _refresh_libs():
+                libs_container.clear()
+                tools = getattr(session.client, "tools", None) if session.client else None
+                if tools is None:
+                    with libs_container:
+                        ui.label("Client not ready yet — the tool catalogue is unavailable.").classes(f"text-xs {MUTED_DIM}")
+                    return
+                try:
+                    slugs = tools.iter_library_slugs()
+                except Exception as ex:
+                    with libs_container:
+                        ui.label(f"Could not enumerate tool libraries: {ex}").classes("text-xs text-red-500")
+                    return
+                with libs_container:
+                    if not slugs:
+                        ui.label("No tool libraries found.").classes(f"text-xs {MUTED_DIM}")
+                        return
+                    for slug in slugs:
+                        try:
+                            mounted = bool(tools.is_library_mounted(slug))
+                        except Exception:
+                            mounted = False
+                        with ui.row().classes(
+                            f"w-full items-center justify-between gap-2 px-3 py-2 rounded-lg border {BORDER} {SURFACE}"
+                        ):
+                            with ui.row().classes("items-center gap-2 min-w-0"):
+                                ui.icon("build_circle" if mounted else "extension", size="18px").classes(
+                                    "text-emerald-500" if mounted else "text-slate-400"
+                                )
+                                ui.label(slug).classes("text-xs font-mono truncate")
+                                if mounted:
+                                    ui.badge("ACTIVE", color="primary").props("dense rounded text-[9px]")
+                            def _toggle(_slug=slug, _mounted=mounted):
+                                try:
+                                    tools = getattr(session.client, "tools", None) if session.client else None
+                                    if tools is None:
+                                        ui.notify("Client not ready.", type="warning")
+                                        return
+                                    on = tools.mount_tool_library(_slug)
+                                    ui.notify(f"{'Activated' if on else 'Could not activate'} '{_slug}'",
+                                              type="positive" if on else "warning", timeout=1500)
+                                except Exception as ex:
+                                    notify_error(f"Toggle '{_slug}' failed: {ex}")
+                                _refresh_libs()
+                            ui.button(
+                                "Unmount" if mounted else "Activate",
+                                icon="remove_circle_outline" if mounted else "add_circle_outline",
+                                on_click=_toggle,
+                            ).props(
+                                "unelevated dense size=xs no-caps " + ("color=grey" if mounted else "color=primary")
+                            )
+
+            _refresh_libs()
+
+        dlg.open()
+
     def open_paste_reference_dialog(initial_filename: str = "reference.md", initial_text: str = ""):
         from lollms_client.apps.lollms_code.sub_workspace import SubWorkspaceManager
         sub_ws = SubWorkspaceManager(prefs.workspace_path)
@@ -4956,17 +5295,26 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
     # ── Sub-Workspace Hub: Subscribed Persona, Tools, Skills & Reference Files ──
 
-    def refresh_subws_panel():
-        """Refreshes the entire Sub-WS sidebar panel, separating Handbag from Project Extra assets."""
+    def _gather_subws_data():
+        """Blocking data-gathering half of the Sub-WS refresh (safe to run off-loop)."""
         try:
             session.ensure_ready()
         except Exception:
             pass
-
-        data = agent_bridge.get_subws_tools_and_skills(session.personality, prefs, session.client)
+        gathered = agent_bridge.get_subws_tools_and_skills(session.personality, prefs, session.client)
         from lollms_client.apps.lollms_code.sub_workspace import SubWorkspaceManager
         sub_ws = SubWorkspaceManager(prefs.workspace_path)
-        ref_files = sub_ws.list_files()
+        return gathered, sub_ws.list_files()
+
+    def refresh_subws_panel(data=None, ref_files=None):
+        """Refreshes the entire Sub-WS sidebar panel, separating Handbag from Project Extra assets.
+
+        Accepts pre-gathered ``data``/``ref_files`` so the heavy data collection can be
+        run off the event loop by callers (see ``_deferred_initial_init``); when omitted
+        it gathers synchronously for legacy callers.
+        """
+        if data is None or ref_files is None:
+            data, ref_files = _gather_subws_data()
 
         # Update badge count
         p_tools_cnt = len(data["tools"]["project"])
@@ -5633,9 +5981,9 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
                                 with ui.row().classes("items-center gap-2 shrink-0"):
                                     if not is_active:
-                                        def _do_resume(target_id=s_id):
+                                        async def _do_resume(target_id=s_id):
                                             dialog.close()
-                                            resume_session(target_id)
+                                            await resume_session(target_id)
 
                                         ui.button("Resume", icon="play_arrow", on_click=_do_resume).props(
                                             "unelevated dense size=xs color=primary no-caps font-semibold"
@@ -5655,28 +6003,38 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
         dialog.open()
 
-    def resume_session(target_session_id: str):
-        """Loads a session from disk and replays all messages onto the transcript."""
+    async def resume_session(target_session_id: str):
+        """Loads a session from disk and replays all messages onto the transcript.
+
+        The whole discussion is loaded off the event loop while a full-area
+        loading spinner masks the transcript, so partial content is never shown
+        before every message has been replayed.
+        """
         nonlocal current_agent_md, agent_text_buffer
         if session.busy:
             ui.notify("Cannot switch sessions while the agent is busy.", type="warning")
             return
 
-        session.save_to_disk()
-        ok = session.load_from_disk(target_session_id)
-        if not ok:
-            notify_error(f"Failed to load session '{target_session_id}'.")
-            return
+        from nicegui import run as _ng_run
+        _show_loading_overlay("Loading project\u2026")
+        try:
+            session.save_to_disk()
+            ok = await _ng_run.io_bound(session.load_from_disk, target_session_id)
+            if not ok:
+                notify_error(f"Failed to load session '{target_session_id}'.")
+                return
 
-        # Clear active UI elements and replay
-        transcript.clear()
-        message_refs.clear()
-        active_tool_panels.clear()
-        active_artefact_panels.clear()
-        current_agent_md = None
-        agent_text_buffer = ""
+            # Clear active UI elements and replay the full discussion
+            transcript.clear()
+            message_refs.clear()
+            active_tool_panels.clear()
+            active_artefact_panels.clear()
+            current_agent_md = None
+            agent_text_buffer = ""
 
-        replay_transcript_from_log()
+            replay_transcript_from_log()
+        finally:
+            _hide_loading_overlay()
         ui.notify(f"Resumed session: {session.session_title}", type="positive")
 
     def replay_transcript_from_log():
@@ -5817,9 +6175,33 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             display_hint = last_p[:60] + ("..." if len(last_p) > 60 else "")
             resume_banner_label.set_text(f'Incomplete task: "{display_hint}" — click to continue from checkpoint')
 
-    # Replay existing transcript if resuming or returning from Settings!
+    # Replay existing transcript if resuming or returning from Settings.
+    # Paint the loading spinner first, then replay once the client has flushed
+    # it, so the user never sees a partially built discussion. The overlay is
+    # dismissed only after BOTH the replay and the deferred client/toolkit init
+    # finish (see _replay_done / _init_done coordination below).
+    _replay_done = [not bool(session.debug_log)]
+    _init_done = [False]
+
+    def _maybe_hide_loading_overlay():
+        if _replay_done[0] and _init_done[0]:
+            _hide_loading_overlay()
+
     if session.debug_log:
-        replay_transcript_from_log()
+        _show_loading_overlay("Loading project\u2026")
+
+        def _replay_after_paint():
+            try:
+                replay_transcript_from_log()
+            finally:
+                _replay_done[0] = True
+                _maybe_hide_loading_overlay()
+
+        ui.timer(0.05, _replay_after_paint, once=True)
+    else:
+        # Fresh project: show the spinner now so it is the very first thing painted,
+        # and let _deferred_initial_init dismiss it once the client/toolkits are ready.
+        _show_loading_overlay("Loading project\u2026")
 
     _sync_resume_button_visibility()
 
@@ -5829,30 +6211,51 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
     ASCIIColors.info(f"[LOLLMS_DEBUG] build_chat_page MARKUP_DONE at +{_bct.time()-_bcp_t0:.2f}s (about to trigger tree)")
     refresh_workspace_tree()
 
-    def _deferred_initial_init():
+    async def _deferred_initial_init():
         """Runs one tick after the page has rendered and the client reconnected.
 
-        Builds the LLM client/personality and populates the Sub-WS panel off the
-        route-render critical path so opening a workspace is instant and the
-        websocket never times out mid-render.
+        Builds the LLM client/personality and populates the Sub-WS panel OFF the
+        event loop (threaded), so the GUI never freezes and the websocket stays
+        alive while the (heavy) toolkit/toolsets mount. The loading spinner stays
+        visible for the duration and is dismissed only once everything is ready.
         """
         import time as _time
+        import asyncio as _asyncio
+        import logging as _di_logging
+        from nicegui import run as _ng_run
+        _di_log = _di_logging.getLogger("lollms_code.gui")
         _t0 = _time.time()
-        ASCIIColors.info("[LOLLMS_DEBUG] deferred init START (ensure_ready)")
+        _di_log.info("[LOLLMS_DEBUG] deferred init START (ensure_ready, off-loop)")
+        _show_loading_overlay("Loading project\u2026")
+        # Let the browser paint the spinner frame BEFORE kicking off the heavy work,
+        # otherwise a synchronous start would freeze the loop and the overlay never shows.
+        await _asyncio.sleep(0.05)
         try:
-            session.ensure_ready()
-        except Exception as _e:
-            ASCIIColors.warning(f"[LOLLMS_DEBUG] ensure_ready failed: {_e}")
-        _t1 = _time.time()
-        ASCIIColors.info(f"[LOLLMS_DEBUG] deferred init ensure_ready took {(_t1 - _t0):.2f}s; now refresh_subws_panel")
-        try:
-            refresh_subws_panel()
-        except Exception as _e:
-            ASCIIColors.warning(f"[LOLLMS_DEBUG] refresh_subws_panel failed: {_e}")
-        try:
-            ASCIIColors.info(f"[LOLLMS_DEBUG] deferred init finished in {(_time.time() - _t0):.2f}s (subws {(_time.time() - _t1):.2f}s)")
-        except Exception:
-            pass
+            try:
+                await _ng_run.io_bound(session.ensure_ready)
+            except Exception as _e:
+                _di_log.warning(f"[LOLLMS_DEBUG] ensure_ready failed: {_e}")
+            _t1 = _time.time()
+            _di_log.info(f"[LOLLMS_DEBUG] deferred init ensure_ready took {(_t1 - _t0):.2f}s; now subws gather (off-loop)")
+            sub_data = sub_ref = None
+            try:
+                sub_data, sub_ref = await _ng_run.io_bound(_gather_subws_data)
+            except Exception as _e:
+                _di_log.warning(f"[LOLLMS_DEBUG] subws gather failed: {_e}")
+            _t2 = _time.time()
+            _di_log.info(f"[LOLLMS_DEBUG] subws gather took {(_t2 - _t1):.2f}s; now paint (on-loop)")
+            if sub_data is not None:
+                try:
+                    refresh_subws_panel(data=sub_data, ref_files=sub_ref)
+                except Exception as _e:
+                    _di_log.warning(f"[LOLLMS_DEBUG] subws paint failed: {_e}")
+            try:
+                _di_log.info(f"[LOLLMS_DEBUG] deferred init finished in {(_time.time() - _t0):.2f}s (gather {(_t2 - _t1):.2f}s, paint {(_time.time() - _t2):.2f}s)")
+            except Exception:
+                pass
+        finally:
+            _init_done[0] = True
+            _maybe_hide_loading_overlay()
 
     ui.timer(0.05, _deferred_initial_init, once=True)
     # ---------------- Command Palette (Ctrl+K) ----------------

@@ -5,6 +5,7 @@ import types
 import uuid
 import importlib.util
 import ast
+import copy
 import difflib
 import inspect
 import re
@@ -26,6 +27,26 @@ from .tool_layout import (
 )
 
 BindingName = "LCPBinding"
+
+# Module-level cache of parsed tool schemas keyed by (resolved_path, mtime_ns, size).
+# Discovery parses every TOOLS.py (+ siblings) on each client construction; this
+# memoization makes repeated discovery (every project open) near-instant.
+_AST_PARSE_CACHE: Dict[tuple, List[Dict[str, Any]]] = {}
+# Cache of per-file function-name sets (for dynamic-prompt hook detection).
+_FUNC_NAMES_CACHE: Dict[tuple, set] = {}
+# Per-workspace-root cache of the detected file-extension set. The workspace scan
+# walks the whole tree (thousands of stat calls) and dominated LCP init (~1.9s);
+# caching it (short TTL) makes repeated client construction within a GUI session
+# near-instant while still refreshing when the workspace changes.
+_WORKSPACE_SCAN_TTL_S = 30.0
+_WORKSPACE_FILE_TYPES_CACHE: Dict[str, tuple] = {}  # root_str -> (ts, set)
+# Extensions whose presence decides the office/document gates. Once ALL of these
+# have been found the scan can stop early (no need to stat the rest of the tree).
+_SCAN_INTERESTING_EXTS = frozenset({
+    ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".pdf",
+    ".pbip", ".bim", ".tmdl", ".eml", ".ics", ".vcf",
+    ".md", ".markdown", ".txt", ".csv", ".rtf",
+})
 
 # ── OFFICE-FAMILY LIBRARY GATE (fail-closed) ──
 # Per-software toolsets: without their explicit session flag they are EXCLUDED
@@ -343,6 +364,20 @@ sub-attributes must be feature-checked for None.
         return self.tools_folders[0] if self.tools_folders else None
 
     def _parse_tool_via_ast(self, py_file_path: Path) -> List[Dict[str, Any]]:
+        # Tool-file AST parsing is pure/deterministic per file content and is by
+        # far the most expensive step of LCP discovery (each TOOLS.py + sibling is
+        # read & AST-parsed). It ran on EVERY LollmsClient construction (~17s for
+        # ~40 toolsets). Cache the parsed schemas keyed by (path, mtime_ns, size)
+        # so unchanged tool files are parsed only once per process; callers get a
+        # deep copy because discovered tool_defs are mutated downstream.
+        try:
+            key = self._ast_cache_key(py_file_path)
+            if key is not None:
+                cached = _AST_PARSE_CACHE.get(key)
+                if cached is not None:
+                    return copy.deepcopy(cached)
+        except Exception:
+            key = None
         try:
             code_text = py_file_path.read_text(encoding="utf-8")
             tree = ast.parse(code_text)
@@ -361,10 +396,49 @@ sub-attributes must be feature-checked for None.
                     if tool_def:
                         tools.append(tool_def)
 
-            return tools if tools else None
+            result = tools if tools else None
+            if key is not None and result is not None:
+                try:
+                    _AST_PARSE_CACHE[key] = copy.deepcopy(result)
+                except Exception:
+                    pass
+            return result
         except Exception as e:
             ASCIIColors.warning(f"AST parse failed for '{py_file_path.name}': {e}. Attempting regex fallback.")
             return self._parse_tool_via_regex(py_file_path)
+
+    def _ast_cache_key(self, py_file_path: Path):
+        try:
+            st = py_file_path.stat()
+            return (str(py_file_path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        except Exception:
+            return None
+
+    def _cached_function_names(self, py_file_path: Path) -> set:
+        """Returns the set of top-level function names in a tool file, cached by
+        (path, mtime_ns, size). Replaces a redundant per-file re-read + re-parse
+        in _load_tool_file (used only to detect <tool>_prompt hooks)."""
+        try:
+            key = self._ast_cache_key(py_file_path)
+            if key is not None:
+                cached = _FUNC_NAMES_CACHE.get(key)
+                if cached is not None:
+                    return cached
+        except Exception:
+            key = None
+        names: set = set()
+        try:
+            tree = ast.parse(py_file_path.read_text(encoding="utf-8"))
+            names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        except Exception:
+            names = set()
+        if key is not None:
+            try:
+                _FUNC_NAMES_CACHE[key] = names
+            except Exception:
+                pass
+        return names
+
 
     def _parse_tool_via_regex(self, py_file_path: Path) -> Optional[List[Dict[str, Any]]]:
         """
@@ -593,22 +667,44 @@ sub-attributes must be feature-checked for None.
         """(Re-)populates `_workspace_file_types` by scanning workspace folders.
 
         Bounded by depth and VCS/cache-directory exclusions so huge trees do
-        not slow down discovery.
+        not slow down discovery. Results are cached per workspace root (short
+        TTL) so repeated LCPBinding constructions within a session do not re-walk
+        the whole tree every time (this scan dominated LCP init at ~1.9s).
         """
+        import time as _t
+        now = _t.time()
         detected: set = set()
         for root in self.workspace_paths:
             try:
-                self._scan_workspace_for_file_types(root, depth=0, detected=detected)
+                root_str = str(Path(root).resolve())
             except Exception:
+                root_str = str(root)
+            cached = _WORKSPACE_FILE_TYPES_CACHE.get(root_str)
+            if cached is not None and (now - cached[0]) < _WORKSPACE_SCAN_TTL_S:
+                detected |= cached[1]
                 continue
+            root_detected: set = set()
+            try:
+                self._scan_workspace_for_file_types(root, depth=0, detected=root_detected)
+            except Exception:
+                pass
+            _WORKSPACE_FILE_TYPES_CACHE[root_str] = (now, set(root_detected))
+            detected |= root_detected
         self._workspace_file_types = detected
 
     def _scan_workspace_for_file_types(self, folder: Path, depth: int, detected: set) -> None:
-        """Recursive helper for `_refresh_workspace_file_types`. Never raises."""
+        """Recursive helper for `_refresh_workspace_file_types`. Never raises.
+
+        Stops early once every gate-relevant extension has been found (the scan
+        only feeds the office/document extension-presence gates)."""
         if depth > _WORKSPACE_SCAN_MAX_DEPTH:
+            return
+        if _SCAN_INTERESTING_EXTS.issubset(detected):
             return
         try:
             for entry in folder.iterdir():
+                if _SCAN_INTERESTING_EXTS.issubset(detected):
+                    return
                 try:
                     if entry.is_dir():
                         if entry.name in _SKIP_SCAN_DIRS or entry.name.startswith("."):
@@ -807,11 +903,9 @@ sub-attributes must be feature-checked for None.
         if not tool_defs:
             return 0
 
-        try:
-            code_text = py_file.read_text(encoding="utf-8")
-            file_tree = ast.parse(code_text)
-        except Exception:
-            file_tree = None
+        # Reuse the cached function-name index instead of re-reading + re-parsing
+        # the file a second time just to detect <tool>_prompt hooks.
+        file_func_names = self._cached_function_names(py_file)
 
         count = 0
         for tool_def in tool_defs:
@@ -823,9 +917,7 @@ sub-attributes must be feature-checked for None.
 
             base_tool_name = tool_name[5:] if tool_name.startswith("tool_") else tool_name
             dynamic_prompt_fn_name = f"tool_{base_tool_name}_prompt"
-            has_dynamic_prompt = False
-            if file_tree:
-                has_dynamic_prompt = any(node.name == dynamic_prompt_fn_name for node in ast.walk(file_tree) if isinstance(node, ast.FunctionDef))
+            has_dynamic_prompt = dynamic_prompt_fn_name in file_func_names
 
             if has_dynamic_prompt:
                 tool_def["_has_dynamic_prompt"] = True
