@@ -970,6 +970,16 @@ class ShellAgentConfig:
         self.llm_binding_profiles: dict[str, dict[str, Any]] = {}
         self.llm_model_profiles: dict[str, dict[str, Any]] = {}
 
+        # Voice modalities (used by --audio). Loaded the same way as the LLM
+        # profiles: from the canonical env/config sources, never from our JSON.
+        self.tts_binding_profiles: dict[str, dict[str, Any]] = {}
+        self.tts_model_profiles: dict[str, dict[str, Any]] = {}
+        self.stt_binding_profiles: dict[str, dict[str, Any]] = {}
+        self.stt_model_profiles: dict[str, dict[str, Any]] = {}
+
+        # Spoken wake/summon word for 'hold' ↔ 'resume' in voice mode.
+        self.voice_wake_word: str | None = None
+
         self.active_profile: str | None = None
         self.max_reasoning_steps: int = 20
         self.temperature: float = 0.2
@@ -1033,7 +1043,11 @@ class ShellAgentConfig:
         config = cls()
         APP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
-        PROFILE_DATA_KEYS = ("llm_binding_profiles", "llm_model_profiles")
+        PROFILE_DATA_KEYS = (
+            "llm_binding_profiles", "llm_model_profiles",
+            "tts_binding_profiles", "tts_model_profiles",
+            "stt_binding_profiles", "stt_model_profiles",
+        )
 
         # 1. Preferences from JSON (never profile data)
         if APP_CONFIG_FILE.exists():
@@ -1081,7 +1095,7 @@ class ShellAgentConfig:
         else:
             resolved_env.update(_load_existing_env_to_map())
 
-        for modality in ("llm",):
+        for modality in ("llm", "tts", "stt"):
             prefix = modality.upper()
             bindings = _extract_bindings_from_env(prefix, resolved_env)
             profiles = _extract_profiles_from_env(prefix, bindings, resolved_env)
@@ -1151,9 +1165,52 @@ class ShellAgentConfig:
             config.handbag_path = str(Path(cli_args.handbag_path).resolve())
         return config
 
+    def _resolve_modality(self, modality: str) -> dict[str, Any] | None:
+        """Resolves one voice modality (tts/stt) from the loaded profiles.
+
+        Returns {binding_name, host_address, model_name, verify_ssl, api_key,
+        voice_id} or None when the modality is not configured.
+        """
+        bindings = getattr(self, f"{modality}_binding_profiles", None) or {}
+        profiles = getattr(self, f"{modality}_model_profiles", None) or {}
+        if not bindings or not profiles:
+            return None
+        chosen_alias = None
+        for alias, prof in profiles.items():
+            if prof.get("is_default"):
+                chosen_alias = alias
+                break
+        if chosen_alias is None:
+            chosen_alias = next(iter(profiles))
+        profile = profiles.get(chosen_alias, {})
+        b_alias = (
+            profile.get("binding_profile_name")
+            or profile.get("binding_alias")
+        )
+        if not b_alias or b_alias not in bindings:
+            b_alias = next(iter(bindings))
+        b_profile = bindings.get(b_alias, {})
+        b_config = b_profile.get("binding_config", {}) or {}
+        return {
+            "binding_name": b_profile.get("binding_name") or "",
+            "host_address": b_config.get("host_address", ""),
+            "model_name": profile.get("model_name") or b_config.get("model_name", ""),
+            "verify_ssl": b_config.get("verify_ssl_certificate", False),
+            "api_key": b_config.get("service_key") or b_config.get("api_key") or "",
+            "voice_id": b_config.get("voice_id") or profile.get("voice_id") or "",
+        }
+
+    def has_audio(self) -> bool:
+        """True when BOTH a TTS and an STT modality are configured."""
+        return bool(self._resolve_modality("tts") and self._resolve_modality("stt"))
+
     def save(self):
         APP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        PROFILE_KEYS = ("llm_binding_profiles", "llm_model_profiles")
+        PROFILE_KEYS = (
+            "llm_binding_profiles", "llm_model_profiles",
+            "tts_binding_profiles", "tts_model_profiles",
+            "stt_binding_profiles", "stt_model_profiles",
+        )
         data = {
             k: v for k, v in self.__dict__.items()
             if not k.startswith("_") and k not in PROFILE_KEYS
@@ -1763,6 +1820,32 @@ def create_client(config: ShellAgentConfig) -> LollmsClient:
     else:
         client_kwargs["llm_binding_name"] = active_binding_name
         client_kwargs["llm_binding_config"] = llm_config
+
+    # Voice modalities (--audio): mount TTS and STT bindings when configured.
+    for modality in ("tts", "stt"):
+        try:
+            resolved = config._resolve_modality(modality)
+            if not resolved:
+                continue
+            modality_config: dict[str, Any] = {
+                "host_address": resolved["host_address"],
+                "model_name": resolved["model_name"],
+                "verify_ssl_certificate": resolved["verify_ssl"],
+                "system_dir": str(lollms_system_dir),
+                "cwd": str(lollms_system_dir),
+            }
+            if resolved["api_key"]:
+                modality_config["service_key"] = resolved["api_key"]
+            if resolved.get("voice_id"):
+                modality_config["voice_id"] = resolved["voice_id"]
+            client_kwargs[f"{modality}_binding_name"] = resolved["binding_name"]
+            client_kwargs[f"{modality}_binding_config"] = modality_config
+            if config.debug:
+                ASCIIColors.info(
+                    f"[CLI] ✅ {modality.upper()} binding '{resolved['binding_name']}' mounted."
+                )
+        except (KeyError, ValueError, OSError) as e:
+            ASCIIColors.warning(f"[CLI] Failed to configure {modality.upper()} binding: {e}")
 
     client = LollmsClient(**client_kwargs)
     try:
@@ -2998,7 +3081,16 @@ def _show_help() -> None:
         "[bold]Shell awareness:[/bold]\n"
         "  The agent is told which shell you are in (cmd, powershell, bash, zsh,\n"
         "  fish, wsl), so it writes commands that are native to YOUR terminal.\n"
-        "  Read-only commands run freely; destructive ones always prompt."
+        "  Read-only commands run freely; destructive ones always prompt.\n\n"
+        "[bold]Voice mode (hands-free, for blind / low-vision users):[/bold]\n"
+        "  Start with [cyan]lollms-shell --audio[/cyan] — requires a TTS and an STT\n"
+        "  binding configured via [cyan]lollms-config[/cyan]. Say your request, pause\n"
+        "  when done, and I answer out loud while I work. Say [cyan]stop[/cyan] to\n"
+        "  quit, [cyan]hold[/cyan] to pause (resume with [cyan]continue[/cyan] or your\n"
+        "  wake word), or press [cyan]Enter[/cyan] to interrupt a reply. Permission\n"
+        "  prompts (destructive commands) are asked by voice — say yes, no, or always.\n"
+        "  Use [cyan]--audio <file.wav>[/cyan] to transcribe one clip instead of the mic,\n"
+        "  and [cyan]--no-tts-play[/cyan] to synthesize without playing through speakers."
     )
 
 
@@ -3047,6 +3139,17 @@ Examples:
     parser.add_argument("--llm-profile", type=str, default=None, help="LLM model profile alias to activate.")
     parser.add_argument("--config-path", type=str, default=None, dest="config_path",
                         help="Path to a specific configuration file (.env, .json or .yaml).")
+    parser.add_argument("--audio", nargs="?", const="__MIC__", default=None, metavar="FILE",
+                        help=(
+                            "Voice mode: talk to the shell instead of typing (STT → agent → TTS). "
+                            "Requires a TTS and an STT binding configured (lollms-config). "
+                            "Optionally pass an audio FILE to transcribe a single clip instead "
+                            "of the microphone."
+                        ))
+    parser.add_argument("--no-tts-play", dest="play", action="store_false", default=True,
+                        help="Do NOT play TTS audio in voice mode (still synthesizes + saves WAVs).")
+    parser.add_argument("--wake-word", dest="wake_word", type=str, default=None,
+                        help="Spoken wake/summon word to resume voice mode from 'hold'.")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
     parser.add_argument(
         "--max-output-lines",
@@ -3095,6 +3198,8 @@ def main() -> int:
     _silence_empty_rag_warning()
 
     config = ShellAgentConfig.load(args)
+    if getattr(args, "wake_word", None):
+        config.voice_wake_word = args.wake_word
     _apply_cli_output_cap(config, args)
 
     # First-time setup gate — reuse the shared simple wizard.
@@ -3209,6 +3314,27 @@ def main() -> int:
     # suppressed too — see `_silence_empty_rag_warning()` call site above.)
 
     config.save()
+
+    # ── Voice mode (--audio): STT → chat() → TTS, hands-free for blind users.
+    if getattr(args, "audio", None) is not None:
+        if not config.has_audio():
+            ASCIIColors.red(
+                "\n❌ --audio (voice mode) needs a TTS binding AND an STT binding.\n"
+                "   Run  lollms-config  to add both, then retry with --audio."
+            )
+            session.close()
+            return 1
+        from lollms_client.apps.lollms_shell.cli_voice import run_voice_interactive
+
+        audio_file = None if args.audio == "__MIC__" else args.audio
+        try:
+            return run_voice_interactive(
+                personality, client, config, session,
+                audio_file=audio_file,
+                play=getattr(args, "play", True),
+            )
+        finally:
+            session.close()
 
     if args.prompt:
         renderer = ShellStreamRenderer(config)

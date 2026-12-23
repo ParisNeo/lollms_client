@@ -147,6 +147,25 @@ User Prompt
 └──────────────────────────────┘
 ```
 
+## Artefact Operation Metadata (CLI & GUI)
+
+Every file the agent writes or edits is reported with an **operation** so you can
+tell an in-place edit apart from a fresh file or an overwrite at a glance. Both
+the CLI renderer and the GUI artefact cards surface the same four fields, which
+originate from the `<processing type="artefact" ...>` tag:
+
+| Field | Values | Meaning |
+| :--- | :--- | :--- |
+| `operation` | `create` \| `replace` \| `patch` | New file from scratch (`create`), full-body overwrite of an existing file (`replace`), or surgical SEARCH/REPLACE edit (`patch`). |
+| `is_patch` | `true` \| `false` | Convenience boolean, `true` iff `operation == "patch"`. |
+| `target_exists` | `true` \| `false` | Whether a file/artefact with this title already existed when the write started. |
+| `artifact_type` | `code` \| `document` \| `note` \| … | The declared type of the artefact. |
+
+What you see while streaming:
+
+- **CLI** — a single-line marker (`🆕 Creating` / `♻️ Replacing` / `✏️ Patching`) followed by a boxed summary showing `File`, `Operation`, and `Status`.
+- **GUI** — the artefact card's title verb switches between **Writing** (create), **Replacing** (overwrite), and **Patching** (edit), with matching icons/colors; on completion it reads **Created** / **Replaced** / **Patched**.
+
 ## Skills (Cross-Session Learning)
 
 The agent automatically creates SKILL.md files after completing non-trivial

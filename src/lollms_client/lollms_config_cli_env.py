@@ -309,6 +309,61 @@ _SERIALIZATION_PROFILE_SUFFIXES = (
     "_INSTANCE_NAME",
 )
 
+# ── Secret detection for config export ───────────────────────────────────────
+# A leaf parameter whose name contains one of these *segments* (split on ``_``)
+# is treated as a secret (API keys, bearer tokens, passwords, credentials). The
+# export flow strips such keys by default; the user must explicitly opt in to
+# include them. Segment matching (not substring) avoids false positives like
+# ``THINKING_EFFORT_KEYWORD`` or ``CERTIFICATE_FILE_PATH``.
+_SECRET_KEY_SEGMENTS = frozenset({
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD",
+    "CREDENTIAL", "CREDENTIALS", "AUTH",
+})
+# Explicit whole-leaf names that are always sensitive even if the segment rule
+# would not catch them.
+_SECRET_EXACT_LEAVES = frozenset({"SERVICE_KEY", "API_KEY", "ACCESS_KEY"})
+
+
+def _config_key_leaf(key: str) -> str:
+    """Returns the trailing parameter name of a flat env config key.
+
+    Keys are shaped ``<MOD>_<CATEGORY>_<alias>_<PARAM>``. For secret detection
+    we only care about the leaf ``<PARAM>`` — but aliases may contain
+    underscores, so we rely on the segment rule over the *last* underscore-run
+    rather than guessing the alias boundary. Scanning every segment of the leaf
+    region is robust: any credential word anywhere in the trailing name flags it.
+    """
+    return str(key or "").upper()
+
+
+def _is_secret_config_key(key: str) -> bool:
+    """True when a flat config key likely holds a secret that must not be
+    exported by default (API key, token, password, credentials, …)."""
+    upper = _config_key_leaf(key)
+    if upper in _SECRET_EXACT_LEAVES:
+        return True
+    # The tail after the last alias category marker is the parameter leaf.
+    tail = upper
+    for marker in ("_BINDINGS_", "_PROFILES_", "_CMDS_"):
+        idx = upper.find(marker)
+        if idx != -1:
+            tail = upper[idx + len(marker):]
+            break
+    segments = [seg for seg in tail.split("_") if seg]
+    return any(seg in _SECRET_KEY_SEGMENTS for seg in segments)
+
+
+def _strip_secret_keys(config_map: Dict[str, str]) -> tuple:
+    """Returns ``(filtered_map, removed_keys)`` with secret keys dropped."""
+    filtered: Dict[str, str] = {}
+    removed: List[str] = []
+    for k, v in config_map.items():
+        if _is_secret_config_key(k):
+            removed.append(k)
+        else:
+            filtered[k] = v
+    return filtered, removed
+
 
 def _serialize_config_map_to_yaml(config_map: Dict[str, str]) -> Dict[str, Any]:
     """
@@ -4412,6 +4467,218 @@ def _edit_data_folder(config_map: Dict[str, str]) -> None:
     ASCIIColors.green(f"\n  ✓ Data folder set to: {resolved}")
 
 
+def _export_config_to_file(config_map: Dict[str, str]) -> Optional[str]:
+    """Exports the full live configuration to a portable YAML file.
+
+    Designed for migrating / sharing an entire setup between machines: the
+    resulting file restores bindings, profiles, and the data folder, after which
+    the import flow can reinstall bindings and download pending models.
+
+    Secrets (API keys, tokens, passwords, credentials) are STRIPPED by default.
+    The user is asked explicitly whether to include them; only an affirmative
+    answer keeps them in the file.
+
+    Returns ``_BACK_VALUE`` on a successful write so the menu is re-rendered
+    (keeps the wizard loop consistent), ``None`` on cancel or error.
+    """
+    if not yaml:
+        ASCIIColors.red("\n  ❌ PyYAML is required to export configuration files.")
+        return None
+
+    ASCIIColors.rich_print("\n[bold cyan]── Export Configuration File ──[/bold cyan]")
+    ASCIIColors.rich_print(
+        "[dim]Save the current configuration to a portable YAML file that can be\n"
+        "imported on another PC to reconfigure the whole setup.[/dim]"
+    )
+    if not config_map:
+        ASCIIColors.yellow("\n  ⚠️ No configuration is currently loaded. Nothing to export.")
+        return None
+
+    default_name = "lollms_config_export.yaml"
+    raw_path = _safe_input_or_back(
+        "Path to write the exported YAML file", default_name
+    )
+    if raw_path is None:
+        return None
+    cleaned = (raw_path or "").strip() or default_name
+
+    try:
+        target = Path(cleaned).expanduser()
+        if target.suffix.lower() not in (".yaml", ".yml"):
+            target = target.with_suffix(".yaml")
+        target = target.resolve()
+    except (OSError, ValueError) as exc:
+        ASCIIColors.red(f"\n  ❌ Invalid path '{cleaned}': {exc}")
+        return None
+
+    # Secret scrubbing — default SAFE (exclude secrets).
+    filtered_map, secret_keys = _strip_secret_keys(config_map)
+    include_secrets = False
+    if secret_keys:
+        ASCIIColors.warning(
+            f"\n  🔒 {len(secret_keys)} secret value(s) detected (API keys, tokens, "
+            f"credentials)."
+        )
+        include_secrets = _safe_confirm(
+            "Include these secrets in the exported file? "
+            "(choose No for a safe, shareable export)",
+            default=False,
+        )
+
+    export_map = config_map if include_secrets else filtered_map
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        yaml_data = _serialize_config_map_to_yaml(export_map)
+        with open(target, "w", encoding="utf-8") as f:
+            yaml.dump(yaml_data, f, default_flow_style=False, sort_keys=False)
+    except Exception as exc:
+        ASCIIColors.red(f"\n  ❌ Failed to write export file: {exc}")
+        return None
+
+    secret_note = (
+        "including secrets" if include_secrets
+        else f"secrets excluded ({len(secret_keys)})"
+    )
+    ASCIIColors.green(
+        f"\n  ✓ Configuration exported to: {target}\n"
+        f"    ({len(export_map)} keys written; {secret_note})"
+    )
+    if not include_secrets and secret_keys:
+        ASCIIColors.info(
+            "    ℹ️ Secret values were left out. Re-enter API keys after importing "
+            "on the other machine."
+        )
+    return _BACK_VALUE
+
+
+# Binding methods (in priority order) that download/install a missing model.
+_PENDING_MODEL_INSTALL_METHODS = (
+    "pull_model",
+    "download_model",
+    "install_model",
+    "download_from_zoo",
+    "install_zoo_model",
+)
+
+
+def _reinstall_pending_models(config_map: Dict[str, str]) -> None:
+    """Reinstalls/downloads models referenced by profiles that are not yet
+    present locally — used after importing a config on a new machine.
+
+    For each configured modality, each profile's binding is instantiated and
+    the model is checked against the binding's installed list. When the model
+    is missing and the binding exposes a recognized install/download method, it
+    is invoked to fetch the model. Best-effort: every failure is reported and
+    never raised, so a single bad profile cannot halt the whole restore.
+    """
+    modalities = ("llm", "tti", "tts", "stt", "ttm", "ttv")
+
+    # Collect (modality, profile_alias, binding_alias, binding_name, model_name).
+    pending: List[Tuple[str, str, str, str, str]] = []
+    for b_type in modalities:
+        profile_prefix = f"{b_type.upper()}_PROFILES_"
+        for p_alias in _get_configured_aliases(b_type, config_map, "PROFILES"):
+            p_prefix = f"{profile_prefix}{p_alias.upper()}_"
+            binding_alias = None
+            model_name = None
+            for k, v in config_map.items():
+                ku = k.upper()
+                if not ku.startswith(p_prefix):
+                    continue
+                if ku.endswith("_BINDING_ALIAS"):
+                    binding_alias = _sanitize_alias(v)
+                elif ku.endswith("_MODEL_NAME"):
+                    model_name = str(v).strip()
+                elif ku.endswith("_INSTANCE_NAME") and not model_name:
+                    model_name = str(v).strip()
+            if not binding_alias or not model_name:
+                continue
+            b_name_key = (
+                f"{b_type.upper()}_BINDINGS_{binding_alias.upper()}_BINDING_NAME"
+            )
+            binding_name = config_map.get(b_name_key)
+            if not binding_name:
+                continue
+            pending.append((b_type, p_alias, binding_alias, binding_name, model_name))
+
+    if not pending:
+        ASCIIColors.info("\n  ℹ️ No model profiles to check for pending downloads.")
+        return
+
+    if not _safe_confirm(
+        f"Check {len(pending)} profile(s) and download any missing models now?",
+        default=True,
+    ):
+        ASCIIColors.info("\n  ℹ️ Skipped model download check.")
+        return
+
+    ASCIIColors.rich_print("\n[bold cyan]── Reinstall Pending Models ──[/bold cyan]")
+    downloaded = 0
+    skipped = 0
+    failed = 0
+    for b_type, p_alias, binding_alias, binding_name, model_name in pending:
+        label = f"{b_type.upper()}:{p_alias} ({binding_name} → {model_name})"
+        try:
+            binding_obj = _build_client_from_binding_alias(
+                b_type, binding_alias, binding_name, config_map
+            )
+        except Exception as exc:
+            ASCIIColors.warning(f"  ⚠ {label}: cannot instantiate binding — {exc}")
+            failed += 1
+            continue
+
+        # Determine whether the model is already installed.
+        installed: List[str] = []
+        try:
+            if hasattr(binding_obj, "list_models"):
+                installed = [
+                    str(_extract_model_name(m))
+                    for m in (binding_obj.list_models() or [])
+                    if _extract_model_name(m)
+                ]
+        except Exception:
+            installed = []
+        if model_name in installed:
+            skipped += 1
+            continue
+
+        # Find a recognized install/download method on the binding.
+        method = None
+        method_name = ""
+        for candidate in _PENDING_MODEL_INSTALL_METHODS:
+            fn = getattr(binding_obj, candidate, None)
+            if callable(fn):
+                method = fn
+                method_name = candidate
+                break
+        if method is None:
+            ASCIIColors.info(f"  ↷ {label}: no install method; skipped.")
+            skipped += 1
+            continue
+
+        ASCIIColors.info(f"  ⏳ {label}: downloading via '{method_name}' …")
+        try:
+            result = method(model_name=model_name)
+            ok = True
+            if isinstance(result, dict):
+                ok = bool(result.get("status", result.get("success", True)))
+            if ok:
+                downloaded += 1
+                ASCIIColors.success(f"  ✓ {label}: downloaded.")
+            else:
+                failed += 1
+                ASCIIColors.error(f"  ❌ {label}: download failed.")
+        except Exception as exc:
+            failed += 1
+            ASCIIColors.warning(f"  ⚠ {label}: download error — {exc}")
+
+    ASCIIColors.green(
+        f"\n  ✓ Model reinstall pass complete: {downloaded} downloaded, "
+        f"{skipped} already present/skipped, {failed} failed."
+    )
+
+
 def _import_config_from_file(config_map: Dict[str, str]) -> Optional[str]:
     """Imports an existing YAML configuration and merges it into the live map.
 
@@ -4419,6 +4686,10 @@ def _import_config_from_file(config_map: Dict[str, str]) -> Optional[str]:
     config, an exported wizard file, or an app-specific config. The imported
     flat env-keys are merged into the in-memory ``config_map`` — nothing is
     written to disk here; the standard Save/Save & Exit flow handles that.
+
+    After a successful merge the user is offered to (a) persist the imported
+    configuration to disk and (b) reinstall bindings and download any models
+    referenced by the imported profiles that are not yet installed locally.
 
     Returns:
         ``_BACK_VALUE`` when the merge succeeded, so the caller closes the
@@ -4483,6 +4754,22 @@ def _import_config_from_file(config_map: Dict[str, str]) -> Optional[str]:
         f"\n  ✓ Imported {merged} entries from {src.name}. "
         f"Active config now has {len(config_map)} keys total."
     )
+
+    # Offer to persist the imported configuration so it survives a restart.
+    if _safe_confirm(
+        "Save the imported configuration to disk now?",
+        default=True,
+    ):
+        _save_and_validate(config_map)
+
+    # Offer to reinstall bindings / download models referenced by the imported
+    # profiles that are not yet present on this machine.
+    if _safe_confirm(
+        "Reinstall bindings and download any pending (missing) models now?",
+        default=True,
+    ):
+        _reinstall_pending_models(config_map)
+
     # Signal to the outer wizard loop that the live map changed and the menu
     # must be rebuilt so imported bindings/profiles/defaults become visible.
     return _BACK_VALUE
@@ -5246,6 +5533,7 @@ def build_wizard_menu(
     # and lets the caller rebuild the menu in place after the action mutates
     # config_map or the active config path.
     menu.add_choice("📥 Import Configuration From File", value="__IMPORT_CONFIG_FILE__")
+    menu.add_choice("📤 Export Configuration To File", value="__EXPORT_CONFIG_FILE__")
     menu.add_choice("⚙️ Change Config File Path", value="__CHANGE_CONFIG_FILE__")
     menu.add_choice("📂 Set Data Folder", value=lambda: _edit_data_folder(config_map))
     menu.add_choice("🧠 Configure LLM", value=lambda: _modality_menu("llm", config_map))
@@ -5386,6 +5674,10 @@ def run_wizard_and_save(cli_env_path: Optional[Union[str, Path]] = None):
 
         if selection == "__IMPORT_CONFIG_FILE__":
             _import_config_from_file(config_map)
+            continue
+
+        if selection == "__EXPORT_CONFIG_FILE__":
+            _export_config_to_file(config_map)
             continue
 
         if selection == "__SHOW_EFFECTIVE_CONFIG__":

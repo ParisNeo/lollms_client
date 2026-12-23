@@ -1754,6 +1754,39 @@ def _format_bytes(size: int) -> str:
         size /= 1024.0
     return f"{size:.1f} PB"
 
+def _artefact_op_descriptor(meta: dict) -> dict:
+    """
+    Resolve a human-facing (icon, action_word_create, action_word_done, op_label)
+    from artefact processing metadata. Centralises the distinction between
+    patch (surgical edit), replace (overwrite existing), and create (new file).
+
+    Returns a dict with keys: op, is_patch, target_exists, op_label, kind_word.
+    ``kind_word`` is the past-tense verb for completion banners
+    ("Patched" / "Replaced" / "Created").
+    """
+    op = str(meta.get("operation") or "").strip().lower()
+    is_patch = bool(meta.get("is_patch", False)) or op == "patch"
+    target_exists = bool(meta.get("target_exists", False))
+
+    if is_patch:
+        op = "patch"
+        kind_word = "Patched"
+    elif op == "replace" or (op == "" and target_exists):
+        op = "replace"
+        kind_word = "Replaced"
+    else:
+        op = "create"
+        kind_word = "Created"
+
+    return {
+        "op": op,
+        "is_patch": is_patch,
+        "target_exists": target_exists,
+        "op_label": op.upper(),
+        "kind_word": kind_word,
+    }
+
+
 def _clean_str(val: Any) -> str:
     if val is None:
         return ""
@@ -2044,20 +2077,21 @@ class StreamRenderer:
                     return
 
                 params = meta.get("parameters", {})
-                # De-duplicate consecutive identical TOOL_START events (same tool +
-                # same params) arriving from multiple emission paths — printing the
-                # parameter table twice is pure noise. A short time window keeps a
-                # genuine later repeat of the same call visible.
+                # De-duplicate TOOL_START events arriving from multiple emission
+                # paths (stream-parse discovery + host-execution dispatch + native
+                # loop callback). The deduper tracks currently-active
+                # (tool_name, params) signatures instead of only consecutive
+                # events, so interleaved duplicate starts are also suppressed.
+                # The signature is released on TOOL_END, so a genuine later
+                # re-run of the same call is still rendered.
                 try:
-                    _sig = (
-                        str(tool_name),
-                        json.dumps(params, sort_keys=True, default=str) if isinstance(params, dict) else str(params),
-                    )
-                    _now = time.time()
-                    _last = getattr(self, "_last_tool_start_sig", None)
-                    if _last and _last[0] == _sig and (_now - _last[1]) < 5.0:
+                    _dedup = getattr(self, "_tool_start_deduper", None)
+                    if _dedup is None:
+                        from lollms_client.apps.lollms_code.tool_event_dedup import ToolStartDeduper
+                        _dedup = ToolStartDeduper()
+                        self._tool_start_deduper = _dedup
+                    if not _dedup.should_emit(tool_name, params):
                         return
-                    self._last_tool_start_sig = (_sig, _now)
                 except Exception:
                     pass
                 content_parts = []
@@ -2103,6 +2137,12 @@ class StreamRenderer:
                 output = meta.get("output", "")
                 error = meta.get("error")
                 params = meta.get("parameters", {})
+                try:
+                    _dedup = getattr(self, "_tool_start_deduper", None)
+                    if _dedup is not None:
+                        _dedup.clear(tool_name, params if params else None)
+                except Exception:
+                    pass
 
                 # Defense-in-depth: If output contains explicit failure indicators, enforce failure styling
                 log_source = output if success else (error or output or "")
@@ -2150,10 +2190,21 @@ class StreamRenderer:
             elif _is_type(MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START):
                 title = meta.get("title", "artifact")
                 lang = meta.get("language", "")
-                art_type = meta.get("art_type", "code")
-                is_patch = meta.get("is_patch", False)
-                action_word = "Updating artifact" if is_patch else "Creating artifact"
-                op_icon = "🔧" if is_patch else "📄"
+                art_type = meta.get("artifact_type") or meta.get("art_type", "code")
+                desc = _artefact_op_descriptor(meta)
+                op = desc["op"]
+                is_patch = desc["is_patch"]
+
+                action_word = {
+                    "patch": "Patching artifact",
+                    "replace": "Replacing artifact",
+                    "create": "Creating artifact",
+                }[op]
+                op_icon = {
+                    "patch": "✏️",
+                    "replace": "♻️",
+                    "create": "🆕",
+                }[op]
 
                 # Brief SINGLE-LINE marker ONLY. The detailed, boxed view is
                 # rendered once at ARTEFACT_BUILD_END. Emitting a table here
@@ -2177,19 +2228,30 @@ class StreamRenderer:
                 version = meta.get("version", 1)
                 error = meta.get("error")
                 content = meta.get("content", "")
-                is_patch = meta.get("is_patch", False)
+                art_type = meta.get("artifact_type") or meta.get("art_type", "")
+                desc = _artefact_op_descriptor(meta)
+                op = desc["op"]
+                is_patch = desc["is_patch"]
+                kind_word = desc["kind_word"]
 
                 border = "green" if success else "red"
-                op_icon = "🔧" if is_patch else "📄"
+                op_icon = {
+                    "patch": "✏️",
+                    "replace": "♻️",
+                    "create": "🆕",
+                }.get(op, "🆕")
                 if success:
-                    action_word = "Artifact Updated" if is_patch else "Artifact Created"
+                    action_word = f"Artifact {kind_word}"
                     status_str = f"[bold green]✅ Saved (v{version})[/bold green]"
                 else:
-                    action_word = "Artifact Update Failed" if is_patch else "Artifact Creation Failed"
+                    fail_word = {"patch": "Patch", "replace": "Replace", "create": "Creation"}[op]
+                    action_word = f"Artifact {fail_word} Failed"
                     status_str = f"[bold red]❌ {_clean_str(error) or 'Unknown error'}[/bold red]"
 
                 content_parts = [
                     f"[cyan]File:[/cyan] [bold yellow]{_clean_str(title)}[/bold yellow] (v{version})",
+                    f"[cyan]Operation:[/cyan] {op.upper()}"
+                    + (f" [dim]({_clean_str(art_type)})[/dim]" if art_type else ""),
                     f"[cyan]Status:[/cyan] {status_str}"
                 ]
 
@@ -2545,6 +2607,11 @@ class StreamRenderer:
             sys.stdout.flush()
             self._rendered_artefact_ends.clear()
             self._rendered_artefact_starts.clear()
+            try:
+                if getattr(self, "_tool_start_deduper", None) is not None:
+                    self._tool_start_deduper.reset()
+            except Exception:
+                pass
             return True
 
         if msg_type == MSG_TYPE.MSG_TYPE_ROUND_END:

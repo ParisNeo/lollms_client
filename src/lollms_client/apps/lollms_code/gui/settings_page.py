@@ -86,6 +86,10 @@ def build_settings_page(
                 prefs.dark_mode = new_dark
                 dark_mode.set_value(new_dark)
                 try:
+                    ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
+                except Exception:
+                    pass
+                try:
                     prefs.save()
                 except Exception:
                     pass
@@ -936,6 +940,10 @@ def _render_appearance_section(prefs: GuiPrefs) -> None:
         def on_dark_toggle(e):
             prefs.dark_mode = e.value
             ui.dark_mode(e.value)
+            try:
+                ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
+            except Exception:
+                pass
         dark_sw.on_value_change(on_dark_toggle)
 
         maximized_sw = ui.switch("Start Application Maximized", value=getattr(prefs, "start_maximized", True))

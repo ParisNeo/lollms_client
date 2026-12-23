@@ -1808,6 +1808,35 @@ class _StreamState:
             self._pending_buffer = self._pending_buffer[newline_idx + 1:]
         return True
 
+    def _artefact_target_exists(self, title: str) -> bool:
+        """
+        Return True if an artefact with ``title`` already exists in the
+        discussion store OR as a file on the confined workspace disk.
+
+        Used to label the ``<processing type="artefact" ...>`` opener so the
+        calling app can tell a from-scratch CREATE apart from a REPLACE of an
+        existing file (as opposed to a PATCH, which is detected separately via
+        the SEARCH/REPLACE sentinel).
+        """
+        if not title:
+            return False
+        try:
+            artefacts = getattr(self.discussion, "artefacts", None)
+            if artefacts is not None and artefacts.get(title) is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            artefacts = getattr(self.discussion, "artefacts", None)
+            resolver = getattr(artefacts, "_resolve_confined_path", None)
+            if callable(resolver):
+                disk_path = resolver(title)
+                if disk_path is not None and disk_path.exists() and disk_path.is_file():
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _start_artefact_heartbeat(self):
         """Starts a background thread that emits cheering messages every 15s if no content arrives."""
         if self._artefact_heartbeat_thread is not None:
@@ -2525,7 +2554,26 @@ class _StreamState:
                         # Check if the remaining content already contains the patch marker
                         remaining_content = self._pending_buffer[end_of_tag_idx+1:]
                         is_patch_start = "<<<<<<< SEARCH" in remaining_content
-                        operation_type = "patch" if is_patch_start else "full_rewrite"
+                        # Does an artefact (or a confined disk file) with this
+                        # title already exist? Drives whether a full-body emit
+                        # is a from-scratch CREATE or an overwrite of an existing
+                        # file — the calling app uses this to distinguish
+                        # patch/edit vs write-from-scratch.
+                        target_exists = self._artefact_target_exists(title)
+                        if is_patch_start:
+                            operation_type = "patch"
+                        elif target_exists:
+                            operation_type = "replace"
+                        else:
+                            operation_type = "create"
+                        _artefact_meta = {
+                            "title": title,
+                            "artifact_type": atype,
+                            "language": lang,
+                            "operation": operation_type,
+                            "is_patch": is_patch_start,
+                            "target_exists": target_exists,
+                        }
 
                         if self.event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
                             _cb(self.callback, "", MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START, {
@@ -2534,6 +2582,7 @@ class _StreamState:
                                 "language": lang,
                                 "is_patch": is_patch_start,
                                 "operation": operation_type,
+                                "target_exists": target_exists,
                                 "stream_complete": False,
                                 "line_count": 0,
                                 "size_chars": 0,
@@ -2542,10 +2591,16 @@ class _StreamState:
                             })
 
                         if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                            proc_tag = f'\n<processing type="artefact" title="{title}" language="{lang or ""}" operation="{operation_type}">\n'
+                            proc_tag = (
+                                f'\n<processing type="artefact" title="{title}" '
+                                f'artifact_type="{atype}" language="{lang or ""}" '
+                                f'operation="{operation_type}" '
+                                f'is_patch="{str(is_patch_start).lower()}" '
+                                f'target_exists="{str(target_exists).lower()}">\n'
+                            )
                             self.ai_message.content += proc_tag
                             self._processing_block_open = True
-                            _cb(self.callback, proc_tag, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True, "operation": operation_type, "is_patch": is_patch_start})
+                            _cb(self.callback, proc_tag, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True, **_artefact_meta})
 
                         # Start the heartbeat in case the artifact body is slow/empty
                         self._start_artefact_heartbeat()
@@ -2553,7 +2608,7 @@ class _StreamState:
                         if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                             status_line = f'{opening_status} (operation: {operation_type})\n'
                             self.ai_message.content += status_line
-                            _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True, "operation": operation_type, "is_patch": is_patch_start})
+                            _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True, **_artefact_meta})
 
                         # Check if the closing tag also arrived in this same chunk
                         remaining_content = self._pending_buffer[end_of_tag_idx+1:]
@@ -3783,7 +3838,14 @@ class _StreamState:
                     self._last_failure_kind = "patch_error"
                     self._action_dispatched = True
                     if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                        proc_open = f'\n<processing type="artefact" title="{title}" language="{lang or ""}">\n'
+                        _err_op = "patch" if is_patch else ("replace" if not is_new else "create")
+                        proc_open = (
+                            f'\n<processing type="artefact" title="{title}" '
+                            f'artifact_type="{atype}" language="{lang or ""}" '
+                            f'operation="{_err_op}" '
+                            f'is_patch="{str(bool(is_patch)).lower()}" '
+                            f'target_exists="{str(not is_new).lower()}">\n'
+                        )
                         proc_body = f'* ❌ Failed to apply patch to artifact: {patch_err}\n'
                         proc_close = f'<!-- status:failure -->\n</processing>\n'
                         proc_block = proc_open + proc_body + proc_close

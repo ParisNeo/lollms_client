@@ -121,7 +121,32 @@ Rules the dispatcher enforces:
   correction pointing at the loaded file contents,
 - an empty *patch* body is reported distinctly from an empty *file* body.
 
+### 4.1 Distinguishing patch vs. write-from-scratch (processing tag)
+
+Every artefact write is wrapped in a system-generated `<processing type="artefact" ...>`
+opener. When `enable_in_message_status` is on, the calling app can read these
+attributes straight off the tag to know **how** the file is being written,
+without parsing the body:
+
+```xml
+<processing type="artefact" title="app.py" artifact_type="code"
+            language="python" operation="replace"
+            is_patch="false" target_exists="true">
+```
+
+| Attribute | Values | Meaning |
+| :--- | :--- | :--- |
+| `operation` | `create` \| `replace` \| `patch` | `create` = new file from scratch; `replace` = full-body overwrite of an existing file; `patch` = Aider SEARCH/REPLACE edit. |
+| `is_patch` | `true` \| `false` | Convenience boolean, `true` iff `operation == "patch"`. |
+| `target_exists` | `true` \| `false` | Whether a file/artefact with this title already existed when the tag opened. |
+| `artifact_type` | string | The declared artefact `type` (`code`, `document`, `note`, `skill`, …). |
+
+The same keys (`operation`, `is_patch`, `target_exists`, `artifact_type`) are
+also present in the `MSG_TYPE_ARTEFACT_BUILD_START` callback payload and the
+`PROCESSING_TAG_MODE` / `MIXED_MODE` chunk events.
+
 ---
+
 
 ## 5. The artefact manager
 

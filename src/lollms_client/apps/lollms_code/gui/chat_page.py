@@ -399,14 +399,18 @@ class ChatSession:
 
 
 def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: Optional[ChatSession] = None) -> None:
+    import time as _bct
+    _bcp_t0 = _bct.time()
+    ASCIIColors.info("[LOLLMS_DEBUG] build_chat_page START")
     if session is None:
         session = ChatSession(env, prefs)
     session.env = env
     session.prefs = prefs
-    try:
-        session.ensure_ready()
-    except Exception:
-        pass
+    # NOTE: `session.ensure_ready()` (LollmsClient + LollmsPersonality construction)
+    # is intentionally DEFERRED to just after the page renders (see ui.timer at the
+    # bottom of this function). Running it inline here blocked the event loop during
+    # the `/chat` route render, which starved the NiceGUI websocket -> "Connection
+    # lost. Trying to reconnect…" flashed every time a workspace was opened.
     # Sync with persistent session log
     debug_log: List[Dict[str, Any]] = session.debug_log
     message_refs: Dict[str, Dict[str, Any]] = {}
@@ -497,6 +501,14 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         except Exception:
             pass
 
+    def _apply_dark_to_client(want_dark: bool):
+        """Flips Quasar dark mode client-side and keeps Tailwind's `.dark` class in step."""
+        dark_mode.set_value(want_dark)
+        try:
+            ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
+        except Exception:
+            pass
+
     def toggle_theme():
         modes = list(THEME_MODES)
         curr = getattr(prefs, "theme_mode", "auto")
@@ -504,7 +516,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
         prefs.theme_mode = next_mode
         want_dark = prefs.is_dark()
         prefs.dark_mode = want_dark
-        dark_mode.set_value(want_dark)
+        _apply_dark_to_client(want_dark)
         try:
             prefs.save()
         except Exception:
@@ -2107,27 +2119,6 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 ui.button("Close", on_click=dialog.close).props("flat")
         dialog.open()
 
-    def _sync_theme_button():
-        try:
-            is_dark = bool(dark_mode.value)
-            theme_btn._props["icon"] = "dark_mode" if is_dark else "light_mode"
-            theme_btn._props["title"] = "Theme: Dark (click for Light)" if is_dark else "Theme: Light (click for Dark)"
-            theme_btn.update()
-        except Exception:
-            pass
-
-    def toggle_theme():
-        new_dark = not bool(dark_mode.value)
-        dark_mode.set_value(new_dark)
-        prefs.dark_mode = new_dark
-        try:
-            prefs.save()
-        except Exception:
-            pass
-        _sync_theme_button()
-        ui.notify(f"Theme: {'Dark' if new_dark else 'Light'}", type="info", timeout=1200)
-
-    _sync_theme_button()
 
     # ---------------- Transcript search ----------------
 
@@ -2264,6 +2255,18 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
     current_agent_md: Optional[ui.markdown] = None
     agent_text_buffer = ""
     active_tool_panels: Dict[str, Dict[str, Any]] = {}
+    try:
+        from lollms_client.apps.lollms_code.tool_event_dedup import ToolStartDeduper
+        _tool_start_deduper = ToolStartDeduper()
+    except Exception:
+        class _NoopDeduper:
+            def should_emit(self, *_a, **_k):
+                return True
+            def clear(self, *_a, **_k):
+                return None
+            def reset(self, *_a, **_k):
+                return None
+        _tool_start_deduper = _NoopDeduper()
     active_artefact_panels: Dict[str, Dict[str, Any]] = {}
     active_approval_dialog_holder: Dict[str, Any] = {"dialog": None, "resp_queue": None}
     active_interaction_dialog_holder: Dict[str, Any] = {"dialog": None, "resp_queue": None}
@@ -2717,6 +2720,11 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 hide_thinking_indicator()
                 seal_current_text_block()
                 params = ev.data.get("parameters", {})
+                # Suppress duplicate STARTs for a tool call that is already active
+                # (the same execution can be announced by multiple emission paths).
+                # The signature is released on tool_end so a genuine re-run renders.
+                if not _tool_start_deduper.should_emit(name, params):
+                    continue
 
                 # Remove previous running panel and debug entry for the same tool if present
                 if name in active_tool_panels:
@@ -2765,6 +2773,8 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 # If params wasn't in ev.data, extract from active_tool_panels
                 if not params and name in active_tool_panels:
                     params = active_tool_panels[name].get("params", {})
+                # Release the dedup signature so a genuine later re-run renders.
+                _tool_start_deduper.clear(name, params if params else None)
 
                 subtitle = "success" if success else "failed"
                 body_content = output
@@ -2854,11 +2864,24 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                     continue
                 hide_thinking_indicator()
                 lang = ev.data.get("language", "")
-                op = ev.data.get("operation", "write")
-                is_patch = ev.data.get("is_patch", False) or (op == "patch")
+                raw_op = str(ev.data.get("operation", "") or "").strip().lower()
+                is_patch = bool(ev.data.get("is_patch", False)) or raw_op == "patch"
+                target_exists = bool(ev.data.get("target_exists", False))
+                # Resolve a canonical operation: patch (edit), replace (overwrite), create (new)
+                if is_patch:
+                    op = "patch"
+                elif raw_op == "replace" or (raw_op in ("", "write") and target_exists):
+                    op = "replace"
+                else:
+                    op = "create"
+                op_meta = {
+                    "patch": ("✏️", "Patching", "build", "amber-500"),
+                    "replace": ("♻️", "Replacing", "autorenew", "blue-500"),
+                    "create": ("🆕", "Writing", "description", "purple-500"),
+                }[op]
+                op_icon, op_verb, header_icon_name, header_color = op_meta
                 sec = ev.data.get("current_section") or ""
-                op_label = "patch" if is_patch else op
-                subtitle = f"{op_label} · {lang}..." if lang else f"{op_label}..."
+                subtitle = f"{op} ↔ {lang}..." if lang else f"{op}..."
                 if sec:
                     subtitle = f"{sec}..."
                 seal_current_text_block()
@@ -2876,9 +2899,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                         if active_artefact_panels[k] is existing_item:
                             del active_artefact_panels[k]
 
-                header_icon_name = "build" if is_patch else "description"
-                header_color = "amber-500" if is_patch else "purple-500"
-                panel_title = f"🔧 Patching: {title}" if is_patch else f"📝 Writing: {title}"
+                panel_title = f"{op_icon} {op_verb}: {title}"
 
                 panel = add_event_panel(
                     title=panel_title,
@@ -2892,13 +2913,16 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 active_artefact_panels[title] = {
                     "panel": panel,
                     "title": title,
-                    "op": "patch" if is_patch else op,
+                    "op": op,
+                    "is_patch": is_patch,
+                    "target_exists": target_exists,
+                    "artifact_type": ev.data.get("artifact_type") or ev.data.get("art_type", ""),
                     "lang": lang,
                     "buffer": "",
                     "last_line": "",
                     "entry": getattr(panel, "_debug_entry", {})
                 }
-                status_label.set_text(f"{'Patching' if is_patch else 'Writing'} {title}…")
+                status_label.set_text(f"{op_verb} {title}…")
                 _paint_round(timeline_slots, session.current_round, f"bg-{header_color} animate-pulse")
 
             elif ev.kind == "artefact_chunk":
@@ -2964,15 +2988,31 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                 version = ev.data.get("version", 1)
                 lines = ev.data.get("line_count", 0)
                 chars = ev.data.get("size_chars", 0)
-                is_patch = ev.data.get("is_patch", False)
+                is_patch = bool(ev.data.get("is_patch", False))
+                # Prefer the operation persisted at artefact_start (the END meta may
+                # not repeat operation/target_exists); fall back to the END meta.
+                item_op = None
+                _active_ref = find_active_artefact_item(title)
+                if _active_ref and _active_ref.get("op"):
+                    item_op = _active_ref.get("op")
+                if not item_op:
+                    raw_op = str(ev.data.get("operation", "") or "").strip().lower()
+                    if is_patch or raw_op == "patch":
+                        item_op = "patch"
+                    elif raw_op == "replace" or (raw_op in ("", "write") and bool(ev.data.get("target_exists", False))):
+                        item_op = "replace"
+                    else:
+                        item_op = "create"
+                is_patch = item_op == "patch"
+                done_word = {"patch": "Patched", "replace": "Replaced", "create": "Created"}[item_op]
 
                 meta_details = []
                 if version: meta_details.append(f"v{version}")
                 if lines: meta_details.append(f"{lines} lines")
                 if chars: meta_details.append(f"{chars:,} chars")
-                final_sub = " · ".join(meta_details) if success else str(ev.data.get("error", "failed"))
+                final_sub = " ↔ ".join(meta_details) if success else str(ev.data.get("error", "failed"))
 
-                item = find_active_artefact_item(title)
+                item = _active_ref
                 if item:
                     for k in list(active_artefact_panels.keys()):
                         if active_artefact_panels[k] is item:
@@ -2985,7 +3025,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                         panel._header_icon._props["name"] = "task_alt" if success else "error"
                         panel._header_icon.classes(replace=f"text-{'green-500' if success else 'red-500'} shrink-0")
                     if hasattr(panel, "_title_label"):
-                        panel._title_label.set_text(f"{'✅' if success else '❌'} {'Patched' if is_patch else 'Saved'}: {title}")
+                        panel._title_label.set_text(f"{'✅' if success else '❌'} {done_word}: {title}")
                     if hasattr(panel, "_sub_label"):
                         panel._sub_label.set_text(final_sub)
                         panel._sub_label.set_visibility(True)
@@ -3015,7 +3055,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
                         body_lines.append("\n".join(c_lines[:25] if len(c_lines) <= 30 else c_lines[:15] + [f"\n... (+{len(c_lines)-25} more lines)\n"] + c_lines[-10:]))
 
                     add_event_panel(
-                        f"{'✅' if success else '❌'} {'Patched' if is_patch else 'Saved'}: {title}",
+                        f"{'✅' if success else '❌'} {done_word}: {title}",
                         final_sub,
                         "\n".join(body_lines) if body_lines else "(Document saved)",
                         "green-500" if success else "red-500",
@@ -3058,6 +3098,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             elif ev.kind == "done":
                 hide_thinking_indicator()
                 seal_current_text_block()
+                _tool_start_deduper.reset()
                 result = ev.data.get("result", {}) or {}
                 session.busy = False
                 elapsed = None
@@ -3138,6 +3179,7 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
             elif ev.kind == "error":
                 hide_thinking_indicator()
                 seal_current_text_block()
+                _tool_start_deduper.reset()
                 session.busy = False
                 session.turn_start_ts = None
                 elapsed_label.set_text("")
@@ -5781,9 +5823,38 @@ def build_chat_page(env: EnvStore, prefs: GuiPrefs, tools_toggle=None, session: 
 
     _sync_resume_button_visibility()
 
-    # Initial tree population
+    # Initial tree population (deferred: tree is async already; sub-workspace scan is
+    # heavy synchronous disk/bridge work, so it must run AFTER the page is flushed and
+    # the websocket reconnected, never inline in the route render).
+    ASCIIColors.info(f"[LOLLMS_DEBUG] build_chat_page MARKUP_DONE at +{_bct.time()-_bcp_t0:.2f}s (about to trigger tree)")
     refresh_workspace_tree()
-    refresh_subws_panel()
+
+    def _deferred_initial_init():
+        """Runs one tick after the page has rendered and the client reconnected.
+
+        Builds the LLM client/personality and populates the Sub-WS panel off the
+        route-render critical path so opening a workspace is instant and the
+        websocket never times out mid-render.
+        """
+        import time as _time
+        _t0 = _time.time()
+        ASCIIColors.info("[LOLLMS_DEBUG] deferred init START (ensure_ready)")
+        try:
+            session.ensure_ready()
+        except Exception as _e:
+            ASCIIColors.warning(f"[LOLLMS_DEBUG] ensure_ready failed: {_e}")
+        _t1 = _time.time()
+        ASCIIColors.info(f"[LOLLMS_DEBUG] deferred init ensure_ready took {(_t1 - _t0):.2f}s; now refresh_subws_panel")
+        try:
+            refresh_subws_panel()
+        except Exception as _e:
+            ASCIIColors.warning(f"[LOLLMS_DEBUG] refresh_subws_panel failed: {_e}")
+        try:
+            ASCIIColors.info(f"[LOLLMS_DEBUG] deferred init finished in {(_time.time() - _t0):.2f}s (subws {(_time.time() - _t1):.2f}s)")
+        except Exception:
+            pass
+
+    ui.timer(0.05, _deferred_initial_init, once=True)
     # ---------------- Command Palette (Ctrl+K) ----------------
 
     def open_command_palette():

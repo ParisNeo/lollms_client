@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-23 09:20]
+
+- feat(lollms_code): add GUI pages and update skills docs
+
 ## [2026-12-23 03:20]
 
 - chore: bump version to 1.25.0

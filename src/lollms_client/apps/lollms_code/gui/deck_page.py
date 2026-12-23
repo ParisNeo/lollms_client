@@ -181,9 +181,9 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
                 model_options,
                 value=active_alias,
             ).props(
-                'dense options-dense rounded outlined dark size="sm" color="white"'
+                'dense options-dense rounded outlined size="sm" color="white"'
             ).classes(
-                "text-xs font-semibold bg-white/10 text-white min-w-[180px] max-w-[300px]"
+                "hdr-field text-xs font-semibold min-w-[180px] max-w-[300px]"
             ).tooltip("Select default LLM model profile")
             deck_model_select.on_value_change(on_deck_model_change)
 
@@ -280,6 +280,10 @@ def build_deck_page(env: EnvStore, prefs: GuiPrefs) -> None:
     def toggle_theme():
         prefs.dark_mode = not prefs.dark_mode
         ui.dark_mode(prefs.dark_mode)
+        try:
+            ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
+        except Exception:
+            pass
         prefs.save()
 
     # ---- Deck Body ----

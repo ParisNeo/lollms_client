@@ -80,3 +80,39 @@ If the LLM outputs a patch at column-0, or with slightly imperfect indentation, 
 When performing complex tasks, the system can write status updates to the chat bubble. Use `enable_in_message_status` to toggle this behavior:
 - `enable_in_message_status=True` (Default): Streaming chunks emit `<processing>` tags showing updates in real-time.
 - `enable_in_message_status=False`: The prose stream remains 100% clean, and updates are fired only via background structured callbacks.
+
+### 5.1 The Artefact Processing Tag (Open) Parameters
+Every artefact creation/update is wrapped in a system-generated
+`<processing type="artefact" ...>` block. Its opening tag carries metadata that
+lets the **calling app** tell an in-place edit/patch apart from a
+write-from-scratch, without having to diff the body:
+
+```xml
+<processing type="artefact" title="app.py" artifact_type="code"
+            language="python" operation="patch"
+            is_patch="true" target_exists="true">
+```
+
+| Attribute | Values | Meaning |
+| :--- | :--- | :--- |
+| `title` | string | Target artefact/file name. |
+| `artifact_type` | `code` \| `document` \| `note` \| `skill` \| `image` \| … | The declared `type` of the artefact. |
+| `language` | string \| empty | Language hint (code only), e.g. `python`. |
+| `operation` | `create` \| `replace` \| `patch` | **Primary discriminator.** `patch` = an Aider SEARCH/REPLACE edit of an existing file. `replace` = a full-body overwrite of an existing file. `create` = a brand-new file written from scratch. |
+| `is_patch` | `true` \| `false` | Convenience boolean: `true` iff the body is a SEARCH/REPLACE patch (`operation == "patch"`). |
+| `target_exists` | `true` \| `false` | Whether a file/artefact with this `title` already existed (in the artefact store or on the confined workspace disk) when the tag opened. |
+
+**Decision matrix** — the app can branch directly on these flags:
+
+| Body shape | `target_exists` | `operation` | `is_patch` | Interpretation |
+| :--- | :--- | :--- | :--- | :--- |
+| SEARCH/REPLACE hunk | any | `patch` | `true` | Surgical edit of existing content |
+| Full body | `false` | `create` | `false` | Write a new file from scratch |
+| Full body | `true` | `replace` | `false` | Overwrite an existing file |
+
+> The block is closed with `</processing>` plus a trailing `<!-- status:finished -->`
+> (or `<!-- status:failure -->` on error). The same metadata
+> (`operation`, `is_patch`, `target_exists`, `artifact_type`) is also delivered
+> in the structured `MSG_TYPE_ARTEFACT_BUILD_START` callback and the chunk
+> event payloads for `PROCESSING_TAG_MODE` / `MIXED_MODE`.
+

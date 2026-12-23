@@ -120,6 +120,41 @@ html:not(.dark) body:not(.body--dark) .q-field__control {
     color: #0f172a !important;
 }
 
+/* Light theme: field text must never inherit a white-on-white color from colored parents
+   (.hdr-field excluded — those live on the primary header and keep white text) */
+html:not(.dark) body:not(.body--dark) .q-field:not(.hdr-field) .q-field__native,
+html:not(.dark) body:not(.body--dark) .q-field:not(.hdr-field) .q-field__input,
+html:not(.dark) body:not(.body--dark) .q-field:not(.hdr-field) .q-field__label {
+    color: #0f172a !important;
+}
+
+/* ── Fields embedded in the colored top header bar: keep them legible on primary ──
+   Specificity raised to beat the themed .q-field__control rules in BOTH themes. */
+html body .hdr-field.q-field .q-field__control,
+html body .hdr-field.q-field .q-field__control:before,
+html body .hdr-field.q-field .q-field__control:after {
+    background-color: rgba(255, 255, 255, 0.14) !important;
+    background: rgba(255, 255, 255, 0.14) !important;
+    border-color: rgba(255, 255, 255, 0.45) !important;
+    color: #ffffff !important;
+}
+html body .hdr-field.q-field .q-field__native,
+html body .hdr-field.q-field .q-field__input,
+html body .hdr-field.q-field .q-field__label,
+html body .hdr-field.q-field .q-field__prefix,
+html body .hdr-field.q-field .q-field__suffix,
+html body .hdr-field.q-field .q-icon,
+html body .hdr-field.q-field .q-select__dropdown-icon {
+    color: #ffffff !important;
+}
+html body .hdr-field.q-field .q-field__native::placeholder,
+html body .hdr-field.q-field .q-field__input::placeholder {
+    color: rgba(255, 255, 255, 0.75) !important;
+}
+html body .hdr-field.q-field .q-field__control:hover:before {
+    border-color: rgba(255, 255, 255, 0.8) !important;
+}
+
 body.body--dark .q-expansion-item,
 html.dark .q-expansion-item,
 body.body--dark .q-expansion-item__container,
@@ -195,34 +230,64 @@ if (typeof tailwind !== 'undefined' && tailwind.config) {
         console.error('[GUI Client Error]', e.message, e.filename, e.lineno);
     });
 
-    // 1. Safe non-recursive theme synchronizer
+    // 1. Event-driven theme synchronizer (no polling).
+    //    Previous implementation polled every 500ms and rewrote the `dark`
+    //    class on <html> and <body>. Each imperative class write mutated the
+    //    DOM, which made the Tailwind CDN runtime re-scan and re-compile styles
+    //    for the whole chat page — a freeze whenever the theme flipped.
+    //    Now we only sync on demand: once at boot, after Quasar module init,
+    //    when the user toggles (via Quasar.Dark.set wrapper) and from Python
+    //    (window.__lollmsSyncDark()). Tailwind class-mode keys off <html>.
     function syncTailwindDark() {
         try {
-            const isDark = (window.Quasar && window.Quasar.Dark) ? window.Quasar.Dark.isActive : true;
+            const isDark = (window.Quasar && window.Quasar.Dark)
+                ? !!window.Quasar.Dark.isActive
+                : document.documentElement.classList.contains('dark');
+            const root = document.documentElement;
             if (isDark) {
-                if (!document.documentElement.classList.contains('dark')) {
-                    document.documentElement.classList.add('dark');
-                }
-                if (document.body && !document.body.classList.contains('dark')) {
-                    document.body.classList.add('dark');
-                }
-            } else {
-                document.documentElement.classList.remove('dark');
-                if (document.body) document.body.classList.remove('dark');
+                if (!root.classList.contains('dark')) root.classList.add('dark');
+            } else if (root.classList.contains('dark')) {
+                root.classList.remove('dark');
             }
         } catch (err) {
             console.warn('[Theme Sync]', err);
+        }
+    }
+    window.__lollmsSyncDark = syncTailwindDark;
+
+    // Wrap Quasar.Dark.set once it exists, so any dark-mode change made by
+    // NiceGUI's ui.dark_mode() (prop update) or by our own toggle also keeps
+    // Tailwind's `.dark` class in step — without a polling timer.
+    function installDarkWatcher(attempt) {
+        try {
+            if (window.Quasar && window.Quasar.Dark && window.Quasar.Dark.set) {
+                if (window.Quasar.Dark._lollms_wrapped) return;
+                window.Quasar.Dark._lollms_wrapped = true;
+                const origSet = window.Quasar.Dark.set.bind(window.Quasar.Dark);
+                window.Quasar.Dark.set = function(state) {
+                    const r = origSet(state);
+                    requestAnimationFrame(syncTailwindDark);
+                    return r;
+                };
+                syncTailwindDark();
+                return;
+            }
+        } catch (err) {
+            console.warn('[Theme Sync]', err);
+        }
+        if ((attempt || 0) < 40) {
+            setTimeout(() => installDarkWatcher((attempt || 0) + 1), 100);
         }
     }
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => {
             syncTailwindDark();
-            setInterval(syncTailwindDark, 500);
+            installDarkWatcher(0);
         });
     } else {
         syncTailwindDark();
-        setInterval(syncTailwindDark, 500);
+        installDarkWatcher(0);
     }
 
     // 2. Notification copy-to-clipboard interceptor
@@ -275,6 +340,10 @@ def apply_theme(prefs: GuiPrefs):
     is_dark = prefs.is_dark()
     prefs.dark_mode = is_dark
     ui.dark_mode(is_dark)
+    try:
+        ui.run_javascript("window.__lollmsSyncDark && window.__lollmsSyncDark()")
+    except Exception:
+        pass
     ui.colors(primary=prefs.accent_color)
     ui.query("body").style(f"font-family: {prefs.font_family}")
 
@@ -419,11 +488,15 @@ def deck_page_route():
 
 @ui.page("/chat")
 def chat_page_route():
+    import time as _t
+    _route_t0 = _t.time()
+    logger.info("[LOLLMS_DEBUG] /chat route render START")
     try:
         env = state["env"]
         env.load()
         prefs = state["prefs"]
         apply_theme(prefs)
+        logger.info(f"[LOLLMS_DEBUG] /chat env.load+theme took {_t.time()-_route_t0:.2f}s")
 
         if not env.is_configured():
             ui.navigate.to("/")
@@ -438,7 +511,9 @@ def chat_page_route():
         )
 
         HEADER_H = 40
+        _sess_t0 = _t.time()
         session = get_or_create_session(env, prefs)
+        logger.info(f"[LOLLMS_DEBUG] /chat get_or_create_session took {_t.time()-_sess_t0:.2f}s")
 
         # Collect configured LLM model profiles for the header selector
         llm_profiles = env.get_model_profiles("llm") if hasattr(env, "get_model_profiles") else {}
@@ -492,9 +567,9 @@ def chat_page_route():
                         model_options,
                         value=active_alias,
                     ).props(
-                        'dense options-dense rounded outlined dark size="sm" color="white"'
+                        'dense options-dense rounded outlined size="sm" color="white"'
                     ).classes(
-                        "text-xs font-semibold bg-white/10 text-white min-w-[180px] max-w-[320px]"
+                        "hdr-field text-xs font-semibold min-w-[180px] max-w-[320px]"
                     ).tooltip("Select active LLM binding & model profile (sets as default)")
                     header_model_select.on_value_change(on_header_model_select)
 
@@ -516,7 +591,9 @@ def chat_page_route():
                     ).props("flat round dense size=sm color=red text-color=white").tooltip("Exit Application")
 
             with ui.element("div").classes("w-full flex-1 min-h-0 flex flex-col overflow-hidden"):
+                _bcp_t0 = _t.time()
                 build_chat_page(env, prefs, session=session)
+                logger.info(f"[LOLLMS_DEBUG] /chat build_chat_page SYNCHRONOUS render took {_t.time()-_bcp_t0:.2f}s (route total {_t.time()-_route_t0:.2f}s)")
 
     except Exception as e:
         err_msg = f"Crash rendering Chat Page: {e}\n{traceback.format_exc()}"
