@@ -162,6 +162,94 @@ def _cli_runs(cli: Path) -> bool:
     return ok
 
 
+def _host_glibc_version() -> Optional[tuple[int, int]]:
+    """Best-effort host glibc version from ``ldd --version`` (Linux only)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import re as _re
+
+    try:
+        out = subprocess.run(["ldd", "--version"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    text = (out.stdout or "") + (out.stderr or "")
+    versions = _re.findall(r"(\d+)\.(\d+)", text)
+    if not versions:
+        return None
+    major, minor = versions[-1]
+    return int(major), int(minor)
+
+
+def _diagnose_loader_error(detail: str) -> Optional[tuple[str, List[str]]]:
+    """Turns a dynamic-linker error into an admin-facing ``(cause, advice)`` pair.
+
+    Returns ``None`` when the detail does not look like a loader failure. The
+    advice list is meant to be shown verbatim to whoever maintains the server.
+    """
+    low = (detail or "").lower()
+    import re as _re
+
+    m = _re.search(r"glibc[_-]?(\d+)\.(\d+)", low)
+    if m and ("not found" in low or "version" in low):
+        need = f"{m.group(1)}.{m.group(2)}"
+        host = _host_glibc_version()
+        host_s = f"{host[0]}.{host[1]}" if host else "an older version"
+        return (
+            f"this host's glibc is {host_s}, but the audio.cpp prebuilt requires glibc {need}",
+            [
+                "glibc is the core C library and cannot be upgraded with apt/pip — it requires an OS upgrade.",
+                "Upgrade to a newer distribution (e.g. Ubuntu 24.04 LTS or Debian trixie) and reinstall.",
+                "Alternatively build audio.cpp from source on this host (needs git, cmake and g++ >= 11): "
+                "clone https://github.com/0xShug0/audio.cpp and build the audiocpp_cli target.",
+                "Or keep using another STT backend (e.g. 'whisper') until the OS is upgraded.",
+            ],
+        )
+    if "libgomp.so.1" in low:
+        return ("the GNU OpenMP runtime is missing", ["Install it: sudo apt install -y libgomp1"])
+    if "libvulkan.so.1" in low or ("vulkan" in low and "not found" in low):
+        return (
+            "the Vulkan loader is missing (needed by the vulkan backend)",
+            ["Install it: sudo apt install -y libvulkan1 vulkan-tools",
+             "Or let the installer fall back to the CPU build."],
+        )
+    if "libnccl.so.2" in low:
+        return (
+            "the CUDA build needs NCCL, which audio.cpp does not ship",
+            ["Install NCCL (e.g. `sudo apt install -y libnccl2 libnccl-dev`) or use the CPU/Vulkan backend.",
+             "NCCL only exists on CUDA images such as Google Colab by default."],
+        )
+    if "glibcxx_" in low or "libstdc++" in low:
+        return (
+            "the host C++ runtime (libstdc++) is older than the one the binary was built with",
+            ["Upgrade the GCC runtime: sudo apt install -y libstdc++6 (or a newer libstdc++6 package).",
+             "If that is not enough, upgrade the OS or build audio.cpp from source."],
+        )
+    return None
+
+
+def _is_glibc_mismatch(detail: str) -> bool:
+    """True when the loader error reports a GLIBC version this host lacks.
+
+    Such a mismatch affects every audio.cpp prebuilt equally (they share the
+    build distro), so the installer can abort instead of downloading more.
+    """
+    import re as _re
+
+    return bool(_re.search(r"glibc[_-]?\d+\.\d+", (detail or "").lower()))
+
+
+def _format_install_failure(header: str, tried: List[str], diagnosis: Optional[tuple[str, List[str]]]) -> str:
+    lines = [header]
+    if tried:
+        lines.append("Tried: " + "; ".join(tried))
+    if diagnosis:
+        cause, advice = diagnosis
+        lines.append(f"Diagnosis: {cause}")
+        lines.append("Recommendations:")
+        lines.extend(f"  {i}. {a}" for i, a in enumerate(advice, 1))
+    return "\n".join(lines)
+
+
 def _system_key() -> str:
     return {"win32": "windows", "darwin": "darwin"}.get(sys.platform, "linux")
 
@@ -727,20 +815,38 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
             )
             progress(f"audio.cpp CLI ready: {cli} (backend {candidate_accel})")
             return cli
-        progress(f"{name} cannot load its shared libraries on this host ({detail}); trying next backend")
         tried[-1] = f"{name} [{detail}]"
         try:
             cli.unlink()
         except OSError:
             pass
+        diagnosis = _diagnose_loader_error(detail)
+        if diagnosis and _is_glibc_mismatch(detail):
+            cause, _ = diagnosis
+            progress(f"{name} cannot run on this host: {cause}")
+            raise RuntimeError(
+                _format_install_failure(
+                    f"audio.cpp cannot be installed on {system}/{machine}: {cause}.", tried, diagnosis
+                )
+            )
+        if diagnosis:
+            progress(f"{name} cannot run on this host: {diagnosis[0]}; trying next backend")
+        else:
+            progress(f"{name} cannot load its shared libraries on this host ({detail}); trying next backend")
 
     if any_prebuilt:
         # A prebuilt existed but none could load on this host. A source build
         # is not a reliable escape hatch (audio.cpp's tree may not compile),
         # so surface the real problem instead of a confusing C++ error.
+        last_detail = tried[-1] if tried else ""
+        diagnosis = _diagnose_loader_error(last_detail)
         raise RuntimeError(
-            f"no runnable audio.cpp prebuilt for {system}/{machine}/{accel} "
-            f"(tried: {'; '.join(tried)}); the binaries cannot load their shared libraries on this host"
+            _format_install_failure(
+                f"no runnable audio.cpp prebuilt for {system}/{machine}/{accel}; "
+                "the binaries cannot load their shared libraries on this host",
+                tried,
+                diagnosis,
+            )
         )
 
     progress(f"no prebuilt asset for {system}/{machine}/{accel}; trying a source build")

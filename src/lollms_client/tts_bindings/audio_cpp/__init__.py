@@ -1319,16 +1319,30 @@ class AudioCppTTSBinding(LollmsTTSBinding):
         try:
             lib, data = runtime.ensure_espeak(install=True)
             ok = bool(lib and data)
-            return {
+            result = {
                 "status": ok,
                 "message": (f"eSpeak-ng ready: {lib}" if ok else
                             "eSpeak-ng unavailable (pipmaster could not install espeakng-loader)"),
                 "library": lib,
                 "data": data,
             }
+            if not ok:
+                result["recommendations"] = [
+                    "Install the pure-wheel loader: pip install espeakng-loader",
+                    "Or install eSpeak-ng with your package manager: sudo apt install -y espeak-ng",
+                    "Then re-run install_espeak / restart the binding.",
+                ]
+            return result
         except Exception as exc:
             self._last_error = str(exc)
-            return {"status": False, "message": str(exc)}
+            return {
+                "status": False,
+                "message": str(exc),
+                "recommendations": [
+                    "Install the pure-wheel loader: pip install espeakng-loader",
+                    "Or install eSpeak-ng with your package manager: sudo apt install -y espeak-ng",
+                ],
+            }
 
     def check_installation(self) -> Dict[str, Any]:
         """Reports whether the CLI, python deps and at least one model are present."""
@@ -1344,7 +1358,19 @@ class AudioCppTTSBinding(LollmsTTSBinding):
             cli = self._cli()
             report["cli"] = {"ok": True, "path": str(cli)}
         except Exception as exc:
-            report["missing"].append(f"audiocpp_cli: {exc}")
+            detail = str(exc)
+            diagnosis = runtime._diagnose_loader_error(detail)
+            report["cli"] = {
+                "ok": False,
+                "path": None,
+                "error": detail,
+                "diagnosis": diagnosis[0] if diagnosis else None,
+                "recommendations": list(diagnosis[1]) if diagnosis else [],
+            }
+            if diagnosis:
+                report["missing"].append(f"audiocpp_cli: {diagnosis[0]}")
+            else:
+                report["missing"].append(f"audiocpp_cli: {detail}")
 
         try:
             lib, data = runtime.find_espeak()
