@@ -123,16 +123,17 @@ _LOADER_ERROR_TOKENS = (
 )
 
 
-def _cli_runs(cli: Path) -> bool:
-    """Self-check: can the extracted CLI actually load its shared libraries?
+def _cli_probe(cli: Path) -> tuple[bool, str]:
+    """Runs the CLI with a harmless flag and reports ``(runnable, detail)``.
 
-    Mirrors ``llama_cpp_server._validate_binary_runs``: try a few probe flags
-    and declare failure only on a dynamic-linker error (e.g. exit 127 with
-    "cannot open shared object file" from a missing NCCL/CUDA lib). A normal
-    binary may exit non-zero for an unsupported flag, so a non-zero return
-    code alone is NOT treated as failure.
+    The purpose is to detect a binary whose shared libraries cannot be
+    resolved (exit 127 / dynamic-linker error). Any other outcome means the
+    process started — even if it exits non-zero on an unsupported flag or
+    prints nothing — so it is considered runnable. ``detail`` carries the exit
+    code and a short output snippet for diagnostics.
     """
     resolved = cli.resolve()
+    detail = ""
     for flag in ("--version", "--help", "-h"):
         try:
             proc = subprocess.run(
@@ -143,17 +144,22 @@ def _cli_runs(cli: Path) -> bool:
                 env=run_env(resolved),
                 cwd=str(resolved.parent),
             )
-        except Exception:
-            return False
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        except Exception as exc:
+            return False, f"exec failed: {exc}"
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        snippet = combined.splitlines()[0][:300] if combined else ""
+        detail = f"rc={proc.returncode}" + (f": {snippet}" if snippet else "")
         low = combined.lower()
-        if any(tok in low for tok in _LOADER_ERROR_TOKENS):
-            return False
-        if proc.returncode in (0, 1):
-            return True
-        if combined.strip():
-            return True  # responded (usage/error text) => linker succeeded
-    return False
+        if any(tok in low for tok in _LOADER_ERROR_TOKENS) or proc.returncode == 127:
+            return False, detail
+        return True, detail
+    return False, detail or "no probe flag produced a result"
+
+
+def _cli_runs(cli: Path) -> bool:
+    """Self-check: can the extracted CLI actually load its shared libraries?"""
+    ok, _ = _cli_probe(cli)
+    return ok
 
 
 def _system_key() -> str:
@@ -413,11 +419,14 @@ def run_env(cli: Path) -> dict:
     env = dict(os.environ)
     libdirs = os.pathsep.join(_lib_dirs(cli))
     if sys.platform.startswith("linux"):
-        env["LD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{prev}" if prev else libdirs
     elif sys.platform == "darwin":
-        env["DYLD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{env.get('DYLD_LIBRARY_PATH', '')}"
+        prev = env.get("DYLD_LIBRARY_PATH", "")
+        env["DYLD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{prev}" if prev else libdirs
     else:
-        env["PATH"] = f"{libdirs}{os.pathsep}{env.get('PATH', '')}"
+        prev = env.get("PATH", "")
+        env["PATH"] = f"{libdirs}{os.pathsep}{prev}" if prev else libdirs
     lib, data = ensure_espeak(install=True)
     if lib:
         env["AUDIOCPP_ESPEAK_LIBRARY"] = lib
@@ -711,13 +720,15 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
         if not cli:
             progress(f"{name} did not contain audiocpp_cli; trying next backend")
             continue
-        if _cli_runs(cli):
+        ok, detail = _cli_probe(cli)
+        if ok:
             (root / "current.json").write_text(
                 json.dumps({"audiocpp_cli": str(cli), "accel": candidate_accel}), encoding="utf-8"
             )
             progress(f"audio.cpp CLI ready: {cli} (backend {candidate_accel})")
             return cli
-        progress(f"{name} cannot load its shared libraries on this host; trying next backend")
+        progress(f"{name} cannot load its shared libraries on this host ({detail}); trying next backend")
+        tried[-1] = f"{name} [{detail}]"
         try:
             cli.unlink()
         except OSError:
@@ -729,7 +740,7 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
         # so surface the real problem instead of a confusing C++ error.
         raise RuntimeError(
             f"no runnable audio.cpp prebuilt for {system}/{machine}/{accel} "
-            f"(tried: {', '.join(tried)}); the binaries cannot load their shared libraries on this host"
+            f"(tried: {'; '.join(tried)}); the binaries cannot load their shared libraries on this host"
         )
 
     progress(f"no prebuilt asset for {system}/{machine}/{accel}; trying a source build")

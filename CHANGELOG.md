@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-24 01:16]
+
+- refactor(tts): add diagnostic details to audio.cpp CLI probe
+
 ## [2026-12-24 01:12]
 
 - fix(tts): make audio_cpp runtime downloads atomic and resilient
