@@ -113,30 +113,47 @@ def _accel_fallbacks(accel: str) -> List[str]:
     return order
 
 
+_LOADER_ERROR_TOKENS = (
+    "glibc_",
+    "glibcxx_",
+    "version `",
+    "error while loading shared libraries",
+    "cannot open shared object file",
+    "not found (required by",
+)
+
+
 def _cli_runs(cli: Path) -> bool:
     """Self-check: can the extracted CLI actually load its shared libraries?
 
-    An ``exit 127`` (or a "error while loading shared libraries" message) means
-    the bundle needs a library the host lacks — the caller should retry with a
-    more self-contained asset.
+    Mirrors ``llama_cpp_server._validate_binary_runs``: try a few probe flags
+    and declare failure only on a dynamic-linker error (e.g. exit 127 with
+    "cannot open shared object file" from a missing NCCL/CUDA lib). A normal
+    binary may exit non-zero for an unsupported flag, so a non-zero return
+    code alone is NOT treated as failure.
     """
-    try:
-        proc = subprocess.run(
-            [str(cli.resolve()), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env=run_env(cli.resolve()),
-            cwd=str(cli.resolve().parent),
-        )
-    except Exception:
-        return False
-    if proc.returncode == 127:
-        return False
-    out = (proc.stdout or "") + (proc.stderr or "")
-    if "error while loading shared libraries" in out or "cannot open shared object file" in out:
-        return False
-    return proc.returncode == 0
+    resolved = cli.resolve()
+    for flag in ("--version", "--help", "-h"):
+        try:
+            proc = subprocess.run(
+                [str(resolved), flag],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=run_env(resolved),
+                cwd=str(resolved.parent),
+            )
+        except Exception:
+            return False
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        low = combined.lower()
+        if any(tok in low for tok in _LOADER_ERROR_TOKENS):
+            return False
+        if proc.returncode in (0, 1):
+            return True
+        if combined.strip():
+            return True  # responded (usage/error text) => linker succeeded
+    return False
 
 
 def _system_key() -> str:
@@ -600,7 +617,7 @@ def _extract_asset(
         _download(assets[companion], rt_archive, progress)
         _extract(rt_archive, dest)
 
-    cli = _find_cli(dest) or _find_any_binary(dest)
+    cli = _find_cli(dest)
     if cli:
         _mark_executable(cli)
         # Shared libraries are resolved via LD_LIBRARY_PATH (Linux), so ensure
@@ -637,11 +654,15 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
     machine = platform.machine()
     tag = rel.get("tag_name", "latest")
 
+    tried: List[str] = []
+    any_prebuilt = False
     for candidate_accel in _accel_fallbacks(accel):
         name = choose_asset(asset_names, system, machine, candidate_accel)
         if not name:
             progress(f"no prebuilt asset for {system}/{machine}/{candidate_accel}")
             continue
+        any_prebuilt = True
+        tried.append(name)
         cli = _extract_asset(name, assets, asset_names, system, machine, root, tag, progress)
         if not cli:
             progress(f"{name} did not contain audiocpp_cli; trying next backend")
@@ -658,7 +679,16 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
         except OSError:
             pass
 
-    progress(f"no runnable prebuilt asset for {system}/{machine}/{accel}; trying a source build")
+    if any_prebuilt:
+        # A prebuilt existed but none could load on this host. A source build
+        # is not a reliable escape hatch (audio.cpp's tree may not compile),
+        # so surface the real problem instead of a confusing C++ error.
+        raise RuntimeError(
+            f"no runnable audio.cpp prebuilt for {system}/{machine}/{accel} "
+            f"(tried: {', '.join(tried)}); the binaries cannot load their shared libraries on this host"
+        )
+
+    progress(f"no prebuilt asset for {system}/{machine}/{accel}; trying a source build")
     try:
         cli = build_from_source(root, progress, accel)
         _mark_executable(cli)
@@ -666,7 +696,7 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
         return cli
     except Exception as exc:
         raise RuntimeError(
-            f"no runnable prebuilt audio.cpp asset for {system}/{machine}/{accel} and source build failed: {exc}"
+            f"no prebuilt audio.cpp asset for {system}/{machine}/{accel} and source build failed: {exc}"
         ) from exc
 
 
