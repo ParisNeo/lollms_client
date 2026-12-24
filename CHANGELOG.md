@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-24 00:45]
+
+- chore(tts): update audio_cpp runtime implementation
+
 ## [2026-12-24 00:33]
 
 - refactor(tts): update audio_cpp runtime system handling

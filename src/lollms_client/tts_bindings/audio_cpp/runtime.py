@@ -35,10 +35,108 @@ EXE_NAME = "audiocpp_cli.exe" if sys.platform == "win32" else "audiocpp_cli"
 
 # ── Platform helpers ─────────────────────────────────────────────────────────
 
+def _has_shared_lib(names: tuple[str, ...]) -> bool:
+    """Checks whether a shared library is resolvable on the host.
+
+    Looks through ``ctypes.util.find_library`` and the loader cache
+    (``ldconfig -p``) plus the usual library directories. Used to detect the
+    CUDA/NCCL stack before choosing a CUDA build that would fail to link.
+    """
+    import ctypes.util
+
+    for name in names:
+        if ctypes.util.find_library(name):
+            return True
+    if sys.platform.startswith("linux"):
+        try:
+            out = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True, timeout=10).stdout or ""
+            if any(n.lower() in out.lower() for n in names):
+                return True
+        except Exception:
+            pass
+        search = ("/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/usr/local/cuda/lib64",
+                  "/opt/conda/lib", "/usr/lib64")
+        for d in search:
+            if not os.path.isdir(d):
+                continue
+            try:
+                entries = os.listdir(d)
+            except OSError:
+                continue
+            if any(any(n.lower() in e.lower() for n in names) for e in entries):
+                return True
+    return False
+
+
+def _cuda_stack_usable() -> bool:
+    """The Linux CUDA build is linked against NCCL + CUDA runtime.
+
+    audio.cpp publishes no NCCL asset, so the CUDA CLI only runs where NCCL is
+    already present (e.g. Colab images). NVIDIA driver presence
+    (``nvidia-smi``) is NOT enough — without ``libnccl.so.2`` the binary exits
+    127 with "cannot open shared object file".
+    """
+    if sys.platform == "darwin":
+        return False
+    if not shutil.which("nvidia-smi"):
+        return False
+    if sys.platform.startswith("linux"):
+        return _has_shared_lib(("nccl", "libnccl.so.2", "libnccl.so"))
+    return True  # Windows CUDA zips bundle their own DLLs
+
+
+def _vulkan_usable() -> bool:
+    if sys.platform == "darwin":
+        return False
+    if sys.platform.startswith("linux"):
+        return _has_shared_lib(("vulkan", "libvulkan.so.1", "libvulkan.so"))
+    return bool(shutil.which("vulkaninfo")) or _has_shared_lib(("vulkan-1",))
+
+
 def detect_accel() -> str:
+    """Best local backend for this host, downgrading when prerequisites are missing."""
     if sys.platform == "darwin":
         return "metal"
-    return "cuda" if shutil.which("nvidia-smi") else "cpu"
+    if shutil.which("nvidia-smi") and _cuda_stack_usable():
+        return "cuda"
+    if _vulkan_usable():
+        return "vulkan"
+    return "cpu"
+
+
+def _accel_fallbacks(accel: str) -> List[str]:
+    """Ordered list of backends to try when an install cannot be made to run."""
+    order = [accel]
+    for alt in ("vulkan", "cpu"):
+        if alt not in order:
+            order.append(alt)
+    return order
+
+
+def _cli_runs(cli: Path) -> bool:
+    """Self-check: can the extracted CLI actually load its shared libraries?
+
+    An ``exit 127`` (or a "error while loading shared libraries" message) means
+    the bundle needs a library the host lacks — the caller should retry with a
+    more self-contained asset.
+    """
+    try:
+        proc = subprocess.run(
+            [str(cli.resolve()), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=run_env(cli.resolve()),
+            cwd=str(cli.resolve().parent),
+        )
+    except Exception:
+        return False
+    if proc.returncode == 127:
+        return False
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if "error while loading shared libraries" in out or "cannot open shared object file" in out:
+        return False
+    return proc.returncode == 0
 
 
 def _system_key() -> str:
@@ -282,16 +380,27 @@ def cli_parent_dir() -> Path:
     return Path.home() / ".lollms_client" / "audio_cpp" / "bin"
 
 
+def _lib_dirs(cli: Path) -> List[str]:
+    """Directories that may hold shared libraries shipped alongside the CLI."""
+    dirs = [cli.parent]
+    for sub in ("lib", "libs", "lib64"):
+        cand = cli.parent / sub
+        if cand.is_dir():
+            dirs.append(cand)
+    return [str(d) for d in dirs]
+
+
 def run_env(cli: Path) -> dict:
     """Environment for spawning the CLI: shared libs live next to the binary,
     and eSpeak-ng paths are provided when found on the host."""
     env = dict(os.environ)
+    libdirs = os.pathsep.join(_lib_dirs(cli))
     if sys.platform.startswith("linux"):
-        env["LD_LIBRARY_PATH"] = f"{cli.parent}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
+        env["LD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
     elif sys.platform == "darwin":
-        env["DYLD_LIBRARY_PATH"] = f"{cli.parent}{os.pathsep}{env.get('DYLD_LIBRARY_PATH', '')}"
+        env["DYLD_LIBRARY_PATH"] = f"{libdirs}{os.pathsep}{env.get('DYLD_LIBRARY_PATH', '')}"
     else:
-        env["PATH"] = f"{cli.parent}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{libdirs}{os.pathsep}{env.get('PATH', '')}"
     lib, data = ensure_espeak(install=True)
     if lib:
         env["AUDIOCPP_ESPEAK_LIBRARY"] = lib
@@ -468,11 +577,51 @@ def build_from_source(root: Path, progress: Progress, backend: str = "cpu") -> P
 
 # ── Public entry points ──────────────────────────────────────────────────────
 
+def _extract_asset(
+    name: str,
+    assets: dict,
+    asset_names: List[str],
+    system: str,
+    machine: str,
+    root: Path,
+    tag: str,
+    progress: Progress,
+) -> Optional[Path]:
+    """Downloads + extracts one asset (and its cudart companion); returns the CLI."""
+    dest = root / "bin" / tag
+    archive = root / "dl" / name
+    _download(assets[name], archive, progress)
+    _extract(archive, dest)
+
+    companion = find_companion_runtime(asset_names, system, machine, name)
+    if companion:
+        progress(f"downloading companion {companion}")
+        rt_archive = root / "dl" / companion
+        _download(assets[companion], rt_archive, progress)
+        _extract(rt_archive, dest)
+
+    cli = _find_cli(dest) or _find_any_binary(dest)
+    if cli:
+        _mark_executable(cli)
+        # Shared libraries are resolved via LD_LIBRARY_PATH (Linux), so ensure
+        # the executable bit on any extracted .so/.dylib sibling.
+        if sys.platform != "win32":
+            for path in dest.rglob("*"):
+                if not path.is_file():
+                    continue
+                name_low = path.name.lower()
+                if name_low.endswith((".so", ".dylib")) or ".so." in name_low:
+                    _mark_executable(path)
+    return cli
+
+
 def install_runtime(root: Path, accel: str = "auto", progress: Progress = print) -> Path:
     """Downloads and extracts a prebuilt ``audiocpp_cli`` into ``root``.
 
-    Falls back to a CMake build when no compatible asset exists and the host
-    has a toolchain.
+    CUDA builds on Linux need the host's CUDA/NCCL stack (audio.cpp ships no
+    NCCL). If the extracted binary cannot load its shared libraries the
+    installer retries with the next self-contained backend (vulkan -> cpu).
+    Falls back to a CMake build when no compatible asset exists.
     """
     root.mkdir(parents=True, exist_ok=True)
     accel = detect_accel() if accel in (None, "", "auto") else accel.strip().lower()
@@ -486,49 +635,54 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
     asset_names = list(assets)
     machine = platform.machine()
-    name = choose_asset(asset_names, system, machine, accel)
-    if not name:
-        progress(f"no prebuilt asset for {system}/{platform.machine()}/{accel}; trying a source build")
-        try:
-            cli = build_from_source(root, progress, accel)
-            _mark_executable(cli)
-            (root / "current.json").write_text(json.dumps({"audiocpp_cli": str(cli)}), encoding="utf-8")
+    tag = rel.get("tag_name", "latest")
+
+    for candidate_accel in _accel_fallbacks(accel):
+        name = choose_asset(asset_names, system, machine, candidate_accel)
+        if not name:
+            progress(f"no prebuilt asset for {system}/{machine}/{candidate_accel}")
+            continue
+        cli = _extract_asset(name, assets, asset_names, system, machine, root, tag, progress)
+        if not cli:
+            progress(f"{name} did not contain audiocpp_cli; trying next backend")
+            continue
+        if _cli_runs(cli):
+            (root / "current.json").write_text(
+                json.dumps({"audiocpp_cli": str(cli), "accel": candidate_accel}), encoding="utf-8"
+            )
+            progress(f"audio.cpp CLI ready: {cli} (backend {candidate_accel})")
             return cli
-        except Exception as exc:
-            raise RuntimeError(
-                f"no prebuilt audio.cpp asset for {system}/{platform.machine()}/{accel} and source build failed: {exc}"
-            ) from exc
+        progress(f"{name} cannot load its shared libraries on this host; trying next backend")
+        try:
+            cli.unlink()
+        except OSError:
+            pass
 
-    dest = root / "bin" / rel.get("tag_name", "latest")
-    archive = root / "dl" / name
-    _download(assets[name], archive, progress)
-    _extract(archive, dest)
+    progress(f"no runnable prebuilt asset for {system}/{machine}/{accel}; trying a source build")
+    try:
+        cli = build_from_source(root, progress, accel)
+        _mark_executable(cli)
+        (root / "current.json").write_text(json.dumps({"audiocpp_cli": str(cli), "accel": "source"}), encoding="utf-8")
+        return cli
+    except Exception as exc:
+        raise RuntimeError(
+            f"no runnable prebuilt audio.cpp asset for {system}/{machine}/{accel} and source build failed: {exc}"
+        ) from exc
 
-    # CUDA builds need the companion ``-cudart-`` archive (CUDA shared libs)
-    # extracted next to the CLI. Without it the binary cannot load libcudart.
-    companion = find_companion_runtime(asset_names, system, machine, name)
-    if companion:
-        progress(f"downloading companion {companion}")
-        rt_archive = root / "dl" / companion
-        _download(assets[companion], rt_archive, progress)
-        _extract(rt_archive, dest)
 
-    cli = _find_cli(dest) or _find_any_binary(dest)
-    if not cli:
-        raise RuntimeError(f"no audiocpp_cli binary found inside {name}")
-    _mark_executable(cli)
-    # Shared libraries are also resolved via LD_LIBRARY_PATH (Linux) so ensure
-    # the executable bit on any sibling .so/.dylib extracted from the bundle.
-    if sys.platform != "win32":
-        for path in dest.rglob("*"):
-            if not path.is_file():
-                continue
-            name_low = path.name.lower()
-            if name_low.endswith((".so", ".dylib")) or ".so." in name_low:
-                _mark_executable(path)
-    (root / "current.json").write_text(json.dumps({"audiocpp_cli": str(cli), "accel": accel}), encoding="utf-8")
-    progress(f"audio.cpp CLI ready: {cli}")
-    return cli
+def _discard_broken_cli(root: Path, cli: Optional[Path]) -> None:
+    """Removes a cached CLI that cannot load its shared libraries and forgets it."""
+    cur = root / "current.json"
+    try:
+        if cur.exists():
+            cur.unlink()
+    except OSError:
+        pass
+    if cli is not None:
+        try:
+            cli.unlink()
+        except OSError:
+            pass
 
 
 def ensure_cli(
@@ -538,7 +692,13 @@ def ensure_cli(
     accel: str,
     progress: Progress,
 ) -> Path:
-    """Resolves an existing CLI or (optionally) installs a prebuilt one."""
+    """Resolves an existing runnable CLI or (optionally) installs a prebuilt one.
+
+    A cached/recorded binary that fails the ``--version`` self-check (e.g. a
+    CUDA build whose NCCL/CUDA libs are missing on this host) is discarded so
+    the caller can reinstall a self-contained backend instead of failing every
+    transcription with exit 127.
+    """
     if explicit:
         p = Path(explicit).expanduser()
         if not p.exists():
@@ -550,19 +710,28 @@ def ensure_cli(
         return Path(env_cli)
 
     cur = root / "current.json"
+    cached: Optional[Path] = None
     if cur.exists():
         try:
             p = Path(json.loads(cur.read_text(encoding="utf-8"))["audiocpp_cli"])
             if p.exists():
-                return p
+                cached = p
         except Exception:
             pass
+
+    if cached is not None:
+        if _cli_runs(cached):
+            return cached
+        progress(f"cached audio.cpp CLI cannot load its shared libraries ({cached.name}); reinstalling")
+        _discard_broken_cli(root, cached)
 
     for candidate in (root / "bin", root):
         if candidate.exists():
             found = _find_cli(candidate) or _find_any_binary(candidate)
-            if found:
+            if found and _cli_runs(found):
                 return found
+            if found:
+                _discard_broken_cli(root, found)
 
     if not auto_install:
         raise RuntimeError("audiocpp_cli is not installed and auto_install is off (run install_runtime)")
