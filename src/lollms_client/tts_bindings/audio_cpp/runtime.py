@@ -534,29 +534,66 @@ def _find_any_binary(folder: Path) -> Optional[Path]:
     return sorted(hits, key=lambda p: len(str(p)))[0] if hits else None
 
 
-def _download(url: str, dst: Path, progress: Progress):
+def _download(url: str, dst: Path, progress: Progress, expected_size: Optional[int] = None, retries: int = 2):
+    """Streams ``url`` to ``dst`` atomically.
+
+    Writes to a ``.part`` sibling, validates the received byte count against
+    ``expected_size`` (from the release metadata, when known), then renames the
+    file into place. A truncated/aborted transfer raises and leaves no partial
+    file behind, so the next attempt cannot silently reuse a corrupt archive.
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
-    progress(f"downloading {url.rsplit('/', 1)[-1]}")
-    with requests.get(url, stream=True, timeout=120, headers={"User-Agent": "lollms_client-audio_cpp"}) as resp:
-        resp.raise_for_status()
-        with open(dst, "wb") as fh:
-            for chunk in resp.iter_content(1 << 20):
-                if chunk:
-                    fh.write(chunk)
+    part = dst.with_name(dst.name + ".part")
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        progress(f"downloading {url.rsplit('/', 1)[-1]}" + (f" (attempt {attempt})" if attempt > 1 else ""))
+        try:
+            received = 0
+            with requests.get(url, stream=True, timeout=120,
+                              headers={"User-Agent": "lollms_client-audio_cpp"}) as resp:
+                resp.raise_for_status()
+                with open(part, "wb") as fh:
+                    for chunk in resp.iter_content(1 << 20):
+                        if chunk:
+                            fh.write(chunk)
+                            received += len(chunk)
+            if expected_size is not None and received != expected_size:
+                raise RuntimeError(
+                    f"incomplete download: got {received} bytes, expected {expected_size}"
+                )
+            if received == 0:
+                raise RuntimeError("download produced an empty file")
+            os.replace(part, dst)
+            return
+        except Exception as exc:
+            last_exc = exc
+            try:
+                part.unlink()
+            except OSError:
+                pass
+    raise RuntimeError(f"failed to download {url.rsplit('/', 1)[-1]}: {last_exc}") from last_exc
 
 
 def _extract(archive: Path, dest: Path):
+    """Extracts ``archive`` into ``dest``; a corrupt archive is deleted and reported."""
     dest.mkdir(parents=True, exist_ok=True)
     name = archive.name.lower()
-    if name.endswith(".zip"):
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(dest)
-    else:
-        with tarfile.open(archive) as tf:
-            try:
-                tf.extractall(dest, filter="data")
-            except TypeError:  # Python < 3.11.4: no filter parameter
-                tf.extractall(dest)
+    try:
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(dest)
+        else:
+            with tarfile.open(archive) as tf:
+                try:
+                    tf.extractall(dest, filter="data")
+                except TypeError:  # Python < 3.11.4: no filter parameter
+                    tf.extractall(dest)
+    except Exception as exc:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"corrupt or truncated archive {archive.name}: {exc}") from exc
 
 
 def _mark_executable(path: Path):
@@ -597,6 +634,7 @@ def build_from_source(root: Path, progress: Progress, backend: str = "cpu") -> P
 def _extract_asset(
     name: str,
     assets: dict,
+    sizes: dict,
     asset_names: List[str],
     system: str,
     machine: str,
@@ -607,14 +645,14 @@ def _extract_asset(
     """Downloads + extracts one asset (and its cudart companion); returns the CLI."""
     dest = root / "bin" / tag
     archive = root / "dl" / name
-    _download(assets[name], archive, progress)
+    _download(assets[name], archive, progress, sizes.get(name))
     _extract(archive, dest)
 
     companion = find_companion_runtime(asset_names, system, machine, name)
     if companion:
         progress(f"downloading companion {companion}")
         rt_archive = root / "dl" / companion
-        _download(assets[companion], rt_archive, progress)
+        _download(assets[companion], rt_archive, progress, sizes.get(companion))
         _extract(rt_archive, dest)
 
     cli = _find_cli(dest)
@@ -649,7 +687,9 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
     except Exception as exc:
         raise RuntimeError(f"could not query audio.cpp releases: {exc}") from exc
 
-    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    release_assets = rel.get("assets", [])
+    assets = {a["name"]: a["browser_download_url"] for a in release_assets}
+    sizes = {a["name"]: a.get("size") for a in release_assets}
     asset_names = list(assets)
     machine = platform.machine()
     tag = rel.get("tag_name", "latest")
@@ -663,7 +703,11 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
             continue
         any_prebuilt = True
         tried.append(name)
-        cli = _extract_asset(name, assets, asset_names, system, machine, root, tag, progress)
+        try:
+            cli = _extract_asset(name, assets, sizes, asset_names, system, machine, root, tag, progress)
+        except RuntimeError as exc:
+            progress(f"failed to fetch {name}: {exc}; trying next backend")
+            continue
         if not cli:
             progress(f"{name} did not contain audiocpp_cli; trying next backend")
             continue
