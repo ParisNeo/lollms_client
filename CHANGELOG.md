@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-24 01:25]
+
+- Fix: Update minor version in `lollms_client/__init__.py` with version bump.
+
 ## [2026-12-24 01:22]
 
 - feat(tts): update audio_cpp runtime and binding logic
