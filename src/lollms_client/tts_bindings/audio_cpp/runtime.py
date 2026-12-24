@@ -45,53 +45,112 @@ def _system_key() -> str:
     return {"win32": "windows", "darwin": "darwin"}.get(sys.platform, "linux")
 
 
-def choose_asset(names: List[str], system: str, machine: str, accel: str) -> Optional[str]:
-    """Selects the best release archive for the host.
+# Archive name shape: ``audio-v<ver>-<kind>-<platform>-<arch>-<accel>[-variant]``
+# where <kind> is ``bin`` (executables), ``lib`` (shared libs only, NO CLI) or
+# ``cudart`` (CUDA runtime companion).
+_PROFILE_ORDER = ("balance", "portable", "fast")
 
-    audio.cpp publishes several CPU instruction profiles (``fast`` / ``balance``
-    / ``portable``) and one archive per accelerator. ``balance`` is preferred
-    when available because it runs on virtually every modern x64 CPU.
+
+def _is_bin_asset(name: str) -> bool:
+    return "-bin-" in name.lower()
+
+
+def _is_cudart_asset(name: str) -> bool:
+    return "-cudart-" in name.lower()
+
+
+def _cuda_tag(name: str) -> Optional[str]:
+    """Extracts the versioned ``cuda12.8`` tag from an archive name, if any.
+
+    Skips the unversioned ``cudart`` token so the CUDA runtime companion keeps
+    resolving to the same CUDA version as the CLI archive.
     """
+    low = name.lower()
+    start = 0
+    while True:
+        idx = low.find("cuda", start)
+        if idx == -1:
+            return None
+        end = idx + 4
+        while end < len(low) and (low[end].isdigit() or low[end] == "."):
+            end += 1
+        tag = low[idx:end].rstrip(".")  # "cuda12.8." -> "cuda12.8" at ".tar.gz"
+        if len(tag) > 4:
+            return tag
+        start = idx + 4
+
+
+def _host_match(name: str, system: str, machine: str) -> bool:
     sysk = {"windows": ("win",), "linux": ("linux", "ubuntu"), "darwin": ("darwin", "macos", "mac")}[system]
+    low = name.lower()
+    if not (low.endswith(".zip") or low.endswith(".tar.gz") or low.endswith(".tgz")):
+        return False
+    if not any(t in low for t in sysk):
+        return False
     arm = machine.lower() in ("arm64", "aarch64")
+    if ("arm64" in low or "aarch64" in low) != arm:
+        return False
+    return True
 
-    def ok(n: str) -> bool:
-        low = n.lower()
-        if not (low.endswith(".zip") or low.endswith(".tar.gz") or low.endswith(".tgz")):
-            return False
-        if not any(t in low for t in sysk):
-            return False
-        if system != "darwin" and (("arm64" in low or "aarch64" in low) != arm):
-            return False
-        # The Windows CUDA runtime archive is a companion DLL bundle, not a CLI
-        return "runtime" not in low
-        return True
 
-    candidates = [n for n in names if ok(n)]
+def _profile_rank(name: str) -> int:
+    low = name.lower()
+    for i, profile in enumerate(_PROFILE_ORDER):
+        if profile in low:
+            return i
+    return len(_PROFILE_ORDER)
+
+
+def choose_asset(names: List[str], system: str, machine: str, accel: str) -> Optional[str]:
+    """Selects the best release ``bin`` archive (the one shipping the CLI) for the host.
+
+    audio.cpp publishes executables under ``-bin-``, shared libraries under
+    ``-lib-`` (no CLI!) and CUDA runtime bundles under ``-cudart-``. Several CPU
+    instruction profiles exist (``balance`` / ``portable`` / ``fast``);
+    ``balance`` is preferred because it runs on virtually every modern x64 CPU.
+    Candidates are ordered by (profile rank, then publish order) so the choice
+    stays deterministic and never depends on archive-name length.
+    """
+    candidates = [n for n in names if _host_match(n, system, machine) and _is_bin_asset(n)]
     if not candidates:
         return None
 
     if accel == "cpu":
         pick = [n for n in candidates if not any(t in n.lower() for t in ACCEL_TOKENS if t != "cpu")]
-        # prefer balance, then portable, then fast
-        for profile in ("balance", "portable", "fast"):
-            hits = [n for n in pick if profile in n.lower()]
-            if hits:
-                return sorted(hits, key=len)[0]
-        return sorted(pick, key=len)[0] if pick else None
+    else:
+        pick = [n for n in candidates if accel in n.lower()]
 
-    hits = [n for n in candidates if accel in n.lower()]
-    if not hits and system == "darwin":
-        hits = candidates  # macOS ships a single Metal build
-    return sorted(hits, key=len)[0] if hits else None
+    if not pick and system == "darwin":
+        # macOS ships one build per architecture (arm64 = Metal, x64 = CPU).
+        # When the requested accelerator has no dedicated build, fall back to
+        # the same-architecture macOS archive instead of failing the install.
+        arm = machine.lower() in ("arm64", "aarch64")
+        pick = [
+            n
+            for n in names
+            if _is_bin_asset(n)
+            and any(t in n.lower() for t in ("darwin", "macos", "mac"))
+            and ("arm64" in n.lower() or "aarch64" in n.lower()) == arm
+        ]
 
-
-def find_companion_runtime(names: List[str], system: str) -> Optional[str]:
-    """Windows CUDA builds need the separate ``*-cuda-runtime`` archive."""
-    if system != "windows":
+    if not pick:
         return None
-    hits = [n for n in names if "cuda" in n.lower() and "runtime" in n.lower()]
-    return sorted(hits, key=len)[0] if hits else None
+    return sorted(pick, key=lambda n: (_profile_rank(n), names.index(n)))[0]
+
+
+def find_companion_runtime(names: List[str], system: str, machine: str, bin_asset: str) -> Optional[str]:
+    """CUDA builds need the matching ``-cudart-`` archive (CUDA shared libs) next to the CLI."""
+    tag = _cuda_tag(bin_asset)
+    if not tag:
+        return None
+    hits = [
+        n
+        for n in names
+        if _host_match(n, system, machine)
+        and _is_cudart_asset(n)
+        and _cuda_tag(n) == tag
+    ]
+    return hits[0] if hits else None
 
 
 def find_espeak() -> tuple[Optional[str], Optional[str]]:
@@ -368,7 +427,10 @@ def _extract(archive: Path, dest: Path):
             zf.extractall(dest)
     else:
         with tarfile.open(archive) as tf:
-            tf.extractall(dest)
+            try:
+                tf.extractall(dest, filter="data")
+            except TypeError:  # Python < 3.11.4: no filter parameter
+                tf.extractall(dest)
 
 
 def _mark_executable(path: Path):
@@ -422,7 +484,9 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
         raise RuntimeError(f"could not query audio.cpp releases: {exc}") from exc
 
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    name = choose_asset(list(assets), system, platform.machine(), accel)
+    asset_names = list(assets)
+    machine = platform.machine()
+    name = choose_asset(asset_names, system, machine, accel)
     if not name:
         progress(f"no prebuilt asset for {system}/{platform.machine()}/{accel}; trying a source build")
         try:
@@ -440,18 +504,28 @@ def install_runtime(root: Path, accel: str = "auto", progress: Progress = print)
     _download(assets[name], archive, progress)
     _extract(archive, dest)
 
-    # Windows CUDA needs the companion runtime (CUDA DLLs) in the same folder.
-    if system == "windows" and accel == "cuda":
-        companion = find_companion_runtime(list(assets), system)
-        if companion:
-            rt_archive = root / "dl" / companion
-            _download(assets[companion], rt_archive, progress)
-            _extract(rt_archive, dest)
+    # CUDA builds need the companion ``-cudart-`` archive (CUDA shared libs)
+    # extracted next to the CLI. Without it the binary cannot load libcudart.
+    companion = find_companion_runtime(asset_names, system, machine, name)
+    if companion:
+        progress(f"downloading companion {companion}")
+        rt_archive = root / "dl" / companion
+        _download(assets[companion], rt_archive, progress)
+        _extract(rt_archive, dest)
 
     cli = _find_cli(dest) or _find_any_binary(dest)
     if not cli:
         raise RuntimeError(f"no audiocpp_cli binary found inside {name}")
     _mark_executable(cli)
+    # Shared libraries are also resolved via LD_LIBRARY_PATH (Linux) so ensure
+    # the executable bit on any sibling .so/.dylib extracted from the bundle.
+    if sys.platform != "win32":
+        for path in dest.rglob("*"):
+            if not path.is_file():
+                continue
+            name_low = path.name.lower()
+            if name_low.endswith((".so", ".dylib")) or ".so." in name_low:
+                _mark_executable(path)
     (root / "current.json").write_text(json.dumps({"audiocpp_cli": str(cli), "accel": accel}), encoding="utf-8")
     progress(f"audio.cpp CLI ready: {cli}")
     return cli
