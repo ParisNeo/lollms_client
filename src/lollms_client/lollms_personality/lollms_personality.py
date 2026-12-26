@@ -1586,6 +1586,21 @@ _MODALITY_TOGGLE_FLAGS = {
     "connection": "enable_connection",
 }
 
+# Documented legacy aliases the WebUI (and long-standing callers) still send.
+# A modality is ON when ANY of its names is truthy; it is OFF only when one of
+# them is explicitly falsy. Without this mapping the webui's documented flags
+# (`enable_synthesize_speech`, `enable_generate_music`, …) were read as "no
+# toggle", which silently denied every modality except TTI (the one that
+# defaulted True) — the reported "I don't have a speech-to-text tool".
+_MODALITY_TOGGLE_ALIASES = {
+    "tti": ("enable_image_generation", "enable_image_editing"),
+    "tts": ("enable_tts", "enable_synthesize_speech"),
+    "stt": ("enable_stt",),
+    "ttm": ("enable_ttm", "enable_generate_music", "enable_edit_music"),
+    "ttv": ("enable_ttv", "enable_generate_video", "enable_edit_video"),
+    "connection": ("enable_connection",),
+}
+
 
 def _modality_profile_has_default(registry: Any) -> bool:
     """True when at least one model profile in ``registry`` is flagged default.
@@ -1661,10 +1676,23 @@ def resolve_modality_toggles(kwargs: Any) -> Dict[str, bool]:
     resolver modality-agnostic.
     """
     source = kwargs if isinstance(kwargs, dict) else {}
-    return {
-        modality: bool(source.get(flag, modality == "tti"))
-        for modality, flag in _MODALITY_TOGGLE_FLAGS.items()
-    }
+    toggles: Dict[str, bool] = {}
+    for modality, flag in _MODALITY_TOGGLE_FLAGS.items():
+        names = _MODALITY_TOGGLE_ALIASES.get(modality, (flag,))
+        # Explicit value wins — the first name present in the bag decides.
+        decided = None
+        for name in names:
+            if name in source and source[name] is not None:
+                decided = bool(source[name])
+                break
+        if decided is None:
+            # No flag supplied (the webui only knows the legacy media names,
+            # and knows no STT switch at all): default ON. The admission gate
+            # still requires a configured binding + a profile, so an
+            # unconfigured modality can never be admitted by this default.
+            decided = True
+        toggles[modality] = decided
+    return toggles
 
 
 class BindingToolsBuilder:
@@ -2074,12 +2102,18 @@ class BindingToolsBuilder:
 
     @staticmethod
     def _make_stt_tool(stt_binding, workspace_path: Optional[Path]) -> Dict[str, Any]:
-        def tool_speech_to_text(audio_file_name: str) -> dict:
+        def tool_speech_to_text(
+            audio_file_name: str,
+            timestamps: bool = False,
+            diarize: bool = False,
+        ) -> dict:
             """
             Transcribe speech from an audio file to text using the STT binding.
 
             Args:
                 audio_file_name (str): Filename of the audio file in the workspace.
+                timestamps (bool, optional): Prefix each line with its [HH:MM:SS] offset.
+                diarize (bool, optional): Group turns into <Speaker N> blocks.
             """
             try:
                 audio_path = Path(audio_file_name)
@@ -2088,8 +2122,37 @@ class BindingToolsBuilder:
                 if not audio_path.exists():
                     return {"success": False, "error": f"Audio file '{audio_file_name}' not found."}
 
-                audio_bytes = audio_path.read_bytes()
-                transcript = stt_binding.transcribe(audio=audio_bytes)
+                binding = stt_binding
+                # The binding mounts lazily on some hosts — never assume it is live.
+                if binding is None:
+                    return {"success": False, "error": "No STT binding mounted."}
+
+                transcript = ""
+                # Canonical STT API: transcribe_audio (real bindings never expose
+                # the historical transcribe(audio=...) shape this used to probe).
+                if diarize and callable(getattr(binding, "transcribe_audio_with_diarization", None)):
+                    segments = binding.transcribe_audio_with_diarization(str(audio_path))
+                    if not isinstance(segments, list):
+                        segments = []
+                    from lollms_client.lollms_stt_binding import compose_transcript
+                    transcript = compose_transcript(
+                        segments, timestamp=timestamps, granularity="seconds", diarize=True)
+                else:
+                    for method_name in ("transcribe_audio", "speech_to_text", "transcribe"):
+                        method = getattr(binding, method_name, None)
+                        if callable(method):
+                            try:
+                                transcript = method(
+                                    str(audio_path),
+                                    timestamp=timestamps,
+                                    time_granularity="seconds",
+                                )
+                            except TypeError:
+                                transcript = method(audio=audio_path.read_bytes())
+                            break
+                transcript = str(transcript or "").strip()
+                if not transcript:
+                    return {"success": False, "error": "Transcription produced no text."}
                 return {
                     "success": True,
                     "output": f"Transcription: {transcript}",
@@ -2100,9 +2163,14 @@ class BindingToolsBuilder:
 
         return {
             "name": "tool_speech_to_text",
-            "description": "Transcribe speech from an audio file in the workspace to text using the STT binding.",
+            "description": (
+                "Transcribe speech from an audio file in the workspace to text using the "
+                "STT binding. Optional timestamps ([HH:MM:SS]) and speaker diarization."
+            ),
             "parameters": [
                 {"name": "audio_file_name", "type": "str", "description": "Filename of the audio file in the workspace."},
+                {"name": "timestamps", "type": "bool", "description": "Prefix each line with its [HH:MM:SS] offset.", "optional": True},
+                {"name": "diarize", "type": "bool", "description": "Group turns by speaker into <Speaker N> blocks.", "optional": True},
             ],
             "callable": tool_speech_to_text,
         }

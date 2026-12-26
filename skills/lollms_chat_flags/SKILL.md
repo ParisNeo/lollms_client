@@ -19,6 +19,16 @@ modifiable: true
 Source of truth: `docs/flags/README.md` and `docs/CHAT_BOOLEAN_FLAGS.md`,
 reconciled against `ChatMixin.chat()`.
 
+> **⚠️ Kwarg-only flags**: a handful of documented flags are NOT declared
+> parameters of `chat()` — they are absorbed by `**kwargs` and forwarded to the
+> binding/downstream resolver: `stream`, `clean_reasoning_at_save`,
+> `list_available_models`, the media video/music/speech toggles
+> (`enable_generate_video`, `enable_edit_video`, `enable_generate_music`,
+> `enable_edit_music`, `enable_synthesize_speech`), and the RSI flags
+> (`enable_toolsmith`, `enable_skillmaker`). They still work when passed as
+> keyword arguments. `ChatMixin.chat()`'s declared signature is the single source
+> of truth.
+
 ---
 
 ## 1. Mental model
@@ -53,6 +63,7 @@ result = discussion.chat(
 | `dynamic_effort` | `False` | adapt `reasoning_effort` per round |
 | `verbose` | `False` | per-round telemetry (independent of `debug`) |
 | `list_available_models` | `False` | expose the model catalogue |
+| `remove_thinking_blocks` | `True` | strip `<think>` blocks from the saved message |
 
 `max_nb_rounds` (default `20`) is the agentic budget; `<= 0` or `inf` means
 unbounded until `<done/>`.
@@ -116,6 +127,7 @@ the discussion's own manager if one exists.
 |---|---|---|
 | `prehydrate_rag` | `True` | pull RAG context before generating |
 | `web_search` / `internet_search` | `False` | run a web search pre-hydration |
+| `compact_workspace_tree` | `False` | suppress inline tree; expose `tool_show_workspace_tree` |
 
 ---
 

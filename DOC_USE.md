@@ -250,6 +250,27 @@ else: print("TTS binding not configured.")
 ```
 Refer to specific binding documentation or its `__init__.py` test block for details.
 
+**Speech-to-Text (STT) Example:**
+```python
+# Transcribe a WAV/MP3 file with the configured STT binding.
+client.ensure_stt()
+text = client.transcribe_audio("meeting.wav")                # plain text
+diarized = client.transcribe_audio_with_diarization(         # speaker turns
+    "meeting.wav", participants=["Alice", "Bob"],
+)
+
+# From inside a discussion: writes the transcript + registers an artefact
+res = discussion.transcribe_audio("meeting.wav", diarize=True, timestamps=True)
+print(res["transcript"], res["artefact"])
+
+# Diagnostic CLI (no model needed)
+# python -m lollms_client.stt_test meeting.wav --format md --timestamps --diarize
+```
+
+STT tool admission (`tool_speech_to_text`), lazy mounting and failure
+diagnostics are covered in [`docs/STT_IN_DISCUSSION.md`](docs/STT_IN_DISCUSSION.md);
+the binding contract lives in [`docs/STT_BINDINGS.md`](docs/STT_BINDINGS.md).
+
 ## 4. Advanced Operations (Built-in)
 
 `LollmsClient` provides several built-in methods for more complex tasks, previously part of `TasksLibrary`.

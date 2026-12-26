@@ -64,12 +64,12 @@ the table below.
 
 | Flag | Default | Category | Gate / Note |
 |---|---|---|---|
-| `stream` | `False` | Core loop | streaming callback mode |
-| `list_available_models` | `False` | Core loop | model picker tool |
+| `stream` † | `False` | Core loop | streaming callback mode |
+| `list_available_models` † | `False` | Core loop | model picker tool |
 | `enforce_end_tag` | `False` | Core loop | strict `<done/>` protocol |
 | `dynamic_effort` | `False` | Core loop | `<effort>` interception |
-| `clean_reasoning_at_save` | `True` | Core loop | scrub `midt
-` before saving |
+| `clean_reasoning_at_save` † | `True` | Core loop | scrub `midthink` before saving |
+| `remove_thinking_blocks` | `True` | Core loop | strip the think-tag blocks from the saved message |
 | `enable_artefacts` | `True` | Artifacts | **master switch** |
 | `auto_activate_artefacts` | `True` | Artifacts | active-context loading |
 | `enable_notes` | `True` | Artifacts | `<note>` tag |
@@ -78,7 +78,7 @@ the table below.
 | `enable_forms` | `False` | Artifacts | `<lollms_form>` interactivity |
 | `enable_books` | `False` | Artifacts | keyword-gated instructions |
 | `enable_image_generation` | `True` | Artifacts | TTI capability-gated |
-| `enable_image_editing` | `True` | Artifacts | TTI capability-gated |
+| `enable_image_editing` | `None` | Artifacts | TTI capability-gated; `None` follows `enable_image_generation` |
 | `forward_artefact_chunks` | `False` | Artifacts | UI streaming events |
 | `enable_in_message_status` | `False` | Artifacts | UI progress lines |
 | `enable_memory` | `False` | Memory | **master switch** |
@@ -101,11 +101,11 @@ the table below.
 | `enable_outlook` | `False` | Tools | mounts Outlook tools (.eml/.ics/.vcf compose+read); **auto-admitted on `.eml`/`.ics`/`.vcf` presence** |
 | `enable_toolset_editing` | `False` | Tools | mounts `toolset_staging`; needs LCP binding |
 | `enable_skill_editing` | `False` | Tools | mounts `skill_editor`; needs LCP binding |
-| `enable_generate_video` | `False` | Media | **TTV**-gated `<generate_video>` |
-| `enable_edit_video` | `False` | Media | **TTV**-gated `<edit_video>` |
-| `enable_generate_music` | `False` | Media | **TTM**-gated `<generate_music>` |
-| `enable_edit_music` | `False` | Media | **TTM**-gated `<edit_music>` |
-| `enable_synthesize_speech` | `False` | Media | **TTS**-gated `<generate_speech>` |
+| `enable_generate_video` † | `False` | Media | **TTV**-gated `<generate_video>` |
+| `enable_edit_video` † | `False` | Media | **TTV**-gated `<edit_video>` |
+| `enable_generate_music` † | `False` | Media | **TTM**-gated `<generate_music>` |
+| `enable_edit_music` † | `False` | Media | **TTM**-gated `<edit_music>` |
+| `enable_synthesize_speech` † | `False` | Media | **TTS**-gated `<generate_speech>` |
 | `suppress_images` | `False` | Tools | negative polarity |
 | `orchestrator_mode` | `False` | Personas | AgenticRunner route |
 | `orchestrator_persona` | `False` | Personas | delegation-only persona |
@@ -118,9 +118,18 @@ the table below.
 > `event_mode`, `think`, `reasoning_effort`, `reasoning_summary`, `confirm_handler`,
 > `allow_computer_use` — an `Optional[bool]` capability override — `toolset_editing_paths`,
 > `skill_editing_paths`, `builtin_tools_activation_list`, `fast_artefact_replicas`)
-> are out of scope here. Kwarg-only RSI flags `enable_toolsmith` / `enable_skillmaker`
-> are documented in their own section below. `auto_approve_python` is **removed**
+> are out of scope here. `auto_approve_python` is **removed**
 > (see "Python execution authorizations" below).
+>
+> **† Kwarg-only (absorbed by `**kwargs`).** Rows marked `†` are documented flags
+> that are **not declared parameters** of `ChatMixin.chat()` — they are forwarded
+> through `**kwargs` to the binding / downstream resolver (`stream`,
+> `clean_reasoning_at_save`, `list_available_models`, `enable_generate_video`,
+> `enable_edit_video`, `enable_generate_music`, `enable_edit_music`,
+> `enable_synthesize_speech`, and the RSI flags `enable_toolsmith` /
+> `enable_skillmaker`). They still work when passed as keyword arguments, but they
+> do not appear in the function signature. The declared signature is the single
+> source of truth: `src/lollms_client/lollms_discussion/_mixin_chat.py`.
 
 ---
 
@@ -190,6 +199,21 @@ response may finish the turn.
 ---
 
 ## Artifacts (Workspace Files)
+
+### `remove_thinking_blocks: bool = True`
+
+**What it does**: Strips reasoning blocks (the think-tag family) from the final
+saved `ai_message.content` (applied post-turn via
+`lollmsClient.remove_thinking_blocks`).
+
+**What to expect**:
+- `True` (default): the persisted assistant message contains only the
+  conversational answer; reasoning traces are removed at save time.
+- `False`: raw reasoning markup is kept in the saved content. Useful when a host
+  UI wants to render the thoughts itself, or for debugging a reasoning model.
+
+> Distinct from `clean_reasoning_at_save` (kwarg-only, `True`), which strips the
+> broader set of reasoning tag styles (`midthink` / `<|thinking|>` / etc.).
 
 ### `enable_artefacts: bool = True` — MASTER SWITCH
 
@@ -317,7 +341,12 @@ message mentions "book", "tome", "novel", "chapitre". Requires
 `enable_artefacts=True`. The model then writes chapters as regular document
 artifacts (recovered like any artifact).
 
-### `enable_pptx_builder: bool = False`
+### `enable_pptx_builder: bool = False` — kwarg-only / legacy
+
+> **Note**: `enable_pptx_builder` is NOT a declared parameter of `chat()`; it is
+> mentioned in the docstring but absorbed by `**kwargs`. It is superseded by
+> `enable_powerpoint` (below) and the `powerpoint_tools` LCP library. Prefer
+> `enable_powerpoint=True`.
 
 **What it does**: Injects presentation-building instructions (keyword-gated:
 "presentation", "slide", "slideshow", "deck", "diaporama") AND mounts the

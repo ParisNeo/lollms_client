@@ -10,16 +10,72 @@ from typing import Any, Dict, Optional
 
 
 def _resolve_stt(env: Optional[Any] = None, client: Optional[Any] = None) -> Optional[Any]:
+    """Return the live STT binding, lazy-mounting it when possible."""
     if env is not None and getattr(env, "stt", None) is not None:
         return env.stt
     if client is not None:
+        getter = getattr(client, "get_modality_binding", None)
+        if callable(getter):
+            try:
+                binding = getter("stt")
+                if binding is not None:
+                    return binding
+            except Exception:
+                pass
+        ensure = getattr(client, "ensure_stt", None)
+        if callable(ensure):
+            try:
+                ensure()
+            except Exception:
+                pass
         return getattr(client, "stt", None)
     return None
+
+
+def _transcribe(stt: Any, audio_path: str, *, diarize: bool = False,
+                timestamp: bool = False, granularity: str = "seconds",
+                language: str = "", participants: Optional[list] = None) -> str:
+    """Call the STT binding's canonical API (``transcribe_audio``).
+
+    Real bindings (whisper, audio_cpp, …) expose ``transcribe_audio`` and
+    ``transcribe_audio_with_diarization`` — NOT ``transcribe``/``speech_to_text``
+    (the historical names this tool used to probe, which always failed).
+    """
+    from pathlib import Path as _Path
+
+    if diarize and callable(getattr(stt, "transcribe_audio_with_diarization", None)):
+        segments = stt.transcribe_audio_with_diarization(
+            audio_path,
+            participants=participants,
+            **({"language": language} if language else {}),
+        )
+        if not isinstance(segments, list):
+            segments = []
+        from lollms_client.lollms_stt_binding import compose_transcript
+        return compose_transcript(
+            segments, timestamp=timestamp, granularity=granularity, diarize=True)
+
+    call_kwargs = {"timestamp": timestamp, "time_granularity": granularity}
+    if language:
+        call_kwargs["language"] = language
+    for method_name in ("transcribe_audio", "speech_to_text", "transcribe"):
+        method = getattr(stt, method_name, None)
+        if callable(method):
+            try:
+                result = method(audio_path, **call_kwargs)
+            except TypeError:
+                # Legacy signature (audio=bytes instead of a path).
+                result = method(audio=_Path(audio_path).read_bytes())
+            return str(result or "")
+    raise RuntimeError("STT binding exposes no transcribe_audio/speech_to_text method.")
 
 
 def tool_speech_to_text(
     audio_path: str,
     language: str = "",
+    timestamps: bool = False,
+    diarize: bool = False,
+    participants: str = "",
     env: Any = None,
     lollms_client_instance: Any = None,
 ) -> Dict[str, Any]:
@@ -28,6 +84,9 @@ def tool_speech_to_text(
     Args:
         audio_path: Path to the audio file.
         language: Optional ISO language code hint.
+        timestamps: Prefix each line with its ``[HH:MM:SS]`` offset.
+        diarize: Group turns by speaker into ``<Speaker N>`` blocks.
+        participants: Comma-separated speaker names in order of appearance.
     Returns:
         dict with keys: success, output (transcript), error (when success is False).
     """
@@ -38,17 +97,15 @@ def tool_speech_to_text(
     if not src.is_file():
         return {"success": False, "error": f"Audio file not found: {audio_path}"}
     try:
-        kwargs = {"audio_path": str(src)}
-        if language:
-            kwargs["language"] = language
-        if hasattr(stt, "transcribe"):
-            result = stt.transcribe(**kwargs)
-        elif hasattr(stt, "speech_to_text"):
-            result = stt.speech_to_text(**kwargs)
-        else:
-            return {"success": False, "error": "STT binding has no transcribe/speech_to_text method."}
-        text = getattr(result, "text", None) or str(result)
-        return {"success": True, "output": text}
+        names = [p.strip() for p in participants.split(",") if p.strip()] if participants else None
+        text = _transcribe(
+            stt, str(src),
+            diarize=diarize, timestamp=timestamps, language=language,
+            participants=names,
+        )
+        if not text.strip():
+            return {"success": False, "error": "Transcription produced no text."}
+        return {"success": True, "output": text, "transcript": text}
     except Exception as exc:
         return {"success": False, "error": f"STT failed: {exc}"}
 

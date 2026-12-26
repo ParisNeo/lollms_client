@@ -25,7 +25,7 @@ A modality tool is admitted **only** when **all three** conditions hold:
 
 | # | Condition | How it is evaluated |
 |---|---|---|
-| 1 | **Toggle is on** | The capability flag for that modality (see the table below). On the discussion tier these are legacy kwargs absorbed by `chat(..., **kwargs)`. |
+| 1 | **Toggle is on** | The capability flag for that modality (see the table below). On the discussion tier these are legacy kwargs absorbed by `chat(..., **kwargs)`. **An unspecified flag defaults ON** — see "Toggle defaulting and legacy aliases" below. |
 | 2 | **Binding is configured** | `client.<modality>` is not `None` **OR** a declarative profile exists in `client.<modality>_model_profiles_registry` (profiles are lazily instantiated, so a default profile alone counts as configured). |
 | 3 | **A usable model profile exists** | When a profile registry is declared it must hold **at least one profile** — the core prefers the `is_default` one and falls back to the first (`LollmsClient.ensure_<modality>()`). An unset DEFAULT slot therefore does **not** disable an ACTIVE binding. When no registry is declared at all, the live binding object **is** the default. |
 
@@ -40,6 +40,26 @@ is_binding_tool_admitted(client, "tts", toggle=True)
 # True  → binding configured + default profile + toggle on
 # False → at least one of the three conditions is missing
 ```
+
+### Toggle defaulting and legacy aliases
+
+`resolve_modality_toggles(kwargs)` is what turns the `chat()` kwargs bag into
+the six boolean toggles. Two rules keep a *configured* binding discoverable:
+
+1. **Unspecified defaults ON.** A modality the caller never mentioned gets
+   `True`; only an explicit falsy value denies it. The gate still requires a
+   configured binding **and** a profile, so an unconfigured modality can never
+   be admitted by that default.
+2. **Documented legacy names are honoured.** `enable_synthesize_speech` maps to
+   TTS, `enable_generate_music`/`enable_edit_music` to TTM,
+   `enable_generate_video`/`enable_edit_video` to TTV (`_MODALITY_TOGGLE_ALIASES`).
+   The frontend sends these names — and has no STT switch at all.
+
+Without both rules a caller that passed no modality flag got
+`{'tti': True, everything else: False}`: the only modality admitted was TTI
+(the one that defaulted True), and the model reported *"I don't have a
+speech-to-text (ASR) tool in this session"* while a perfectly configured STT
+binding sat behind the closed gate.
 
 ### Why a *usable* profile matters
 
@@ -83,6 +103,11 @@ Notes:
 - **TTM exposes two tools** (music + song) under one toggle — the TTM binding
   covers both.
 - **TTS / STT / TTV / connection expose one tool each.**
+- **STT exposes `tool_speech_to_text`**, which accepts `timestamps` and
+  `diarize` and calls the binding's canonical `transcribe_audio` (not the
+  historical `transcribe(audio=…)`). The discussion tier also has a direct
+  `discussion.transcribe_audio(...)` API that writes and registers the
+  transcript as an artefact — see [`STT_IN_DISCUSSION.md`](STT_IN_DISCUSSION.md).
 - **Connection is fail-closed behind its own toggle.** Sending a message to an
   external channel is a side effect, so `tool_send_connection` additionally
   requires the explicit `enable_connection` flag (unlike TTS/STT/TTV, where the
@@ -142,6 +167,29 @@ tools = BindingToolsBuilder.build_tools(
 )
 # tools["tool_text_to_speech"], tools["tool_generate_image"]
 ```
+
+The builder lazy-mounts a modality's binding before handing it to the tool
+factory: an ACTIVE profile with an unset DEFAULT leaves `client.<modality>`
+at `None`, and a `None` binding would otherwise produce a dead tool.
+
+### STT — the two surfaces in practice
+
+```python
+# Discussion API — transcription is a first-class result, not just a tool call
+res = discussion.transcribe_audio("meeting.wav", diarize=True, timestamps=True)
+# res["transcript"]  → "<Alice> [00:00:00] Hello everyone. …"
+# res["artefact"]    → "meeting.md" (written to the workspace, TREE_UNLOCKABLE)
+
+# Discussion tool — the model calls it during chat()
+discussion.chat(
+    "Transcribe meeting.wav and summarise the action items.",
+    enable_stt=True,
+)
+# Admits: tool_speech_to_text from the stt_tools library.
+```
+
+Full detail (canonical call, lazy mounting, failure diagnostics, CLI parity):
+[`STT_IN_DISCUSSION.md`](STT_IN_DISCUSSION.md).
 
 ## 4. Failure diagnostics
 
@@ -206,3 +254,5 @@ a *tag* name — see [`TOOLCALLING_FORMAT.md`](TOOLCALLING_FORMAT.md).
 | `test/test_image_tool_visibility.py` | the image flag / doctrine contract |
 | `test/test_speech_tag_alias.py` | the `<generate_speech>` alias + lazy-mount contracts |
 | `test/test_media_dispatch_streaming_harness.py` | the media tag dispatch harness |
+| `lollms_discussion/_mixin_core.py` | `LollmsDiscussion.transcribe_audio` — discussion-level STT + artefact registration |
+| `test/test_stt_discussion_and_personality.py` | the STT two-tier contract (canonical call, diarization, artefact, lazy mount) |

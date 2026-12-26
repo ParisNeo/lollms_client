@@ -558,6 +558,28 @@ the whole library.
 
 ---
 
+## Using STT from a Discussion or a Personality
+
+The binding-level API above is reached from the model-facing surfaces through
+two tool builders and one direct discussion method:
+
+```python
+# Discussion — transcription + artefact, optional diarization/timestamps
+res = discussion.transcribe_audio("meeting.wav", diarize=True, timestamps=True)
+
+# Tool (discussion LCP library `stt_tools` and the personality builder)
+result = tool_speech_to_text("meeting.wav", timestamps=True, diarize=True)
+```
+
+Both call `transcribe_audio` / `transcribe_audio_with_diarization` and format
+through `compose_transcript` — never `transcribe(audio=…)`, which no binding
+implements. They lazy-mount the binding via `get_modality_binding("stt")` /
+`ensure_stt()`, so an ACTIVE profile with an unset DEFAULT still works.
+
+Full integration reference: [`STT_IN_DISCUSSION.md`](STT_IN_DISCUSSION.md).
+
+---
+
 ## Restaurant-Bill API Summary
 
 ```python

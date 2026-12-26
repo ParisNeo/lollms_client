@@ -41,12 +41,17 @@ against `_mixin_chat.py`'s signature).
 ### Core Loop
 | Flag | Default | Page |
 |---|---|---|
-| `stream` | `False` | [stream.md](stream.md) |
-| `list_available_models` | `False` | [list_available_models.md](list_available_models.md) |
+| `stream` † | `False` | [stream.md](stream.md) |
+| `list_available_models` † | `False` | [list_available_models.md](list_available_models.md) |
 | `enforce_end_tag` | `False` | [enforce_end_tag.md](enforce_end_tag.md) |
 | `dynamic_effort` | `False` | [dynamic_effort.md](dynamic_effort.md) |
-| `clean_reasoning_at_save` | `True` | [clean_reasoning_at_save.md](clean_reasoning_at_save.md) |
+| `clean_reasoning_at_save` † | `True` | [clean_reasoning_at_save.md](clean_reasoning_at_save.md) |
+| `remove_thinking_blocks` | `True` | (in master table — strips `<think>` on save) |
 | `verbose` | `False` | (in master table) |
+
+> **† kwarg-only**: declared flags forwarded via `**kwargs`, not present in the
+> `chat()` signature (`stream`, `list_available_models`, `clean_reasoning_at_save`).
+> See the master table's footnote in `../CHAT_BOOLEAN_FLAGS.md`.
 
 ### Artifacts (Workspace Files)
 | Flag | Default | Parent | Page |
@@ -74,7 +79,7 @@ lists which toggle corresponds to which modality tool.
 | Flag | Default | Parent | Gate | Page |
 |---|---|---|---|---|
 | `enable_image_generation` | `True` | `enable_artefacts` | **TTI** | [enable_image_generation.md](enable_image_generation.md) |
-| `enable_image_editing` | `False` | `enable_artefacts` | **TTI** | [enable_image_editing.md](enable_image_editing.md) |
+| `enable_image_editing` | `None` (follows `enable_image_generation`) | `enable_artefacts` | **TTI** | [enable_image_editing.md](enable_image_editing.md) |
 | `enable_generate_video` | `False` | — | **TTV** | [enable_media_generation.md](enable_media_generation.md) |
 | `enable_edit_video` | `False` | — | **TTV** | [enable_media_generation.md](enable_media_generation.md) |
 | `enable_generate_music` | `False` | — | **TTM** | [enable_media_generation.md](enable_media_generation.md) |
@@ -104,6 +109,7 @@ lists which toggle corresponds to which modality tool.
 | Flag | Default | Security | Page |
 |---|---|---|---|
 | `enable_data_tools` | `True` | contextual scan | [enable_data_tools.md](enable_data_tools.md) |
+| `compact_workspace_tree` | `False` | inline tree → on-demand `tool_show_workspace_tree` | [enable_data_tools.md](enable_data_tools.md) *(see master)* |
 | `enable_code_execution` | `False` | **code execution** | [enable_code_execution.md](enable_code_execution.md) |
 | ~~`auto_approve_python`~~ | — | **removed** → use `python_family_permissions` / `python_autonomy_level` | [migration](auto_approve_python.md) |
 | `allow_dynamic_tools` | `False` | **code execution** | [allow_dynamic_tools.md](allow_dynamic_tools.md) |

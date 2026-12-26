@@ -1007,6 +1007,150 @@ class CoreMixin:
         if commit:
             self.commit()
 
+    # -------------------------------------------------------- speech-to-text
+
+    def transcribe_audio(
+        self,
+        audio_path: Union[str, Path],
+        *,
+        diarize: bool = False,
+        timestamps: bool = False,
+        granularity: str = "seconds",
+        participants: Optional[list] = None,
+        model: Optional[str] = None,
+        profile: Optional[str] = None,
+        save_transcript: bool = True,
+        transcript_format: str = "md",
+        commit: bool = True,
+    ) -> Dict[str, Any]:
+        """Transcribe an audio file with the configured STT binding.
+
+        Discussion-level mirror of ``python -m lollms_client.stt_test``: it
+        lazy-mounts the STT binding, transcribes (optionally diarized and/or
+        timestamped) and — when ``save_transcript`` is set — writes the
+        transcript into the workspace and registers it as an artefact.
+
+        Args:
+            audio_path: Audio file to transcribe (absolute, or relative to the
+                discussion workspace).
+            diarize: Group turns by speaker (``<Speaker N>`` blocks).
+            timestamps: Prefix each line with its ``[HH:MM:SS]`` offset.
+            granularity: ``"seconds"`` or ``"milliseconds"``.
+            participants: Optional speaker names in order of appearance.
+            model: Optional STT model name to force.
+            profile: Optional STT profile alias to mount.
+            save_transcript: Write the transcript into the workspace + artefact.
+            transcript_format: ``"md"`` or ``"txt"`` (extension + md header).
+            commit: Persist the discussion after registering the artefact.
+
+        Returns:
+            ``{"success", "transcript", "artefact", "error"}``.
+        """
+        source = Path(audio_path)
+        if not source.is_absolute():
+            source = Path(self.get_workspace_path()) / source
+        if not source.is_file():
+            return {"success": False, "transcript": "", "artefact": None,
+                    "error": f"Audio file not found: {source}"}
+
+        client = getattr(self, "lollmsClient", None)
+        if client is None:
+            return {"success": False, "transcript": "", "artefact": None,
+                    "error": "No LollmsClient attached to this discussion."}
+
+        # Lazy-mount the STT binding (mirrors the media handlers' ensure_*).
+        stt = None
+        getter = getattr(client, "get_modality_binding", None)
+        if callable(getter):
+            try:
+                stt = getter("stt", profile)
+            except Exception:
+                stt = None
+        if stt is None:
+            ensure = getattr(client, "ensure_stt", None)
+            if callable(ensure):
+                try:
+                    ensure(profile) if profile else ensure()
+                except TypeError:
+                    ensure()
+                except Exception:
+                    trace_exception(Exception("ensure_stt failed"))
+            stt = getattr(client, "stt", None)
+
+        if stt is None or not (
+            callable(getattr(stt, "transcribe_audio", None))
+            or callable(getattr(stt, "transcribe_audio_with_diarization", None))
+        ):
+            errors = getattr(client, "_binding_init_errors", None) or {}
+            reason = errors.get("stt") if isinstance(errors, dict) else None
+            if not reason:
+                registry = getattr(client, "stt_model_profiles_registry", None)
+                reason = (
+                    "an STT profile is registered but its binding could not be mounted."
+                    if registry else "no STT binding or profile is configured."
+                )
+            return {"success": False, "transcript": "", "artefact": None,
+                    "error": f"STT unavailable — {reason}"}
+
+        try:
+            if diarize and callable(getattr(stt, "transcribe_audio_with_diarization", None)):
+                segments = stt.transcribe_audio_with_diarization(
+                    str(source), participants=participants, model=model)
+                if not isinstance(segments, list):
+                    segments = []
+                from lollms_client.lollms_stt_binding import compose_transcript
+                transcript = compose_transcript(
+                    segments, timestamp=timestamps, granularity=granularity, diarize=True)
+            else:
+                transcript = stt.transcribe_audio(
+                    str(source), model=model, timestamp=timestamps,
+                    time_granularity=granularity)
+                transcript = (transcript or "").strip()
+        except Exception as exc:
+            trace_exception(exc)
+            return {"success": False, "transcript": "", "artefact": None,
+                    "error": f"Transcription failed: {exc}"}
+
+        if not transcript:
+            return {"success": False, "transcript": "", "artefact": None,
+                    "error": "Transcription produced no text."}
+
+        artefact_title = None
+        if save_transcript:
+            fmt = "txt" if str(transcript_format).lower().lstrip(".") == "txt" else "md"
+            out_path = source.with_suffix(f".{fmt}")
+            payload = (
+                f"# Transcript — {source.name}\n\n{transcript}\n"
+                if fmt == "md" else transcript + "\n"
+            )
+            try:
+                out_path.write_text(payload, encoding="utf-8")
+                from lollms_client.lollms_artefact import ArtefactVisibility
+                artefact_title = out_path.name
+                try:
+                    rel = str(out_path.relative_to(Path(self.get_workspace_path())))
+                except Exception:
+                    rel = str(out_path)
+                self.artefacts.add(
+                    title=artefact_title,
+                    physical_path=rel,
+                    artefact_type="document",
+                    content=payload,
+                    logical_content=payload,
+                    active=False,
+                    visibility=ArtefactVisibility.TREE_UNLOCKABLE,
+                    commit_message="Transcript created by transcribe_audio",
+                )
+                self.touch()
+                if commit:
+                    self.commit()
+            except Exception as exc:
+                trace_exception(exc)
+                ASCIIColors.warning(f"[discussion] Could not register transcript artefact: {exc}")
+
+        return {"success": True, "transcript": transcript,
+                "artefact": artefact_title, "error": None}
+
     # -------------------------------------------------------- property
 
     @property

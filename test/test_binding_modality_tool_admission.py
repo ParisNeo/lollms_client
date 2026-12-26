@@ -93,8 +93,35 @@ class TestAdmissionGate(unittest.TestCase):
         toggles = resolve_modality_toggles({"enable_tts": True, "enable_stt": True})
         self.assertTrue(toggles["tts"])
         self.assertTrue(toggles["stt"])
-        self.assertFalse(toggles["ttv"])
         self.assertTrue(toggles["tti"])  # image generation defaults on
+
+    def test_unspecified_modality_defaults_on(self):
+        """An absent flag must not hide a configured binding.
+
+        The webui passes the documented legacy media names and has no STT
+        switch at all; denying on "no flag" silently removed every modality
+        except TTI (the only one that defaulted True). The admission gate still
+        requires a configured binding + profile, so an unconfigured modality
+        is never admitted by this default.
+        """
+        toggles = resolve_modality_toggles({})
+        for modality in ("tti", "tts", "stt", "ttm", "ttv", "connection"):
+            self.assertTrue(toggles[modality], modality)
+
+    def test_explicit_false_still_denies(self):
+        toggles = resolve_modality_toggles({"enable_stt": False})
+        self.assertFalse(toggles["stt"])
+        self.assertTrue(toggles["tts"])
+
+    def test_documented_legacy_alias_names_are_honoured(self):
+        toggles = resolve_modality_toggles({
+            "enable_synthesize_speech": False,
+            "enable_generate_music": True,
+            "enable_generate_video": False,
+        })
+        self.assertFalse(toggles["tts"])
+        self.assertTrue(toggles["ttm"])
+        self.assertFalse(toggles["ttv"])
 
 
 class TestBuilderHonoursGate(unittest.TestCase):

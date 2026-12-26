@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-26 04:16]
+
+- feat: add core discussion mixin functionality and update personality and STT tools
+
 ## [2026-12-24 01:25]
 
 - Fix: Update minor version in `lollms_client/__init__.py` with version bump.
