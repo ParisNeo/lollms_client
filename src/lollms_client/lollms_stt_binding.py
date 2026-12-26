@@ -303,6 +303,182 @@ class LollmsSTTBinding(LollmsBaseBinding):
             diarize=True,
         )
 
+    # ── Real-time (streaming) transcription — opt-in capability ────────────
+    #
+    # Every binding gets live, self-correcting transcription by DEFAULT: the
+    # three methods below delegate to the portable rolling-window layer in
+    # :mod:`lollms_client.lollms_streaming_stt` (chunked re-decodes of a
+    # growing window + word-level self-correction), which works over the
+    # batch ``transcribe_audio`` every binding implements.
+    #
+    # A binding that speaks a BETTER, native streaming protocol (a real
+    # incremental ASR endpoint, an in-process streaming decoder, ...) simply
+    # OVERRIDES these methods: set ``supports_native_streaming()`` to True,
+    # return its own session object from ``open_stream_session()`` and yield
+    # its own ``StreamingSTTEvent``-compatible events from ``stream_transcribe``.
+    # Consumers (the WebUI router, the toolset, callers) never branch on the
+    # binding type — they always go through these methods.
+
+    def supports_native_streaming(self) -> bool:
+        """Whether this binding overrides streaming with its own engine.
+
+        ``False`` (the default) means live transcription works through the
+        portable layer (:meth:`open_stream_session` / :meth:`stream_transcribe`
+        delegate to :mod:`lollms_client.lollms_streaming_stt`). A binding with
+        an integrated streaming system must override this to return ``True``,
+        together with :meth:`open_stream_session`.
+
+        Returns:
+            True when :meth:`open_stream_session` is a binding-native
+            implementation rather than the portable rolling-window fallback.
+        """
+        return False
+
+    def open_stream_session(
+        self,
+        *,
+        on_event: Optional[Callable[[Any], None]] = None,
+        language: Optional[str] = None,
+        decode_interval: float = 0.75,
+        min_decode_seconds: float = 0.4,
+        window_seconds: float = 15.0,
+        silence_timeout: float = 1.2,
+        stability_rounds: int = 2,
+        device: Any = None,
+        model: Optional[str] = None,
+    ) -> Any:
+        """Opens a live (streaming) transcription session for this binding.
+
+        The default implementation returns a
+        :class:`~lollms_client.lollms_streaming_stt.StreamingSTTSession` wired
+        to ``self`` — live audio (microphone or pushed PCM) is decoded in a
+        rolling window and self-corrected as the speaker talks. The returned
+        object exposes ``start()`` / ``start_push_mode()`` / ``feed_pcm()`` /
+        ``stop()`` / ``events()`` / ``snapshot()`` and emits
+        ``StreamingSTTEvent`` objects.
+
+        A binding with native streaming overrides this method and returns its
+        own session object implementing the same protocol (at minimum
+        ``start_push_mode``, ``feed_pcm``, ``stop``, ``snapshot`` and an event
+        stream / subscriber hook), and reports ``supports_native_streaming()``
+        as ``True``.
+
+        Args:
+            on_event: Optional ``fn(event)`` subscriber for live events.
+            language: ISO language hint.
+            decode_interval: Seconds of new audio between decodes.
+            min_decode_seconds: Minimum buffered audio before the first decode.
+            window_seconds: Maximum audio kept in the rolling window.
+            silence_timeout: Silence (seconds) that closes an utterance.
+            stability_rounds: Agreeing decodes required before committing.
+            device: Optional audio input device for microphone mode.
+            model: Optional model override.
+
+        Returns:
+            A streaming session object ready to ``start()`` or feed PCM into.
+        """
+        from lollms_client.lollms_streaming_stt import StreamingSTTSession
+
+        return StreamingSTTSession(
+            self,
+            on_event=on_event,
+            language=language,
+            decode_interval=decode_interval,
+            min_decode_seconds=min_decode_seconds,
+            window_seconds=window_seconds,
+            silence_timeout=silence_timeout,
+            stability_rounds=stability_rounds,
+            device=device,
+            model=model,
+        )
+
+    def stream_transcribe(
+        self,
+        audio_chunks,
+        *,
+        language: Optional[str] = None,
+        decode_interval: float = 0.75,
+        stability_rounds: int = 2,
+        model: Optional[str] = None,
+    ):
+        """Streams live events from an iterable of 16 kHz mono int16 PCM chunks.
+
+        The default implementation delegates to the portable layer
+        (:func:`lollms_client.lollms_streaming_stt.transcribe_stream`): each
+        chunk is folded into a rolling window, re-decoded and self-corrected,
+        and the resulting ``StreamingSTTEvent`` objects are yielded in order
+        (always ending with a ``final`` event). A native streaming binding
+        overrides this to drive its own incremental decoder.
+
+        Args:
+            audio_chunks: Iterable of raw PCM byte chunks.
+            language: ISO language hint.
+            decode_interval: Seconds of audio between decodes.
+            stability_rounds: Agreeing decodes required before committing.
+            model: Optional model override.
+
+        Yields:
+            ``StreamingSTTEvent`` objects (``partial`` / ``revision`` /
+            ``commit`` / ``final`` / ``error``).
+        """
+        from lollms_client.lollms_streaming_stt import transcribe_stream
+
+        return transcribe_stream(
+            audio_chunks,
+            self,
+            language=language,
+            decode_interval=decode_interval,
+            stability_rounds=stability_rounds,
+            model=model,
+        )
+
+    def stream_transcribe_file(
+        self,
+        audio_path,
+        *,
+        chunk_seconds: float = 0.75,
+        **kwargs,
+    ):
+        """Replays a 16 kHz mono 16-bit WAV file through :meth:`stream_transcribe`.
+
+        Convenience used by the toolset and demos: the file is sliced into
+        ``chunk_seconds`` PCM chunks and fed to :meth:`stream_transcribe`, so
+        the caller sees the same partial / revision / commit / final events a
+        live microphone would produce. Because it routes through
+        :meth:`stream_transcribe`, a binding overriding streaming with a native
+        engine automatically serves file replay with that engine too.
+
+        Args:
+            audio_path: Path to the WAV file.
+            chunk_seconds: Size of each replayed chunk in seconds.
+            **kwargs: Forwarded to :meth:`stream_transcribe`.
+
+        Yields:
+            ``StreamingSTTEvent`` objects.
+
+        Raises:
+            ValueError: when the WAV is not 16 kHz mono 16-bit PCM.
+        """
+        import wave
+        from pathlib import Path
+
+        from lollms_client.lollms_streaming_stt import SAMPLE_RATE
+
+        path = Path(str(audio_path))
+        with wave.open(str(path), "rb") as w:
+            rate = w.getframerate()
+            channels = w.getnchannels()
+            width = w.getsampwidth()
+            raw = w.readframes(w.getnframes())
+        if channels != 1 or width != 2 or rate != SAMPLE_RATE:
+            raise ValueError(
+                "stream_transcribe_file expects 16 kHz mono 16-bit PCM WAV "
+                f"(got {rate} Hz, {channels} ch, {width * 8}-bit)."
+            )
+        chunk_bytes = int(chunk_seconds * SAMPLE_RATE) * 2
+        chunks = (raw[i:i + chunk_bytes] for i in range(0, len(raw), chunk_bytes))
+        return self.stream_transcribe(chunks, **kwargs)
+
     @abstractmethod
     def list_models(self, **kwargs) -> List[str]:
         """

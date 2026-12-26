@@ -91,8 +91,38 @@ _WORKFLOW_EXPORTS = {
     "create_dual_model_review_workflow",
 }
 
+# ── Lazy-loaded streaming STT exports (live transcription + self-correction) ──
+_STREAMING_STT_EXPORTS = {
+    "StreamingSTTSession",
+    "StreamingSTTEvent",
+    "transcribe_stream",
+    "stream_transcribe_file",
+    "pcm_to_wav_bytes",
+    "binding_supports_native_streaming",
+}
+
 
 def __getattr__(name: str):
+    if name in _STREAMING_STT_EXPORTS:
+        from lollms_client.lollms_streaming_stt import (
+            StreamingSTTSession,
+            StreamingSTTEvent,
+            transcribe_stream,
+            stream_transcribe_file,
+            pcm_to_wav_bytes,
+            binding_supports_native_streaming,
+        )
+        streaming_map = {
+            "StreamingSTTSession": StreamingSTTSession,
+            "StreamingSTTEvent": StreamingSTTEvent,
+            "transcribe_stream": transcribe_stream,
+            "stream_transcribe_file": stream_transcribe_file,
+            "pcm_to_wav_bytes": pcm_to_wav_bytes,
+            "binding_supports_native_streaming": binding_supports_native_streaming,
+        }
+        for k, v in streaming_map.items():
+            globals()[k] = v
+        return streaming_map[name]
     if name in _WORKFLOW_EXPORTS:
         from lollms_client.lollms_workflow.workflow_types import (
             NodeType,
@@ -130,7 +160,11 @@ def __getattr__(name: str):
 
 
 def __dir__():
-    return sorted(list(globals().keys()) + list(_WORKFLOW_EXPORTS))
+    return sorted(
+        list(globals().keys())
+        + list(_WORKFLOW_EXPORTS)
+        + list(_STREAMING_STT_EXPORTS)
+    )
 
 
 __version__ = "1.25.0"
@@ -197,4 +231,10 @@ __all__ = [
     "GuardViolationError",
     "create_file_organizer_workflow",
     "create_dual_model_review_workflow",
+    "StreamingSTTSession",
+    "StreamingSTTEvent",
+    "transcribe_stream",
+    "stream_transcribe_file",
+    "pcm_to_wav_bytes",
+    "binding_supports_native_streaming",
 ]

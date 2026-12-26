@@ -401,6 +401,35 @@ class PocketTTSBinding(LollmsTTSBinding):
             "kyutai/pocket-tts-without-voice-cloning"
         ]
 
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> Dict[str, Any]:
+        """Select the default Pocket TTS voice (premade or uploaded custom)."""
+        voices = self.list_voices()
+        if voice not in voices:
+            return {
+                "status": False,
+                "message": f"Voice '{voice}' is not available. Available: {', '.join(voices[:10])}...",
+                "voice": self.default_voice,
+                "outputs": [{"type": "text", "text": f"Unknown voice '{voice}'."}],
+            }
+        self.default_voice = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
+
     def unload_model(self, model_name: Optional[str] = None) -> bool:
         """Frees model tensors and voice state caches from memory."""
         self.tts_model = None

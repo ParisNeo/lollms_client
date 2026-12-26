@@ -110,6 +110,27 @@ Bindings: `whisper` (server-backed), `whispercpp`, `lollms`. Whisper servers are
 started on demand and persist a token/pid next to their log in the data folder.
 `enable_vlm_query` is unrelated — it is the vision fallback tool.
 
+### Live (streaming) transcription
+
+Every STT binding also does **real-time** transcription with self-correction —
+live partials, revisions as the tail is corrected, then a `final` — over the
+batch `transcribe_audio` contract by default:
+
+```python
+session = client.stt.open_stream_session(on_event=print)
+session.start()                        # microphone; or start_push_mode() + feed_pcm()
+
+for event in client.stt.stream_transcribe(chunks):    # 16 kHz mono int16 PCM
+    if event.kind == "final":
+        print(event.text)
+```
+
+A binding with a native streaming engine overrides `open_stream_session` /
+`stream_transcribe` and reports `supports_native_streaming() == True` — the
+WebUI adapters (SSE / WebSocket via `build_stt_router`) and the
+`tool_transcribe_stream` agent tool route through the binding, so the override
+wins everywhere. Full details: `docs/STREAMING_STT.md`.
+
 ---
 
 ## 5. Music and video
@@ -168,6 +189,7 @@ modalities. `vllm_omni` appears across TTS/TTI/TTV for exactly this reason.
 ## Deep References
 Load these from the repository when you need exhaustive detail:
 - `docs/STT_BINDINGS.md` — speech-to-text bindings and servers
+- `docs/STREAMING_STT.md` — real-time (streaming, self-correcting) STT + WebUI adapters
 - `docs/TTV_VIDEO_GENERATION.md` — video generation pipeline
 - `docs/phenix_docs/TTM_MUSIC_AND_SONGS.md` — music and song generation
 - `docs/flags/enable_media_generation.md` — consolidated media walkthrough

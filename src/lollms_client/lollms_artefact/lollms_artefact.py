@@ -2546,6 +2546,20 @@ class ArtefactManager:
                     content_text = self._read_content_from_disk(item).strip()
 
                 if not content_text:
+                    # The file IS known to the workspace (it exists in the tree
+                    # as [C]) but currently has NO content. Emit an explicit
+                    # marker instead of silently dropping the entry — otherwise
+                    # the model sees the [C] file in the tree with no body and
+                    # wrongly concludes "the file does not exist".
+                    _empty_header = f'&lt;file path="{display_path}">'
+                    full_visible_parts.append(
+                        f"{_empty_header}\n"
+                        f"[EMPTY FILE: '{display_path}' exists in the workspace but its "
+                        f"content is empty (0 bytes / whitespace only). It was NOT missing; "
+                        f"there is simply nothing to read. Do NOT treat it as non-existent. "
+                        f"To add content, write to it with an <artifact> tag or a file tool.]\n"
+                        f"&lt;/file>\n"
+                    )
                     continue
 
                 # 🛡️ PROTECT LLM FROM NON-TEXTUAL CONTENT

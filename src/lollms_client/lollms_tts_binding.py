@@ -21,9 +21,43 @@ class LollmsTTSBinding(LollmsBaseBinding):
                        **kwargs) -> bytes:
         pass
 
+    def generate_speech(self,
+                        text: str,
+                        voice: Optional[str] = None,
+                        **kwargs) -> bytes:
+        """Alias of :meth:`generate_audio` — the historical LoLLMS speech name.
+
+        The canonical abstract method is ``generate_audio``; several long-lived
+        bindings (audio_cpp, piper, …) expose ONLY that name, while the chat
+        speech tag / doctrine calls ``generate_speech``. This bridge makes every
+        TTS binding answer to both, so a healthy binding is never reported as
+        "no TTS engine available".
+        """
+        return self.generate_audio(text, voice=voice, **kwargs)
+
     @abstractmethod
     def list_voices(self, **kwargs) -> List[str]:
+        """Return the list of voice identifiers this binding can synthesize with.
+
+        Every concrete TTS binding MUST implement this. The list may be a static
+        catalogue (cloud APIs, browser synthesis) or a live catalogue queried
+        from a local daemon (XTTS, Piper, Bark, ...).
+        """
         pass
+
+    def list_voices_for_profile(self, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+        """Profile-aware ``options_from`` / ``co_commands`` hook.
+
+        Dispatched by ``lollms_command_schema.invoke_profile_aware`` when a
+        profile command declares ``options_from: list_voices_for_profile`` or a
+        ``co_commands`` entry to render the live voice catalogue.
+
+        The default implementation simply delegates to :meth:`list_voices`;
+        bindings that can narrow the catalogue per profile (e.g. per model)
+        override it.
+        """
+        voices = self.list_voices()
+        return [v for v in voices if isinstance(v, str) and v.strip()]
 
     @abstractmethod
     def list_models(self, **kwargs) -> List[str]:

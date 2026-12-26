@@ -849,7 +849,11 @@ class LollmsClient():
     def _switch_modality(self, alias: str, model_registry: dict, binding_registry: dict, instance_cache: dict, manager: Any, modality: str, attr_name: str, active_alias_attr: str, callback=None) -> bool:
         """Generic switch method for all modalities, operating on the two-tier profile system."""
         if alias not in model_registry:
-            ASCIIColors.error(f"{modality.upper()} model profile '{alias}' not found. Available: {list(model_registry.keys())}")
+            available = list(model_registry.keys())
+            self._binding_init_errors[modality] = (
+                f"profile '{alias}' not found (available: {available})"
+            )
+            ASCIIColors.error(f"{modality.upper()} model profile '{alias}' not found. Available: {available}")
             return False
 
         if alias in instance_cache:
@@ -858,7 +862,15 @@ class LollmsClient():
         else:
             model_profile = model_registry[alias]
             current_binding = self._instantiate_binding_from_profile(alias, model_profile, manager, modality, callback)
-            if not current_binding: return False
+            if not current_binding:
+                # Record a reason: a silent None made the caller report only
+                # "could not be mounted" with no actionable detail.
+                self._binding_init_errors.setdefault(
+                    modality,
+                    f"binding for profile '{alias}' could not be instantiated "
+                    f"(no binding class returned a live instance)",
+                )
+                return False
 
             instance_cache[alias] = current_binding
             object.__setattr__(self, attr_name, current_binding)

@@ -65,6 +65,12 @@ against `_mixin_chat.py`'s signature).
 
 Consolidated walkthrough: [enable_media_generation.md](enable_media_generation.md)
 
+**Binding-modality tool admission** (configured binding + default model profile
++ toggle → the modality's callable tool becomes available on both the
+discussion and personality chat surfaces) is documented in
+[`../BINDING_MODALITY_TOOLS.md`](../BINDING_MODALITY_TOOLS.md). That page also
+lists which toggle corresponds to which modality tool.
+
 | Flag | Default | Parent | Gate | Page |
 |---|---|---|---|---|
 | `enable_image_generation` | `True` | `enable_artefacts` | **TTI** | [enable_image_generation.md](enable_image_generation.md) |

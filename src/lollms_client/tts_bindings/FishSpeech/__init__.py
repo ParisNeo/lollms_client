@@ -298,16 +298,71 @@ class FishSpeechClientBinding(LollmsTTSBinding):
             ASCIIColors.error(f"Failed to communicate with Fish Speech server: {e}")
             raise RuntimeError("Fish Speech server communication failed.") from e
 
-    def list_voices(self, **kwargs) -> List[str]:
-        """Get available reference voices."""
-        self.ensure_server_is_running()
-        try:
-            response = requests.get(f"{self.base_url}/list_voices")
-            response.raise_for_status()
-            return response.json().get("voices", [])
-        except requests.exceptions.RequestException as e:
-            ASCIIColors.error(f"Failed to get voices: {e}")
+    # Audio extensions accepted as a Fish Speech reference clip.
+    REFERENCE_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
+
+    def _scan_reference_voices(self) -> List[str]:
+        """Discover reference clips dropped in ``server/references``.
+
+        Fish Speech clones from a reference audio file, so the on-disk clips are
+        the closest thing to a persistent voice catalogue.
+        """
+        if not self.references_dir.is_dir():
             return []
+        return sorted(
+            p.name for p in self.references_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in self.REFERENCE_EXTENSIONS
+        )
+
+    def list_voices(self, **kwargs) -> List[str]:
+        """Get available reference voices.
+
+        Queries the live server catalogue first, then falls back to the local
+        reference clips, then to an empty list so callers never crash.
+        """
+        try:
+            self.ensure_server_is_running()
+            response = requests.get(f"{self.base_url}/list_voices", timeout=20)
+            response.raise_for_status()
+            voices = response.json().get("voices", [])
+            if isinstance(voices, list) and voices:
+                return [v for v in voices if isinstance(v, str) and v.strip()]
+        except Exception as e:
+            ASCIIColors.warning(f"Fish Speech: server voice listing unavailable ({e}); scanning references.")
+        return self._scan_reference_voices()
+
+    def list_voices_for_profile(self, profile: Optional[dict] = None) -> List[str]:
+        """Profile-aware voice catalogue hook."""
+        return self.list_voices()
+
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> dict:
+        """Select the reference voice (clip) used for cloning."""
+        voices = self.list_voices()
+        if voices and voice not in voices:
+            return {
+                "status": False,
+                "message": f"Reference voice '{voice}' not found.",
+                "voice": getattr(self, "default_voice", None),
+                "outputs": [{"type": "text", "text": f"Unknown voice '{voice}'."}],
+            }
+        self.default_voice = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
 
     def list_models(self, **kwargs) -> List[str]:
         """List available Fish Speech models."""

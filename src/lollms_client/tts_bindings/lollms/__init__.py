@@ -147,6 +147,36 @@ class LollmsTTSBinding_Impl(LollmsTTSBinding):
             trace_exception(e)
             return ["main_voice"]
 
+    def list_voices_for_profile(self, profile: Optional[dict] = None) -> List[str]:
+        """Profile-aware voice catalogue hook for the LoLLMS remote server."""
+        return self.list_voices()
+
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> dict:
+        """Select the voice used by this binding / profile.
+
+        Returns a rich ``outputs`` envelope carrying the live option list so a
+        UI can refresh its voice dropdown after the selection.
+        """
+        voices = self.list_voices_for_profile(profile)
+        self.model_name = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
+
     def list_models(self) -> list:
         """Lists models"""
         return  ["lollms"]

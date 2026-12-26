@@ -884,20 +884,26 @@ RULES:
         return "\n".join(lines)
 
     def _build_speech_generation_instructions(self) -> str:
-        """Speech (TTS) doctrine — advertised only when a TTS profile is active."""
+        """Speech (TTS) doctrine — advertised only when a TTS profile is active.
+
+        Only the synthesis tag is taught: no shipped TTS binding exposes an edit
+        callable, so advertising `<edit_speech>` would invite a tag that cannot
+        be honoured (and must never be silently downgraded to a fresh synthesis).
+        """
         if not self._media_capability_probe('tts'):
             return ""
         lines = [
             "",
-            "=== SPEECH GENERATION / EDITING (TTS) ===",
-            "You are equipped with a Text-to-Speech (TTS) engine to synthesize and edit speech on-the-fly.",
+            "=== SPEECH GENERATION (TTS) ===",
+            "You are equipped with a Text-to-Speech (TTS) engine to synthesize speech on-the-fly.",
             "",
             "🚨 SPEECH IS TAGS, NOT TOOLS (CRITICAL):",
-            "- Speech synthesis and editing are performed EXCLUSIVELY with the `<generate_speech>` and",
-            "  `<edit_speech>` XML tags. There is NO tool named 'generate_speech', 'edit_speech',",
-            "  'text_to_speech', or any similar name in the tool registry.",
-            "- NEVER wrap a speech operation in a `<tool>` JSON call — it will be blocked as a phantom",
-            "  tool. Re-voicing, restyling, or modifying ANY existing audio clip = `<edit_speech>` tag.",
+            "- Speech synthesis is performed EXCLUSIVELY with the `<generate_speech>` XML tag.",
+            "  There is NO tool named 'generate_speech', 'synthesize_speech', 'text_to_speech',",
+            "  or any similar name in the tool registry.",
+            "- NEVER wrap a speech operation in a `<tool>` JSON call — it will be blocked as a phantom tool.",
+            "- To change an existing clip's voice or pacing, synthesize a NEW file from the",
+            "  desired text with `<generate_speech>` (there is no audio-editing tag).",
             "",
             "🚨 MANDATORY PROTOCOL (READ CAREFULLY):",
             "- If the user asks you to speak, read aloud, narrate, or voice any text (in any",
@@ -910,12 +916,6 @@ RULES:
             "  Hello and welcome to this presentation!",
             "</generate_speech>",
             "",
-            "Syntax for editing an existing audio clip:",
-            '<edit_speech name="fixed.wav" sources="greeting.wav">',
-            "  Detailed English instructions describing the edits (change voice, adjust",
-            "  pacing, remove pauses, change language)...",
-            "</edit_speech>",
-            "",
             "FILE NAMING:",
             "- `name` (REQUIRED): the output file name with extension `.wav` (or `.mp3`).",
             "- The tag body is the text to speak (or editing instructions for edit tags).",
@@ -924,9 +924,30 @@ RULES:
             "- `voice`, `language`, `style`, `format` are OPTIONAL attributes passed to the",
             "  engine ONLY when provided. Never invent values — omit them when the user",
             "  did not specify.",
-            "=== END SPEECH INSTRUCTIONS ===",
-            "",
         ]
+
+        # ── LIVE VOICE CATALOGUE ──
+        # The binding only accepts its own voice ids; a plain-word voice
+        # ("female", "male") makes the engine reject the whole synthesis
+        # (`unknown kokoro voice id: female`). Enumerate the real ids so the
+        # model can pick a valid one (or omit `voice` entirely).
+        voices: List[str] = []
+        tts = getattr(self.lollmsClient, "tts", None) if self.lollmsClient else None
+        list_voices = getattr(tts, "list_voices", None)
+        if callable(list_voices):
+            try:
+                voices = [str(v) for v in (list_voices() or [])]
+            except Exception:
+                voices = []
+        if voices:
+            lines += [
+                "",
+                "AVAILABLE VOICE IDS (use EXACTLY one of these, or omit `voice`):",
+                "  " + ", ".join(voices[:24]) + (" …" if len(voices) > 24 else ""),
+                "- A plain word like 'female'/'male' is NOT a valid voice id — it makes the",
+                "  engine reject the request. Pick an id from the list above.",
+            ]
+        lines += ["=== END SPEECH INSTRUCTIONS ===", ""]
         return "\n".join(lines)
 
     def _build_video_generation_instructions(self) -> str:
@@ -1222,9 +1243,17 @@ RULES:
             "4. **EXACT CLOSING TAG**: the block ends with `</tool>`. A call with no parameters may be "
             "written `<tool name=\"tool_xyz\"/>`.\n"
             "5. **NEW LINE ONLY**: the `<tool>` block MUST start on a brand new line, never inline in prose.\n"
-            "6. **NO PROSE AROUND IT**: no text before or after the block on the same line.\n\n"
+            "6. **NO PROSE AROUND IT**: no text before or after the block on the same line.\n"
+            "7. **NEVER USE A `params=` ATTRIBUTE**: the harness echoes tool calls in the UI as "
+            "`<processing type=\"tool\" ... params=\"{...}\">`. That `params=` attribute is a "
+            "UI-ONLY rendering detail and is COMPLETELY IGNORED by the tool parser. If you copy "
+            "it onto your own `<tool>` call, the tool will receive NO parameters and fail with "
+            "missing-parameter errors. ALWAYS pass parameters as child tags, never as a `params=` "
+            "attribute or a JSON body.\n\n"
             "❌ WRONG (JSON body — the old format, no longer accepted for new calls):\n"
             "<tool>{\"name\": \"tool_execute_python_code\", \"parameters\": {\"code\": \"print(2+2)\"}}</tool>\n\n"
+            "❌ WRONG (`params=` attribute copied from the UI echo — IGNORED, the tool gets no params):\n"
+            "<tool name=\"tool_grep_document\" params=\"{\\\"file_name\\\": \\\"index.html\\\", \\\"pattern\\\": \\\"x\\\"}\"></tool>\n\n"
             "❌ WRONG (inline in prose):\n"
             "Sure! Let me run it: <tool name=\"tool_add\"><a>7</a><b>5</b></tool>\n\n"
             "✅ CORRECT (multi-line code passed verbatim, no escaping):\n"
@@ -2122,7 +2151,9 @@ EXAMPLE OF CORRECT FORM:
         # ── 4c. Speech synthesis / editing (TTS) ─────────────────────────────
         if has_gen_spe or has_edit_spe:
             tts = getattr(self.lollmsClient, 'tts', None)
-            tts_ok = tts is not None and callable(getattr(tts, 'generate_speech', None))
+            tts_ok = tts is not None and callable(
+                getattr(tts, 'generate_speech', None) or getattr(tts, 'generate_audio', None)
+            )
             if not tts_ok:
                 ASCIIColors.warning(
                     "<generate_speech>/<edit_speech> found but lollmsClient.tts is None or "

@@ -1014,6 +1014,12 @@ in its folder — the file IS the deliverable. See
 
 ### Media Generation Flags: `enable_generate_video` / `enable_edit_video` / `enable_generate_music` / `enable_edit_music` / `enable_synthesize_speech`
 
+> **Tool vs tag.** These flags activate the XML **tags**. The modality's
+> callable **tools** (`tool_generate_video`, `tool_text_to_speech`, …) are a
+> separate surface admitted by the three-condition gate documented in
+> [`BINDING_MODALITY_TOOLS.md`](BINDING_MODALITY_TOOLS.md) (toggle + configured
+> binding + default model profile).
+
 **What they do**: Each activates ONE text-to-X modality through dedicated XML
 tags (NOT tools — wrapping them in `<tool>{}` is rejected as phantom). All five
 default to `False` (media generation is expensive). Image equivalents

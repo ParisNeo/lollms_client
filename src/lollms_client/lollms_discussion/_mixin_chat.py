@@ -102,6 +102,18 @@ _IMAGE_EDITING_TOOL_NAMES = {
     "tool_inspect_image",
 }
 
+# ── Binding-modality LCP toolset admission (per modality) ──
+# Exact-name sets for the LCP libraries backing each multimodal binding type.
+# A modality tool is admitted into the chat registry only if its binding is
+# configured, a default model profile exists, its toggle is on, AND its name
+# appears in the matching set (per-family isolation, like the office mounts).
+_MEDIA_TTS_TOOL_NAMES = {"tool_text_to_speech"}
+_MEDIA_STT_TOOL_NAMES = {"tool_speech_to_text"}
+_MEDIA_TTM_TOOL_NAMES = {"tool_generate_music"}
+_MEDIA_SONG_TOOL_NAMES = {"tool_generate_song"}
+_MEDIA_TTV_TOOL_NAMES = {"tool_generate_video"}
+_MEDIA_CONNECTION_TOOL_NAMES = {"tool_send_connection"}
+
 # ── Skill-editing (skill_editor) admission ──
 # Exact-name set for the `skill_editor` library. A tool is admitted into
 # this turn ONLY when its name is in this set — matching the per-family
@@ -187,6 +199,13 @@ _ARTEFACT_TYPE_MESSAGES = {
     "note": "🗒️ Saving note...",
     "skill": "🧠 Compiling skill...",
     "tool": "🛠️ Forging tool...",
+    "generate_image": "🖼️ Generating image...",
+    "edit_image": "🖼️ Editing image...",
+    "generate_video": "🎬 Generating video...",
+    "edit_video": "🎬 Editing video...",
+    "generate_music": "🎵 Generating music...",
+    "edit_music": "🎵 Editing music...",
+    "synthesize_speech": "🗣️ Synthesizing speech...",
 }
 
 
@@ -249,15 +268,58 @@ _SHAKE_MESSAGES = [
     "🚦 Route change: the system has flagged your repetition. Demonstrate a NEW plan in this very response, not the old one reworded.",
 ]
 
+# ── MEDIA TAG NAME ALIASES ──
+# The speech doctrine teaches `<generate_speech>` / `<edit_speech>` while the
+# streaming dispatcher's canonical names are `synthesize_speech`. Without this
+# normalization the tag is streamed VERBATIM as prose (no dispatch, no audio
+# file) — the model then hallucinates that the file exists. `_canonical_media_tag`
+# maps every alias to the single canonical name so there is one handler.
+_MEDIA_TAG_ALIASES = {
+    # The doctrine teaches `<generate_speech>`; the dispatcher's canonical name
+    # is `synthesize_speech`. (No TTS binding exposes an edit callable, so
+    # `<edit_speech>` is deliberately NOT aliased — it must not silently
+    # synthesize a fresh clip when the model asked to EDIT one.)
+    "generate_speech": "synthesize_speech",
+}
+
+
+def _canonical_media_tag(tag_name: str) -> str:
+    """Map a media tag alias to its canonical dispatcher name (identity otherwise)."""
+    key = (tag_name or "").lower()
+    return _MEDIA_TAG_ALIASES.get(key, key)
+
+
+def _ensure_media_binding(client: Any, modality: str) -> Any:
+    """Return the live binding for `modality`, lazy-mounting it if needed.
+
+    An ACTIVE binding whose profile has no `is_default` flag leaves
+    ``client.<modality>`` at ``None`` until something asks for it — reading the
+    attribute directly therefore reports "no engine available" even though the
+    user configured one. ``LollmsClient.ensure_<modality>()`` exists exactly for
+    this (it lazily mounts the default profile, or the first one when no default
+    is flagged), so we funnel every media handler through this helper.
+    """
+    if client is None:
+        return None
+    ensure = getattr(client, f"ensure_{modality}", None)
+    if callable(ensure):
+        try:
+            ensure()
+        except Exception as ensure_ex:  # a broken binding must not kill the stream
+            trace_exception(ensure_ex)
+    return getattr(client, modality, None)
+
+
 _TAG_STARTS = [
     "<tool>",
     "</arg_key>", "<think ",
     "<artifact", "<artefact",
     "<generate_image", "<edit_image", "<generate_video", "<edit_video",
     "<generate_music", "<edit_music", "<synthesize_speech",
+    "<generate_speech",
     "<note", "<skill", "<toolset", "<scratchpad",
     "<lollms_inline",
-    "<lollms_form",
+    "&lt;lollms_form",
     "<effort",
     "<mem_new", "<mem_update", "<mem_tag", "<mem_load", "<mem_delete", "<mem_search", "<mem_rel",
 ]
@@ -376,6 +438,11 @@ _SECONDARY_TAG_MAP = {
     "<hide_file":     ("context_hide",        MSG_TYPE.MSG_TYPE_INFO,           MSG_TYPE.MSG_TYPE_INFO,              "</hide_file>"),
 }
 
+#: Tags that must NOT open a `<processing>` block. Structural / visibility
+#: directives only — media generation tags (image/video/music/speech) are work
+#: cards and MUST open the block, exactly like `<generate_image>` does.
+#: (Speech/video/music used to be listed here, which is why they rendered as
+#: bare bullet prose while image generation rendered as a RUNNING card.)
 _NO_PROCESSING_BLOCK_TAGS = {
     "unlock_file",
     "lock_file",
@@ -383,11 +450,6 @@ _NO_PROCESSING_BLOCK_TAGS = {
     "agent",
     "lollms_form",
     "lollms_inline",
-    "generate_video",
-    "edit_video",
-    "generate_music",
-    "edit_music",
-    "synthesize_speech",
 }
 
 
@@ -745,6 +807,13 @@ _REPEATABLE_OBSERVATION_TOOLS = {
     "tool_computer_desktop_info",
     "tool_computer_cursor_position",
     "tool_computer_wait",
+    # Apps Studio observation tools: a builder legitimately takes a screenshot
+    # or reads the app console several times per turn while iterating. Letting
+    # them feed the periodic-cycle detector made the guard hard-break a
+    # healthy edit -> check -> edit loop.
+    "capture_app_screenshot",
+    "read_app_console",
+    "start_app_and_check",
 }
 
 # ── 🚀 TOOLS WITHOUT FILE SIDE EFFECTS (SNAPSHOT SKIP LIST) ──
@@ -1007,6 +1076,57 @@ def _missing_required_tool_params(
         if isinstance(value, str) and not value.strip():
             missing.append(name)
     return missing
+
+
+def _artifact_syntax_warning(content: str, language: Optional[str], title: str) -> str:
+    """Lightweight balance check for JS/HTML artifact bodies.
+
+    Returns a non-empty warning string when the body looks syntactically
+    broken (unbalanced braces/parens/brackets or an unterminated quote) so the
+    model can fix it in the SAME turn instead of discovering the breakage on a
+    later render. Heuristic only — never a hard rejection (full parsing is not
+    the harness's job); returns "" when the body looks plausible or the
+    language is not JS/TS.
+    """
+    if not content or not isinstance(content, str):
+        return ""
+    lang = (language or "").lower().strip()
+    ext = ""
+    if "." in (title or ""):
+        ext = title.rsplit(".", 1)[-1].lower()
+    is_js = lang in ("javascript", "js", "typescript", "ts", "jsx", "tsx") or ext in (
+        "js", "ts", "jsx", "tsx", "mjs", "cjs",
+    )
+    if not is_js:
+        return ""
+    # Strip line/block comments and string/regex literals crudely so they do not
+    # skew the bracket count. This is a heuristic, not a parser.
+    stripped = re.sub(r"//[^\n]*", "", content)
+    stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
+    stripped = re.sub(r"'(?:\\.|[^'\\])*'", "''", stripped)
+    stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+    stripped = re.sub(r"`(?:\\.|[^`\\])*`", "``", stripped, flags=re.DOTALL)
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closing = {v: k for k, v in pairs.items()}
+    stack: List[str] = []
+    for ch in stripped:
+        if ch in pairs:
+            stack.append(ch)
+        elif ch in closing:
+            if stack and stack[-1] == closing[ch]:
+                stack.pop()
+            else:
+                return (
+                    f"[SYSTEM WARNING: artifact '{title}' looks syntactically broken — "
+                    f"unbalanced '{ch}'. Re-check the JS/TS brackets before continuing.]"
+                )
+    if stack:
+        return (
+            f"[SYSTEM WARNING: artifact '{title}' looks syntactically broken — "
+            f"{len(stack)} unclosed '{''.join(stack[-3:])}' bracket(s). "
+            f"Re-check the JS/TS code; a syntax error here breaks the whole script.]"
+        )
+    return ""
 
 
 def _tools_specs_to_openai_schema(active_tools: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1480,8 +1600,11 @@ def _build_windowed_output_preview(text: str) -> str:
     stripped_chars = len(text) - _TOOL_UI_PREVIEW_WINDOW
     return (
         f"{head}\n"
-        f"... [stripped for brevity — {stripped_chars} middle characters omitted "
-        f"(use read file tools to inspect the full output)] ...\n"
+        f"... [UI transcript preview only — {stripped_chars} middle characters "
+        f"omitted from THIS visible log. The COMPLETE tool result was already "
+        f"delivered to your context; do NOT re-run the tool or emit "
+        f"<unlock_file> to re-read it. If you truly need a slice, use "
+        f"tool_read_lines/tool_read_chars on a persisted output file.] ...\n"
         f"{tail}"
     )
 
@@ -1619,7 +1742,15 @@ class _StreamState:
         self.context_unlocked_files: List[str] = []
         self.image_unlock_guidance: List[str] = []
         self._blocked_files_guidance: List[str] = []
+        self._empty_files_guidance: List[str] = []
         self.noop_context_unlock = False
+        # True when a context-visibility tag (unlock_file/lock_file/hide_file)
+        # was dispatched this round. Such a tag sets `_action_dispatched` but
+        # produces NO affected artefacts (it mutates visibility, not content),
+        # so the "true duplicate artifact" gate must NOT hard-break the turn on
+        # it. The context-tag block owns the continuation via
+        # `context_unlock_requested`.
+        self._context_tag_dispatched = False
         self.processed_tags = processed_tags if processed_tags is not None else set()
 
         # Orchestrator→Worker delegation payload captured this round.
@@ -2876,6 +3007,11 @@ class _StreamState:
                         opening_tag = self._pending_buffer[tag_start_idx:end_of_tag_idx+1]
                         tag_name_match = re.match(r'<(\w+)', opening_tag)
                         if tag_name_match:
+                            # RAW name: the closing-tag lookahead below must match
+                            # EXACTLY what the stream emits (an alias like
+                            # </generate_speech> would never match a canonicalised
+                            # </synthesize_speech>). Canonicalisation happens at
+                            # dispatch time only.
                             self._secondary_tag_name = tag_name_match.group(1).lower()
                             self._secondary_closing_tag = f"</{self._secondary_tag_name}>"
                             self._secondary_open_tag = opening_tag
@@ -2942,7 +3078,7 @@ class _StreamState:
                         full_match_text
                     )
 
-                if self._secondary_tag_name not in ("unlock_file", "lock_file", "hide_file", "agent", "generate_image", "edit_image", "generate_video", "edit_video", "generate_music", "edit_music", "synthesize_speech", "lollms_form", "lollms_inline"):
+                if self._secondary_tag_name not in ("unlock_file", "lock_file", "hide_file", "agent", "generate_image", "edit_image", "generate_video", "edit_video", "generate_music", "edit_music", "synthesize_speech", "generate_speech", "edit_speech", "lollms_form", "lollms_inline"):
                         if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                             proc_close_tag = f'\n<!-- status:finished -->\n</processing>\n'
                             self.ai_message.content += proc_close_tag
@@ -2970,7 +3106,7 @@ class _StreamState:
         if not is_inside_thoughts and not self._is_accumulating_secondary:
             lower_buffer = self._pending_buffer.lower()
             secondary_entered = False
-            for tag_prefix in ("<agent", "<delegate", "<skill", "<toolset", "<note", "<scratchpad", "<lollms_form", "<generate_image", "<edit_image", "<generate_video", "<edit_video", "<generate_music", "<edit_music", "<synthesize_speech"):
+            for tag_prefix in ("<agent", "<delegate", "<skill", "<toolset", "<note", "<scratchpad", "<lollms_form", "<generate_image", "<edit_image", "<generate_video", "<edit_video", "<generate_music", "<edit_music", "<synthesize_speech", "<generate_speech", "<edit_speech"):
                 pattern = r'(?m)^\s*(?!`)(?!.*\|)' + re.escape(tag_prefix)
                 open_match = re.search(pattern, lower_buffer)
                 if open_match:
@@ -3227,10 +3363,10 @@ class _StreamState:
             tags_to_check = [
                 "<artifact", "<artefact", "<tool", "<think", "<note", "<skill", "<toolset", "<scratchpad", 
                 "<generate_image", "<edit_image", "<generate_video", "<edit_video",
-                "<generate_image", "<edit_image", "<generate_video", "<edit_video", "<generate_music", "<edit_music", "<synthesize_speech", "<lollms_form", "<unlock_file", "<lock_file", "<hide_file",
+                "<generate_image", "<edit_image", "<generate_video", "<edit_video", "<generate_music", "<edit_music", "<synthesize_speech", "<generate_speech", "<edit_speech", "<lollms_form", "<unlock_file", "<lock_file", "<hide_file",
                 "<mem_new", "<mem_update", "<mem_tag", "<mem_load", "<mem_delete", "<mem_search",
                 "</artifact", "</artefact", "</tool", "</note", "</skill", "</toolset", "</scratchpad",
-                "</lollms_form", "</lollms_inline", "</generate_image", "</edit_image", "</generate_video", "</edit_video", "</generate_music", "</edit_music", "</synthesize_speech",
+                "</lollms_form", "</lollms_inline", "</generate_image", "</edit_image", "</generate_video", "</edit_video", "</generate_music", "</edit_music", "</synthesize_speech", "</generate_speech", "</edit_speech",
                 "</edit_video", "</generate_music", "</edit_music", "</synthesize_speech",
                 "</unlock_file", "</lock_file", "</hide_file",
                 "</mem_new", "</mem_update", "</mem_tag", "</mem_load", "</mem_delete", "</mem_search", "</mem_rel",
@@ -3382,6 +3518,25 @@ class _StreamState:
         # inspecting a file" round is falsely rejected as a hallucinated
         # duplicate. State is reset as one unit: streak AND fingerprint.
         object.__setattr__(self.discussion, "_last_scratchpad_write", None)
+
+    def _close_processing_block_if_open(self, status: str = "failure") -> str:
+        """Return the closing sequence for an OPEN ``<processing>`` block, else ''.
+
+        Failure paths used to append ``<!-- status:failure -->\\n</processing>``
+        unconditionally, which emitted an ORPHAN closing tag whenever no opener
+        had been written (a tag captured without the feed() pre-open emission,
+        e.g. a pre-dispatch failure such as "no TTS engine"). Clients then show
+        a stray ``</processing>`` in the transcript. This helper guarantees the
+        closer is emitted only when a block is genuinely open.
+        """
+        if self._processing_block_open:
+            return f"<!-- status:{status} -->\n</processing>\n"
+        content = getattr(self.ai_message, "content", "") or ""
+        opens = len(_PROCESSING_OPEN_RE.findall(content))
+        closes = content.lower().count("</processing>")
+        if opens > closes:
+            return f"<!-- status:{status} -->\n</processing>\n"
+        return ""
 
     def _ensure_processing_block_open(
         self,
@@ -3579,6 +3734,11 @@ class _StreamState:
             attrs = {}
             for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', attrs_str):
                 attrs[m.group(1).lower()] = m.group(2)
+
+        # Normalize media tag aliases ONCE, here: every caller (streaming close,
+        # flush, hosted paths) funnels through this method, so `<generate_speech>`
+        # (the doctrine's name) reaches the canonical `synthesize_speech` branch.
+        tag_name = _canonical_media_tag(tag_name)
 
         # 1. Artifact Creation & Patching
         if tag_name in ("artifact", "artefact"):
@@ -3977,6 +4137,21 @@ class _StreamState:
                         title=title, new_content=body, new_type=atype, language=lang, bump_version=True, active=self.auto_activate,
                         ephemeral=is_ephemeral
                     )
+
+                # ── LIGHTWEIGHT SYNTAX NUDGE (JS/TS) ──
+                # If the freshly-written JS/TS body has unbalanced brackets, tell the
+                # model NOW (same turn) so it can fix it before the next render exposes
+                # the breakage — e.g. a stray `=` that breaks the whole script.
+                _syn_warn = _artifact_syntax_warning(body, lang, title)
+                if _syn_warn:
+                    ASCIIColors.warning(
+                        f"[StreamState] Syntax heuristic flagged '{title}': {_syn_warn}"
+                    )
+                    try:
+                        self.ai_message.content += f"\n{_syn_warn}\n"
+                        _cb(self.callback, f"\n{_syn_warn}\n", MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                    except Exception:
+                        pass
 
             is_unchanged = bool(isinstance(art, dict) and art.get("_unchanged"))
             if art and not is_unchanged:
@@ -4612,6 +4787,7 @@ class _StreamState:
         # 5. Multi-tier Context Visibility Management
         elif tag_name in ("unlock_file", "lock_file", "hide_file"):
             self._note_informational_step()
+            self._context_tag_dispatched = True
 
             # ── 🛡️ ENSURE PROCESSING BLOCK IS OPEN ──
             # Context tag dispatches from the flush path must be visible.
@@ -4647,6 +4823,7 @@ class _StreamState:
             already_in_state = []
             not_found = []
             blocked_files = []
+            empty_files = []
 
             for t_file in targets:
                 art = self.discussion.artefacts.get(t_file)
@@ -4675,8 +4852,21 @@ class _StreamState:
                         )
                         blocked_files.append((t_file, token_count))
                     else:
+                        # Detect empty files so the continuation envelope can
+                        # tell the model the file exists but has no content
+                        # (otherwise it mistakes the missing body for "not found").
+                        _art_content = (art.get("content") or "").strip()
+                        if not _art_content:
+                            try:
+                                _art_content = (
+                                    self.discussion.artefacts._read_content_from_disk(art) or ""
+                                ).strip()
+                            except Exception:
+                                _art_content = ""
                         self.discussion.artefacts.set_visibility(t_file, target_visibility)
                         processed_files.append(t_file)
+                        if not _art_content:
+                            empty_files.append(t_file)
                 else:
                     self.discussion.artefacts.set_visibility(t_file, target_visibility)
                     processed_files.append(t_file)
@@ -4687,6 +4877,49 @@ class _StreamState:
                 if target_visibility == ArtefactVisibility.FULL:
                     self.context_unlock_requested = True
                     self.context_unlocked_files.extend(processed_files)
+                    if empty_files:
+                        if not hasattr(self, "_empty_files_guidance"):
+                            object.__setattr__(self, "_empty_files_guidance", [])
+                        self._empty_files_guidance.append(
+                            "The following files ARE PRESENT in the workspace but are EMPTY "
+                            "(0 bytes / whitespace only) — they were NOT missing: "
+                            + ", ".join(f"`{ef}`" for ef in empty_files)
+                            + ". Acknowledge that they exist and have no content; do not "
+                            "report them as non-existent. Write to them if content is needed."
+                        )
+            elif already_in_state and target_visibility == ArtefactVisibility.FULL:
+                # ── NO-OP UNLOCK MUST STILL CONTINUE THE TURN ──
+                # The model emitted <unlock_file> for a file that was ALREADY
+                # fully visible (e.g. because the transcript showed only the
+                # windowed UI preview of its content and the model assumed the
+                # body was not in its context). No visibility change happens —
+                # `processed_files` is empty — so the continuation flag would
+                # never be set and the turn died on the "true duplicate" break
+                # with no `<done/>` and no reply.
+                #
+                # Mirror the image-unlock path: request a continuation round,
+                # flag it as a NO-OP so the loop escalates instead of treating
+                # it as forward progress, and tell the model the content is
+                # ALREADY in its context so it stops re-unlocking and answers.
+                self.context_unlock_requested = True
+                self.noop_context_unlock = True
+                self.context_unlocked_files.extend(already_in_state)
+                if not hasattr(self, "_already_in_state_guidance"):
+                    object.__setattr__(self, "_already_in_state_guidance", [])
+                self._already_in_state_guidance.append(
+                    "The following files are ALREADY fully loaded in your context "
+                    "(they were already in the FULL/visible state, so <unlock_file> "
+                    "changed nothing): "
+                    + ", ".join(f"`{af}`" for af in already_in_state)
+                    + ". Their content is ALREADY in your context (in the tool "
+                    "result of your previous read, and/or the 'Fully Loaded File "
+                    "Contents [C]' region). The windowed '/stripped for brevity/' "
+                    "notice you may have seen is ONLY a UI preview of the "
+                    "transcript — it does NOT mean the content is missing from "
+                    "your context. Do NOT emit <unlock_file> for this file again; "
+                    "use the content you already have to continue the task, or "
+                    "answer the user and emit <done/>."
+                )
 
             # Build UI feedback inside a processing block
             status_parts = []
@@ -5347,7 +5580,7 @@ class _StreamState:
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
-            tti = getattr(client, "tti", None)
+            tti = _ensure_media_binding(client, "tti")
             if tti is None or not callable(getattr(tti, "generate_image", None)):
                 ASCIIColors.warning(
                     "[generate_image] No usable TTI binding available — image generation skipped."
@@ -5556,7 +5789,7 @@ class _StreamState:
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
-            ttv = getattr(client, "ttv", None)
+            ttv = _ensure_media_binding(client, "ttv")
             if ttv is None or not callable(getattr(ttv, "generate_video", None)):
                 ASCIIColors.warning(
                     "[generate_video] No usable TTV binding available — video generation skipped."
@@ -5869,7 +6102,7 @@ class _StreamState:
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
-            ttv = getattr(client, "ttv", None)
+            ttv = _ensure_media_binding(client, "ttv")
             if ttv is None or not callable(getattr(ttv, "edit_video", None)):
                 ASCIIColors.warning(
                     "[edit_video] No usable TTV binding with edit_video — video editing skipped."
@@ -6088,7 +6321,7 @@ class _StreamState:
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
-            ttm = getattr(client, "ttm", None)
+            ttm = _ensure_media_binding(client, "ttm")
             method_name = "generate_music" if kind == "generate" else "edit_music"
             callable_method = getattr(ttm, method_name, None) if ttm is not None else None
 
@@ -6300,16 +6533,41 @@ class _StreamState:
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
-            tts = getattr(client, "tts", None)
-            if tts is None or not callable(getattr(tts, "generate_speech", None)):
+            tts = _ensure_media_binding(client, "tts")
+            # Canonical TTS method is `generate_audio`; some bindings (and the
+            # base-class bridge) also expose `generate_speech`. Accept either.
+            _tts_generate = None
+            if tts is not None:
+                _tts_generate = (
+                    getattr(tts, "generate_speech", None)
+                    or getattr(tts, "generate_audio", None)
+                )
+            if tts is None or not callable(_tts_generate):
+                # Name the REAL blocker when the lazy mount was attempted and failed
+                # (bad binding config, missing dependency…), so the user is not left
+                # with an opaque "no TTS engine" message.
+                init_err = None
+                errors_map = getattr(client, "_binding_init_errors", None)
+                if isinstance(errors_map, dict):
+                    init_err = errors_map.get("tts")
+                has_profiles = bool(getattr(client, "tts_model_profiles_registry", None))
+                if init_err:
+                    reason = f"the TTS binding failed to initialize: {init_err}"
+                elif has_profiles:
+                    reason = (
+                        "a TTS profile is registered but its binding could not be mounted "
+                        "(check the binding settings for this profile)."
+                    )
+                else:
+                    reason = "no TTS binding or profile is configured in this session."
                 ASCIIColors.warning(
-                    "[synthesize_speech] No usable TTS binding available — speech synthesis skipped."
+                    f"[synthesize_speech] TTS unavailable — {reason} Speech synthesis skipped."
                 )
                 if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                     failure_block = (
-                        f"\n* ⚠️ Speech synthesis requested ('{raw_name}'), but no TTS engine is "
-                        f"available in this session. Nothing was synthesized.\n"
-                        f"<!-- status:failure -->\n</processing>\n"
+                        f"\n* ⚠️ Speech synthesis requested ('{raw_name}'), but {reason} "
+                        f"Nothing was synthesized.\n"
+                        f"{self._close_processing_block_if_open('failure')}"
                     )
                     self.ai_message.content += failure_block
                     _cb(self.callback, failure_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
@@ -6320,7 +6578,7 @@ class _StreamState:
                 failure_block = (
                     f"\n* ⚠️ Speech synthesis requested ('{raw_name}'), but no text was provided "
                     f"inside the tag. Nothing was synthesized.\n"
-                    f"<!-- status:failure -->\n</processing>\n"
+                    f"{self._close_processing_block_if_open('failure')}"
                 )
                 self.ai_message.content += failure_block
                 _cb(self.callback, failure_block, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
@@ -6338,9 +6596,46 @@ class _StreamState:
                     except (TypeError, ValueError):
                         pass
 
+            # ── VOICE VALIDATION ──
+            # Models hallucinate plain-word voices ("female", "male") while the
+            # binding only accepts catalogue ids ("af_heart", "am_adam"…), which
+            # makes the engine hard-fail the whole synthesis
+            # (`audiocpp_cli: unknown kokoro voice id: female`). Resolve the
+            # requested voice against the live catalogue; when it does not match,
+            # drop it (default voice) and say so rather than killing the tag.
+            voice_note = ""
+            requested_voice = gen_kwargs.get("voice") or gen_kwargs.get("voice_id")
+            if requested_voice:
+                catalogue: List[str] = []
+                list_voices = getattr(tts, "list_voices", None)
+                if callable(list_voices):
+                    try:
+                        catalogue = [str(v) for v in (list_voices() or [])]
+                    except Exception:
+                        catalogue = []
+                if catalogue:
+                    lowered = {v.lower(): v for v in catalogue}
+                    resolved = lowered.get(str(requested_voice).lower())
+                    if resolved is None:
+                        for v in catalogue:
+                            if str(requested_voice).lower() in v.lower():
+                                resolved = v
+                                break
+                    if resolved is None:
+                        voice_note = (
+                            f"* ⚠️ Voice '{requested_voice}' is not in the TTS catalogue "
+                            f"({', '.join(catalogue[:12])}) — using the default voice.\n"
+                        )
+                        gen_kwargs.pop("voice", None)
+                        gen_kwargs.pop("voice_id", None)
+                    else:
+                        gen_kwargs["voice"] = resolved
+                        gen_kwargs.pop("voice_id", None)
+
             if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
                 status_line = (
                     f"* 🗣️ Synthesizing speech '{raw_name}' via the TTS engine...\nText:{text[:120]}\n"
+                    f"{voice_note}"
                 )
                 self.ai_message.content += status_line
                 _cb(self.callback, status_line, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
@@ -6349,7 +6644,7 @@ class _StreamState:
             audio_bytes: Optional[bytes] = None
             generation_error: Optional[str] = None
             try:
-                result = tts.generate_speech(text, **gen_kwargs)
+                result = _tts_generate(text, **gen_kwargs)
                 if isinstance(result, (bytes, bytearray)):
                     audio_bytes = bytes(result)
                 elif isinstance(result, str) and result.strip():
@@ -6781,7 +7076,7 @@ class _StreamState:
             if full_match_text not in self.processed_tags:
                 self.processed_tags.add(full_match_text)
                 self._dispatch_closed_tag(
-                    self._secondary_tag_name,
+                    _canonical_media_tag(self._secondary_tag_name),
                     self._secondary_open_tag,
                     body_content.strip(),
                     full_match_text
@@ -6876,7 +7171,7 @@ class _StreamState:
                 self._pending_buffer = complete_tag_re.sub('', self._pending_buffer)
 
             self._pending_buffer = re.sub(
-                r'(?ms)^[ \t]*<(?:artifact|artefact|skill|note|scratchpad|lollms_inline|lollms_form|generate_image|edit_image|generate_video|edit_video|generate_music|edit_music|synthesize_speech|tool|effort)\b[^>]*$',
+                r'(?ms)^[ \t]*<(?:artifact|artefact|skill|note|scratchpad|lollms_inline|lollms_form|generate_image|edit_image|generate_video|edit_video|generate_music|edit_music|synthesize_speech|generate_speech|edit_speech|tool|effort)\b[^>]*$',
                 '',
                 self._pending_buffer,
                 flags=re.IGNORECASE,
@@ -9094,13 +9389,9 @@ class ChatMixin:
     ) -> Dict[str, Dict[str, Any]]:
         if confirm_handler is None and "confirm_handler" in kwargs:
             confirm_handler = kwargs.get("confirm_handler")
-        # Backward-compatible kwargs fallback: earlier callers (and the
-        # AgenticRunner) may pass the image flags through **kwargs rather
-        # than binding them to this signature.
-        if not enable_image_generation:
-            enable_image_generation = bool(kwargs.get("enable_image_generation", False))
-        if enable_image_editing is None:
-            enable_image_editing = kwargs.get("enable_image_editing")
+        # NOTE: modality toggles are NOT declared here (nor on chat()): they are
+        # absorbed by **kwargs and resolved by the chat layer, which mounts the
+        # matching LCP modality toolsets. This resolver stays modality-agnostic.
         """
         Single source of truth for tool-registry resolution (Sovereign Opt-In
         Doctrine). Used by chat() and by the AgenticRunner so the orchestrator
@@ -9482,6 +9773,55 @@ class ChatMixin:
                     "[ChatMixin] .git repository detected in current folder but NO git "
                     "tool was admitted — check that the 'git_manager' LCP library is "
                     "discoverable by the LCP binding."
+                )
+
+        # ── 🎛️ BINDING-TYPE TOOLS (TTI / TTS / STT / TTM / TTV / CONNECTION) ──
+        # The image generation/edition precedent, generalized: a binding-type
+        # tool is admitted ONLY when its binding is CONFIGURED, a DEFAULT model
+        # profile exists for it, AND the capability toggle is on (see
+        # `is_binding_tool_admitted` — the same gate the personality tier uses,
+        # so both surfaces expose the same modalities under the same rules).
+        # One or two tools per type depending on the binding's capabilities:
+        # TTI → generate + edit, TTM → music + song, TTS/STT/TTV/connection → one.
+        if not _persona_active and getattr(self, "lollmsClient", None) is not None:
+            try:
+                from lollms_client.lollms_personality.lollms_personality import (
+                    BindingToolsBuilder,
+                    resolve_modality_toggles,
+                )
+                # Modality toggles are NOT declared parameters here — they ride in
+                # **kwargs. resolve_modality_toggles() is the single source that
+                # reads them (the flag literals live only in lollms_personality).
+                _modality_toggles = resolve_modality_toggles(kwargs)
+                _media_caps = SimpleNamespace(
+                    enable_image_generation=bool(enable_image_generation),
+                    # Editing follows generation when the caller did not decide.
+                    enable_image_editing=bool(
+                        enable_image_editing
+                        if enable_image_editing is not None
+                        else enable_image_generation
+                    ),
+                    enable_tts=bool(_modality_toggles.get("tts")),
+                    enable_stt=bool(_modality_toggles.get("stt")),
+                    enable_ttm=bool(_modality_toggles.get("ttm")),
+                    enable_ttv=bool(_modality_toggles.get("ttv")),
+                    enable_connection=bool(_modality_toggles.get("connection")),
+                )
+                _binding_tools = BindingToolsBuilder.build_tools(
+                    self.lollmsClient,
+                    _media_caps,
+                    workspace_dir if workspace_dir.exists() else None,
+                )
+                if _binding_tools:
+                    active_tools.update(_binding_tools)
+                    _dbg(
+                        f"[ChatMixin] Admitted {len(_binding_tools)} binding-type tool(s): "
+                        f"{sorted(_binding_tools.keys())}"
+                    )
+            except Exception as _binding_tools_ex:  # noqa: BLE001 - registry must not break a turn
+                trace_exception(_binding_tools_ex)
+                ASCIIColors.warning(
+                    f"[ChatMixin] Binding-type tool admission failed (ignored): {_binding_tools_ex}"
                 )
 
         if debug:
@@ -11268,6 +11608,79 @@ class ChatMixin:
                     "(no tools binding configured) — office doctrine withheld by design."
                 )
 
+        # ── 🎛️ BINDING-MODALITY TOOLSETS (TTI / TTS / STT / TTM / TTV / CONNECTION) ──
+        # The image-generation/edition precedent, generalized to every binding
+        # type. A modality's LCP toolset is mounted ONLY when ALL hold:
+        #   1. its capability TOGGLE is on (legacy flags are absorbed by
+        #      **kwargs on chat() — never declared parameters),
+        #   2. the modality's BINDING is configured on the client,
+        #   3. a DEFAULT model profile exists for it
+        #      (see `is_binding_tool_admitted` — the SAME gate the personality
+        #      tier uses, so both chat surfaces expose identical modalities).
+        # One or two tools per type depending on binding capabilities:
+        # TTI → image_editing_tools, TTM → ttm_tools + song_tools,
+        # TTS/STT/TTV/connection → their single library.
+        _modality_libraries = (
+            ("tti", (("image_editing_tools", _IMAGE_EDITING_TOOL_NAMES),)),
+            ("tts", (("tts_tools", _MEDIA_TTS_TOOL_NAMES),)),
+            ("stt", (("stt_tools", _MEDIA_STT_TOOL_NAMES),)),
+            ("ttm", (("ttm_tools", _MEDIA_TTM_TOOL_NAMES), ("song_tools", _MEDIA_SONG_TOOL_NAMES))),
+            ("ttv", (("ttv_tools", _MEDIA_TTV_TOOL_NAMES),)),
+            ("connection", (("connection_tools", _MEDIA_CONNECTION_TOOL_NAMES),)),
+        )
+        if _lcp_available and not orchestrator_persona:
+            try:
+                from lollms_client.lollms_personality.lollms_personality import (
+                    is_binding_tool_admitted,
+                    resolve_modality_toggles,
+                )
+            except Exception:  # noqa: BLE001 - registry must not break a turn
+                is_binding_tool_admitted = None
+                resolve_modality_toggles = None
+            _modality_toggles = (
+                resolve_modality_toggles(kwargs)
+                if callable(resolve_modality_toggles) else {}
+            )
+            if callable(is_binding_tool_admitted):
+                for _modality, _libs in _modality_libraries:
+                    if not is_binding_tool_admitted(
+                        getattr(self, "lollmsClient", None),
+                        _modality,
+                        _modality_toggles.get(_modality, False),
+                    ):
+                        continue
+                    for _mlib, _mtool_names in _libs:
+                        try:
+                            lcp_binding.mount_tool_library_if_absent(_mlib)
+                            _m_lcp_tools = lcp_binding.to_chat_tool_specs(
+                                discussion_instance=self,
+                                lollms_client_instance=self.lollmsClient,
+                            )
+                            _admitted_media = [
+                                _tn for _tn in _m_lcp_tools
+                                if _tn in _mtool_names
+                            ]
+                            for _tn in _admitted_media:
+                                active_tools[_tn] = _m_lcp_tools[_tn]
+                            if _admitted_media:
+                                ASCIIColors.success(
+                                    f"[ChatMixin] Modality '{_modality}' admitted "
+                                    f"{len(_admitted_media)} tool(s) from '{_mlib}': "
+                                    f"{_admitted_media}"
+                                )
+                            else:
+                                ASCIIColors.warning(
+                                    f"[ChatMixin] Modality library '{_mlib}' mounted but "
+                                    f"exposed no expected tool(s) "
+                                    f"({sorted(_mtool_names)})."
+                                )
+                        except Exception as _mlib_ex:  # noqa: BLE001 - never break a turn
+                            trace_exception(_mlib_ex)
+                            ASCIIColors.warning(
+                                f"[ChatMixin] Failed to mount modality library "
+                                f"'{_mlib}': {_mlib_ex}"
+                            )
+
         # ── 🧰 TOOLSET-EDITING (STAGING) MOUNT ──
         # Mirrors the office-mount contract: pre-authorize the library flag,
         # mount-if-absent, enumerate specs, admit ONLY the `tool_stage_*`
@@ -12575,7 +12988,10 @@ class ChatMixin:
                         f"without its required parameter(s): "
                         f"{', '.join('`' + n + '`' for n in _missing_required)}. "
                         f"The tool was NOT executed. Re-issue the call supplying "
-                        f"all required parameters — {_hint_text}."
+                        f"all required parameters — {_hint_text}. "
+                        f"IMPORTANT: pass each parameter as its OWN XML child tag "
+                        f"(e.g. `<{_missing_required[0]}>value</{_missing_required[0]}>`) — "
+                        f"do NOT use a JSON `params=` attribute or a JSON body, both are ignored."
                     )
                     ASCIIColors.warning(
                         f"[ChatMixin][native] Empty-arguments call to '{tool_name}' "
@@ -13992,7 +14408,21 @@ class ChatMixin:
             # _StreamState skips dispatching it (affected_artefacts remains empty).
             # HOWEVER, a failed SEARCH/REPLACE patch ALSO results in empty affected_artefacts.
             # We must only force-final-answer for TRUE duplicates, not failed patches.
-            if ss.was_action_dispatched() and not ss.tool_trigger and not ss.affected_artefacts and not ss.context_unlock_requested:
+            # ── 🛑 EXCLUDE CONTEXT-VISIBILITY TAGS FROM THE "TRUE DUPLICATE" GATE ──
+            # A context tag (unlock_file/lock_file/hide_file) sets `_action_dispatched`
+            # but produces NO `affected_artefacts` (it mutates visibility, not content).
+            # When such a tag is a legitimate no-op — the file was ALREADY in the
+            # requested visibility state — the continuation branch has ALREADY handled
+            # it (`context_unlock_requested=True`, `noop_context_unlock=True`) and set
+            # the guidance needed for the model to proceed. Reaching this gate with a
+            # context tag is therefore NOT a duplicate artifact: hard-breaking here
+            # (`TRUE DUPLICATE PATH` → `break`, no `<done/>`, no reply) is what made a
+            # no-op `<unlock_file>` silently kill the turn. Skip the duplicate gate for
+            # any context tag and let the continuation path own it.
+            _is_context_tag_dispatch = bool(
+                getattr(ss, "_context_tag_dispatched", False)
+            )
+            if ss.was_action_dispatched() and not ss.tool_trigger and not ss.affected_artefacts and not ss.context_unlock_requested and not _is_context_tag_dispatch:
                 if ss.was_last_dispatch_failed():
                     noncompliance_streak += 1
                     # ── 🛑 SCRATCHPAD RUNAWAY BREAK ──
@@ -14902,7 +15332,10 @@ class ChatMixin:
                         # break actually escalates across cycles.
                         nonlocal_cycle_strikes[0] += 1
                         _cycle_occurrences = nonlocal_cycle_strikes[0]
-                        _CYCLE_HARD_LIMIT = 2
+                        # 2 strikes was too aggressive: one failed tool plus one
+                        # recovery call (a context unlock) already looked like a
+                        # cycle and killed a turn that was still making progress.
+                        _CYCLE_HARD_LIMIT = 3
                         if _cycle_occurrences >= _CYCLE_HARD_LIMIT:
                             _cycle_block = (
                                 f'\n<processing type="tool" title="Tool Execution: {tool_name}">\n'
@@ -15441,7 +15874,24 @@ class ChatMixin:
                             has_error_key = "error" in tool_res and not tool_res.get("success", True)
 
                             if not tool_res.get("success", True) or is_lcp_error or has_error_key:
-                                error_msg = tool_res.get("error", "Unknown tool error")
+                                error_msg = tool_res.get("error")
+                                if not error_msg:
+                                    # A failure dict without an `error` key must NOT
+                                    # collapse to the useless literal "Unknown tool
+                                    # error" — surface what the tool actually returned
+                                    # so the model (and the user) can act on it.
+                                    _status = tool_res.get("status_code")
+                                    try:
+                                        _snapshot = json.dumps(tool_res, default=str)
+                                    except Exception:
+                                        _snapshot = str(tool_res)
+                                    if len(_snapshot) > 800:
+                                        _snapshot = _snapshot[:800] + "…"
+                                    error_msg = (
+                                        f"Tool '{tool_name}' failed without an 'error' field"
+                                        + (f" (status_code={_status})" if _status else "")
+                                        + f". Raw result: {_snapshot}"
+                                    )
 
                                 is_404 = tool_res.get("status_code") == 404
 
@@ -15520,7 +15970,37 @@ class ChatMixin:
                                     and isinstance(tool_res.get("sources"), list)
                                     and bool(tool_res["sources"])
                                 )
-                                if tool_output_tokens > 1500 and not tool_name.startswith("tool_doc_") and not _is_skill_tool and not _is_rag_result:
+                                # ── 📖 CONTENT-DELIVERY READERS ARE NEVER OFFLOADED ──
+                                # Tools whose ENTIRE PURPOSE is to deliver file text to
+                                # the model (read_lines / read_chars / read_file / grep_file)
+                                # must NEVER have their output replaced by an offload stub.
+                                # Doing so is a guaranteed dead-end loop: the model asked
+                                # for content, got a "[SYSTEM: saved to tool_output_*.log —
+                                # use tool_read_lines]" stub, so it calls the reader AGAIN,
+                                # gets another stub, and reports "the tool results are being
+                                # summarized rather than shown to me" (observed live: a
+                                # scratchpad.md read loop). The offload exists to stop a
+                                # huge payload flooding the context — a reader the model
+                                # explicitly chose to call is NOT that case.
+                                _is_content_reader_tool = tool_name in (
+                                    "tool_read_lines",
+                                    "tool_read_chars",
+                                    "tool_read_file",
+                                    "tool_grep_file",
+                                    "tool_grep_files",
+                                    "tool_show_file",
+                                )
+                                # Offload threshold: a payload is only worth offloading when
+                                # it is genuinely large. 1500 tokens is far too low — a modest
+                                # markdown file or a 75-line scratchpad crosses it, so the
+                                # model never sees its own notes. 6000 tokens (~24 KB) still
+                                # protects the context window while letting normal reads pass.
+                                _OFFLOAD_TOKEN_THRESHOLD = 6000
+                                if (tool_output_tokens > _OFFLOAD_TOKEN_THRESHOLD
+                                        and not _is_content_reader_tool
+                                        and not tool_name.startswith("tool_doc_")
+                                        and not _is_skill_tool
+                                        and not _is_rag_result):
                                     is_structured = (
                                         tool_name.startswith("tool_query") or 
                                         tool_name.startswith("tool_execute_python_data") or
@@ -15546,11 +16026,14 @@ class ChatMixin:
                                         self.commit()
 
                                         clean_result_str = (
-                                            f"[SYSTEM: Tool returned {tool_output_tokens} tokens of text. "
-                                            f"It has been saved to '{log_filename}'. Inspect precisely with "
-                                            f"tool_read_lines / tool_read_chars / tool_grep_file on that file "
-                                            f"(line window, char offset, or grep with context), or <unlock_file> it "
-                                            f"to load a portion. Do not re-run the producing tool.]"
+                                            f"[SYSTEM: Tool returned {tool_output_tokens} tokens of text — "
+                                            f"too large to inline verbatim, so it was saved to "
+                                            f"'{log_filename}' in the workspace. Inspect it precisely with "
+                                            f"tool_read_lines / tool_read_chars / tool_grep_file on "
+                                            f"'{log_filename}' (line window, char offset, or grep with "
+                                            f"context). Do NOT re-run the producing tool, and do NOT emit "
+                                            f"<unlock_file> for this log — load only the slice you need with "
+                                            f"tool_read_lines/tool_read_chars.]"
                                         )
 
                                 status_done_line = f"* Completed execution of '{tool_name}' successfully.\n"
@@ -15575,12 +16058,7 @@ class ChatMixin:
                                     else:
                                         ui_log = f"Created/updated '{target_name}' in workspace."
                                     _cb(callback, ui_log, MSG_TYPE.MSG_TYPE_INFO, {"type": "artifact_status", "target": target_name})
-                                    safe_dump = _build_windowed_output_preview(
-                                        full_dump,
-                                        tool_name=tool_name,
-                                        discussion=self,
-                                        client=self.lollmsClient,
-                                    )
+                                    safe_dump = _build_windowed_output_preview(full_dump)
                                     details_block = f"Output Logs:\n{safe_dump}\n"
                                 else:
                                     safe_output = _build_windowed_output_preview(full_dump)
@@ -15726,13 +16204,17 @@ class ChatMixin:
                         # Only an unmistakable runaway (>= _SOFT_FAIL_HARD_LIMIT) is
                         # hard-terminated.
                         _SOFT_FAIL_WARN_AT = 2
-                        _SOFT_FAIL_HARD_LIMIT = 6
+                        _SOFT_FAIL_HARD_LIMIT = 4
                         _soft_fail_warning = ""
                         _is_tag_mode = event_mode in (
                             EventMode.PROCESSING_TAG_MODE,
                             EventMode.MIXED_MODE,
                         )
                         if _fail_attempt >= _SOFT_FAIL_HARD_LIMIT:
+                            # _SOFT_FAIL_HARD_LIMIT lowered to 4 (was 6): a persistent
+                            # identical failure from the SAME tool is a true runaway —
+                            # raising it wasted rounds (e.g. a broken screenshot tool
+                            # retried 6× before the loop gave up).
                             ASCIIColors.error(
                                 f"[ChatMixin][native] The SAME failure from '{tool_name}' "
                                 f"recurred {_fail_attempt} times (params/files vary but the "
@@ -16188,8 +16670,12 @@ class ChatMixin:
                         )
                     for image_guidance in getattr(ss, "image_unlock_guidance", None) or []:
                         envelope_lines.append(f"[IMAGE CONTEXT]\n{image_guidance}")
+                    for already_guidance in getattr(ss, "_already_in_state_guidance", None) or []:
+                        envelope_lines.append(f"[ALREADY IN CONTEXT]\n{already_guidance}")
                     for blocked_guidance in getattr(ss, "_blocked_files_guidance", None) or []:
                         envelope_lines.append(f"[CONTEXT BUDGET]\n{blocked_guidance}")
+                    for empty_guidance in getattr(ss, "_empty_files_guidance", None) or []:
+                        envelope_lines.append(f"[EMPTY FILES]\n{empty_guidance}")
                     if not envelope_lines:
                         envelope_lines.append(
                             "The requested context update completed without any visible content change."
@@ -16201,6 +16687,13 @@ class ChatMixin:
                         noncompliance_streak += 1
                     else:
                         noncompliance_streak = 0
+                        # A real unlock IS forward progress (the agent changed
+                        # the context state on purpose). Without bumping the
+                        # epoch the periodic-cycle guard saw "unlock -> tool ->
+                        # unlock" as an unproductive loop and terminated the turn
+                        # right after a successful context update.
+                        _bump_environment_epoch()
+                        nonlocal_cycle_strikes[0] = 0
                     clean_unlock_text = scrub_processing_and_status_blocks(raw_round_text)
                     virtual_history.append(SimpleNamespace(
                         sender_type="assistant",

@@ -183,21 +183,72 @@ class VibeVoiceBinding(LollmsTTSBinding):
             ASCIIColors.error(f"VibeVoice generation error: {e}")
             raise RuntimeError("VibeVoice generation failed.") from e
 
+    # Fallback catalogue used when the VibeVoice server cannot be reached so
+    # callers always get a usable voice list instead of a silent empty result.
+    FALLBACK_VOICES: List[str] = ["default"]
+
+    FALLBACK_MODELS: List[str] = ["vibevoice"]
+
     def list_voices(self, **kwargs) -> List[str]:
+        """List the voices exposed by the VibeVoice server.
+
+        Starts/attaches to the shared server when allowed and falls back to
+        :attr:`FALLBACK_VOICES` if the server stays unreachable.
+        """
         try:
-            response = requests.get(f"{self.base_url}/list_voices")
+            if self.auto_start_server:
+                self.ensure_server_is_running()
+            response = requests.get(f"{self.base_url}/list_voices", timeout=20)
             response.raise_for_status()
-            return response.json().get("voices", [])
-        except requests.exceptions.RequestException:
-            return []
+            voices = response.json().get("voices", [])
+            return [v for v in voices if isinstance(v, str) and v.strip()] or list(self.FALLBACK_VOICES)
+        except Exception as e:
+            ASCIIColors.warning(f"VibeVoice: could not list voices ({e}); using fallback catalogue.")
+            return list(self.FALLBACK_VOICES)
 
     def list_models(self, **kwargs) -> List[str]:
+        """List the models exposed by the VibeVoice server (fallback on error)."""
         try:
-            response = requests.get(f"{self.base_url}/list_models")
+            response = requests.get(f"{self.base_url}/list_models", timeout=20)
             response.raise_for_status()
-            return response.json().get("models", [])
-        except requests.exceptions.RequestException:
-            return []
+            models = response.json().get("models", [])
+            return [m for m in models if isinstance(m, str) and m.strip()] or list(self.FALLBACK_MODELS)
+        except Exception as e:
+            ASCIIColors.warning(f"VibeVoice: could not list models ({e}); using fallback catalogue.")
+            return list(self.FALLBACK_MODELS)
+
+    def list_voices_for_profile(self, profile: Optional[dict] = None) -> List[str]:
+        """Profile-aware voice catalogue hook."""
+        return self.list_voices()
+
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> dict:
+        """Select the default voice for this binding / profile."""
+        voices = self.list_voices()
+        if voice not in voices:
+            return {
+                "status": False,
+                "message": f"Voice '{voice}' is not available.",
+                "voice": getattr(self, "default_voice", None),
+                "outputs": [{"type": "text", "text": f"Unknown voice '{voice}'."}],
+            }
+        self.default_voice = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
 
     # --- Action Methods (Defined in description.yaml) ---
 

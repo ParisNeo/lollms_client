@@ -64,6 +64,43 @@ class CanvasTTSBinding(LollmsTTSBinding):
             "browser_fr_fr_1"
         ]
 
+    def list_voices_for_profile(self, profile: Optional[dict] = None) -> List[str]:
+        """Profile-aware voice catalogue hook (browser speech aliases)."""
+        return self.list_voices()
+
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> dict:
+        """Select the default browser speech alias for this binding / profile.
+
+        Returns a rich ``outputs`` envelope carrying the live option list so a
+        UI can refresh its voice dropdown after the selection.
+        """
+        voices = self.list_voices()
+        if voice not in voices:
+            return {
+                "status": False,
+                "message": f"Voice '{voice}' is not a known browser speech alias.",
+                "voice": self.default_voice,
+                "outputs": [{"type": "text", "text": f"Unknown voice '{voice}'."}],
+            }
+        self.default_voice = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
+
     def list_models(self, **kwargs) -> List[str]:
         """
         Returns available Canvas TTS integration models.

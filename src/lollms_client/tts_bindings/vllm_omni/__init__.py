@@ -485,6 +485,40 @@ class VllmOmniTTSBinding(LollmsTTSBinding):
         # Fallback: return known presets for this model, or empty list
         return list(MODEL_PRESET_VOICES.get(self.model_name, []))
 
+    def set_voice(self, voice: str, profile: Optional[dict] = None) -> dict:
+        """Select the default voice for this binding / profile.
+
+        Returns a rich ``outputs`` envelope carrying the live option list so a
+        UI can refresh its voice dropdown after the selection.
+        """
+        voices = self.list_voices()
+        if voice not in voices:
+            return {
+                "status": False,
+                "message": f"Voice '{voice}' is not available on this server.",
+                "voice": getattr(self, "default_voice", None),
+                "outputs": [{"type": "text", "text": f"Unknown voice '{voice}'."}],
+            }
+        if hasattr(self, "default_voice"):
+            self.default_voice = voice
+        alias = (profile or {}).get("alias") if isinstance(profile, dict) else None
+        message = f"Voice '{voice}' selected" + (f" for profile '{alias}'." if alias else ".")
+        return {
+            "status": True,
+            "message": message,
+            "voice": voice,
+            "outputs": [
+                {
+                    "type": "options",
+                    "name": "voice",
+                    "label": "Profile voice",
+                    "selected": voice,
+                    "options": [{"value": v, "label": v} for v in voices],
+                },
+                {"type": "text", "text": message},
+            ],
+        }
+
     def list_models(self, **kwargs) -> List[str]:
         """Returns the model currently loaded by the server."""
         return [self.model_name]

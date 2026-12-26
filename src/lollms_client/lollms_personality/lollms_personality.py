@@ -932,6 +932,7 @@ class CapabilityFlags:
     enable_stt: bool = False
     enable_ttm: bool = False  # Text-to-music
     enable_ttv: bool = False  # Text-to-video
+    enable_connection: bool = False  # Send messages via a connection binding
 
     # Desktop UI automation (computer use)
     allow_computer_use: bool = False
@@ -970,6 +971,7 @@ class CapabilityFlags:
             "enable_stt": self.enable_stt,
             "enable_ttm": self.enable_ttm,
             "enable_ttv": self.enable_ttv,
+            "enable_connection": self.enable_connection,
             "allow_computer_use": self.allow_computer_use,
             "enable_computer_use": self.enable_computer_use,
             "enable_sub_agents": self.enable_sub_agents,
@@ -1564,23 +1566,130 @@ class ModelSwitcher:
 # BindingToolsBuilder — Exposes lollms_client bindings as callable tools
 # ===========================================================================
 
+# ── BINDING-CONFIGURATION ADMISSION HELPERS ────────────────────────────────
+# Single source of truth for "may a binding-type tool be exposed?".
+# A modality tool is admitted ONLY when ALL three conditions hold:
+#   1. the binding is CONFIGURED (a live binding object or a declared model
+#      profile registry for that modality),
+#   2. a DEFAULT model profile is available (a profile flagged is_default —
+#      when profiles are declared, one of them must be the default; a host
+#      with a directly-mounted binding and no registry needs no profile),
+#   3. the capability TOGGLE is on.
+# Shared by BindingToolsBuilder (personality chat) and ChatMixin
+# (_resolve_active_tools of the discussion chat) so both surfaces agree.
+_MODALITY_TOGGLE_FLAGS = {
+    "tti": "enable_image_generation",
+    "tts": "enable_tts",
+    "stt": "enable_stt",
+    "ttm": "enable_ttm",
+    "ttv": "enable_ttv",
+    "connection": "enable_connection",
+}
+
+
+def _modality_profile_has_default(registry: Any) -> bool:
+    """True when at least one model profile in ``registry`` is flagged default.
+
+    Accepts both dict-shaped profiles (``{"is_default": True}``) and profile
+    objects exposing an ``is_default`` attribute. A non-mapping registry (mock,
+    lazily-built placeholder) is treated as "no registry declared".
+    """
+    if not registry or not isinstance(registry, dict):
+        return False
+    for profile in registry.values():
+        if isinstance(profile, dict):
+            if profile.get("is_default"):
+                return True
+        elif getattr(profile, "is_default", False):
+            return True
+    return False
+
+
+def _modality_registry_is_usable(registry: Any) -> bool:
+    """True when the registry holds at least one profile the core would mount.
+
+    ``LollmsClient.ensure_<modality>()`` picks the ``is_default`` profile, and
+    when nothing is flagged default it falls back to the FIRST profile. A
+    registry with any profile is therefore usable — requiring an explicit
+    ``is_default`` flag would hide a perfectly working, ACTIVE binding whose
+    DEFAULT slot the user never filled in (the reported "no TTS engine" case).
+    """
+    if not registry or not isinstance(registry, dict):
+        return False
+    return len(registry) > 0
+
+
+def _modality_is_configured(client: Any, modality: str) -> bool:
+    """True when ``modality`` has a live binding object or a profile registry."""
+    if client is None:
+        return False
+    if getattr(client, modality, None) is not None:
+        return True
+    registry = getattr(client, f"{modality}_model_profiles_registry", None)
+    return bool(registry) and isinstance(registry, dict)
+
+
+def _modality_has_default_profile(client: Any, modality: str) -> bool:
+    """True when the modality has a model profile the core can actually mount.
+
+    A declared registry must hold at least one profile: the core prefers an
+    ``is_default`` profile and falls back to the first one, so an ACTIVE binding
+    with an unset DEFAULT slot is still usable. When no registry is declared at
+    all (directly-mounted legacy host) the live binding object IS the default.
+    """
+    registry = getattr(client, f"{modality}_model_profiles_registry", None)
+    if registry and isinstance(registry, dict):
+        return _modality_registry_is_usable(registry)
+    return getattr(client, modality, None) is not None
+
+
+def is_binding_tool_admitted(client: Any, modality: str, toggle: Any) -> bool:
+    """Admission gate for one modality's tool(s): toggle AND binding AND default profile."""
+    if not toggle:
+        return False
+    if not _modality_is_configured(client, modality):
+        return False
+    return _modality_has_default_profile(client, modality)
+
+
+def resolve_modality_toggles(kwargs: Any) -> Dict[str, bool]:
+    """Extract the per-binding-type capability toggles from a ``**kwargs`` bag.
+
+    Modality toggles are legacy-compat flags absorbed by ``**kwargs`` on
+    ``chat()`` (never declared parameters). Callers that need them pass their
+    kwargs here so the flag literals live in ONE place, keeping the chat
+    resolver modality-agnostic.
+    """
+    source = kwargs if isinstance(kwargs, dict) else {}
+    return {
+        modality: bool(source.get(flag, modality == "tti"))
+        for modality, flag in _MODALITY_TOGGLE_FLAGS.items()
+    }
+
+
 class BindingToolsBuilder:
     """
     Builds callable tools from lollms_client's multimodal bindings (TTI, TTS, STT, etc.).
-    Each tool is only registered if the corresponding binding is available and the
-    capability flag is enabled.
+    Each tool is only registered if the corresponding binding is CONFIGURED, a DEFAULT
+    model profile exists for it, and the matching capability toggle is enabled.
     """
 
     @staticmethod
-    def build_tools(client, capabilities=None, workspace_path=None) -> Dict[str, Any]:
-        """Assemble the multimodal binding tools as a ``{name: spec}`` dict.
+    def build_tools(
+        client: Any,
+        capabilities: Optional["CapabilityFlags"] = None,
+        workspace_path: Optional[Path] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        DEPRECATED — the multimodal modality tools now live as LCP toolsets
+        (``lcp/default_tools/tts_tools``, ``stt_tools``, ``ttm_tools``,
+        ``song_tools``, ``ttv_tools``, ``connection_tools``,
+        ``image_editing_tools``), mounted by the chat layer. This builder is
+        kept for the personality tier and backward compatibility; new code
+        should rely on the LCP toolset surface instead.
 
-        DEPRECATED in favour of the LCP toolsets under
-        ``tools_bindings/lcp/default_tools``; kept for external callers, tests,
-        and on-demand ``tool_load_tool`` resolution. Capabilities are honoured
-        when supplied: a modality is only exposed when its binding is live AND
-        the matching capability flag is enabled. Always returns a dict (never
-        ``None``) so callers can safely iterate / ``.update()`` it.
+        Build callable tools for all enabled binding types. Always returns a
+        dict (never ``None``) so callers can safely iterate / ``.update()`` it.
         """
         tools: Dict[str, Any] = {}
         if client is None:
@@ -1591,33 +1700,35 @@ class BindingToolsBuilder:
                 return default
             return bool(getattr(capabilities, flag, default))
 
-        _tti = getattr(client, "tti", None) or bool(
-            getattr(client, "tti_model_profiles_registry", None)
-        )
-        if _tti and (_enabled("enable_image_generation", True) or _enabled("enable_image_editing", False)):
-            if _enabled("enable_image_generation", True):
-                tools["tool_generate_image"] = BindingToolsBuilder._make_tti_generate_tool(
-                    client, workspace_path
-                )
-            if _enabled("enable_image_editing", False):
-                tools["tool_edit_image"] = BindingToolsBuilder._make_tti_edit_tool(
-                    client, workspace_path
-                )
+        # ── TTI (text-to-image): generate + edit, admitted independently ──
+        # `enable_image_editing` follows generation when the caller left it unset.
+        _image_editing_toggle = getattr(capabilities, "enable_image_editing", None)
+        if _image_editing_toggle is None:
+            _image_editing_toggle = _enabled("enable_image_generation", True)
+        if is_binding_tool_admitted(client, "tti", _enabled("enable_image_generation", True)):
+            tools["tool_generate_image"] = BindingToolsBuilder._make_tti_generate_tool(
+                client, workspace_path
+            )
+        if is_binding_tool_admitted(client, "tti", _image_editing_toggle):
+            tools["tool_edit_image"] = BindingToolsBuilder._make_tti_edit_tool(
+                client, workspace_path
+            )
 
-        _tts = getattr(client, "tts", None)
-        if _tts is not None and _enabled("enable_tts"):
+        # ── TTS (text-to-speech) ──
+        if is_binding_tool_admitted(client, "tts", _enabled("enable_tts")):
             tools["tool_text_to_speech"] = BindingToolsBuilder._make_tts_tool(
-                _tts, workspace_path
+                getattr(client, "tts", None), workspace_path
             )
 
-        _stt = getattr(client, "stt", None)
-        if _stt is not None and _enabled("enable_stt"):
+        # ── STT (speech-to-text) ──
+        if is_binding_tool_admitted(client, "stt", _enabled("enable_stt")):
             tools["tool_speech_to_text"] = BindingToolsBuilder._make_stt_tool(
-                _stt, workspace_path
+                getattr(client, "stt", None), workspace_path
             )
 
-        _ttm = getattr(client, "ttm", None)
-        if _ttm is not None and _enabled("enable_ttm"):
+        # ── TTM (text-to-music): music + song under one toggle ──
+        if is_binding_tool_admitted(client, "ttm", _enabled("enable_ttm")):
+            _ttm = getattr(client, "ttm", None)
             tools["tool_generate_music"] = BindingToolsBuilder._make_ttm_tool(
                 _ttm, workspace_path
             )
@@ -1625,19 +1736,20 @@ class BindingToolsBuilder:
                 _ttm, workspace_path
             )
 
-        _ttv = getattr(client, "ttv", None)
-        if _ttv is not None and _enabled("enable_ttv"):
+        # ── TTV (text-to-video) ──
+        if is_binding_tool_admitted(client, "ttv", _enabled("enable_ttv")):
             tools["tool_generate_video"] = BindingToolsBuilder._make_ttv_tool(
-                _ttv, workspace_path
+                getattr(client, "ttv", None), workspace_path
             )
 
-        _connection = getattr(client, "connection", None)
-        if _connection is not None:
+        # ── Connection (message dispatch) — fail-closed behind its own toggle ──
+        if is_binding_tool_admitted(client, "connection", _enabled("enable_connection")):
             tools["tool_send_connection"] = BindingToolsBuilder._make_connection_tool(
                 client
             )
 
         return tools
+
     @staticmethod
     def _make_rag_binding_tools(client, workspace_path: Optional[Path]) -> Dict[str, Any]:
         """Exposes native RAG data store operations as callable agent tools."""

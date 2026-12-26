@@ -36,6 +36,10 @@ text = stt.transcribe_audio("meeting.mp3")
 | `transcribe_diarized_text(...)` | concrete | Diarize + render to a formatted string (via `compose_transcript`). Works for **every** binding through the fallback. |
 | `list_models(...)` | abstract | List supported model names. |
 | `get_zoo()` / `download_from_zoo(...)` | concrete | Optional model catalog/download hooks. |
+| `supports_native_streaming()` | concrete (overridable) | `True` only when the binding overrides streaming with its own engine (default `False`). |
+| `open_stream_session(...)` | concrete (overridable) | Open a **live** (streaming) transcription session. Default = the portable rolling-window session. |
+| `stream_transcribe(chunks, ...)` | concrete (overridable) | Iterate live `StreamingSTTEvent`s over a PCM chunk iterable. |
+| `stream_transcribe_file(path, ...)` | concrete (overridable) | Replay a 16 kHz mono WAV through the streaming pipeline. |
 
 ### Standard `transcribe_audio` signature
 
@@ -492,6 +496,28 @@ Bindings without native diarization (`whispercpp`, `lollms`) still support
 
 ---
 
+## Real-Time (Streaming) Transcription
+
+Every binding also supports **live** transcription with **self-correction** —
+partial text emitted as the speaker talks, with the volatile tail revised as
+more audio arrives. It is a capability **on the binding** and works over the
+batch `transcribe_audio` contract by default:
+
+```python
+session = stt.open_stream_session(on_event=print)   # portable rolling-window session
+session.start()                                     # microphone, or start_push_mode() + feed_pcm()
+for event in stt.stream_transcribe(chunks):         # iterable of 16 kHz mono int16 PCM
+    print(event.kind, event.text)
+```
+
+A binding that ships a **native** streaming protocol overrides
+`supports_native_streaming()` / `open_stream_session()` / `stream_transcribe()`
+and wins everywhere (WebUI adapters, file replay, tools). The event model,
+self-correction algorithm, WebUI SSE/WebSocket adapters, and the agent tool are
+documented in **[STREAMING_STT.md](STREAMING_STT.md)**.
+
+---
+
 ## Extending: Writing a New STT Binding
 
 ```python
@@ -551,6 +577,15 @@ stt.transcribe_diarized_text(path, participants=["Alice","Bob"])
 
 # Diarized + timestamped
 stt.transcribe_diarized_text(path, timestamp=True)
+
+# Live (streaming, self-correcting) — see STREAMING_STT.md
+session = stt.open_stream_session(on_event=print)
+session.start()
+
+# Stream a list of PCM chunks
+for ev in stt.stream_transcribe(chunks):
+    if ev.kind == "final":
+        print(ev.text)
 ```
 
 ---

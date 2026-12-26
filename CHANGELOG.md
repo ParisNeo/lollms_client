@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-26 04:01]
+
+- feat(media): add binding-model STT/TTS discovery and docs
+
 ## [2026-12-24 01:22]
 
 - feat(tts): update audio_cpp runtime and binding logic
