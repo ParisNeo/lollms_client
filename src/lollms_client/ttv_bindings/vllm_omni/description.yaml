@@ -35,8 +35,12 @@ global_input_parameters:
 
   - name: "timeout"
     type: "int"
-    default: 300
-    description: "HTTP request timeout in seconds. Video generation can take several minutes on large models."
+    default: 900
+    description: >
+      HTTP read timeout in seconds for a sync video request. Renders on large models
+      (high step counts, long prompts, long durations) routinely exceed 5 minutes —
+      keep this generous, or set 0 for no read cap. Individual calls may also pass a
+      per-request `timeout` kwarg which overrides this value.
 
 
 model_input_parameters:

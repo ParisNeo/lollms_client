@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-30 01:25]
+
+- feat(ttv): update vllm_omni binding and TTV tools integration
+
 ## [2026-12-28 22:33]
 
 - feat: add MCP tool binding, tiered memory, and expanded agent workflows

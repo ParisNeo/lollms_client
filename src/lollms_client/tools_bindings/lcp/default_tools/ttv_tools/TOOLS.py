@@ -22,6 +22,7 @@ def _resolve_ttv(env: Optional[Any] = None, client: Optional[Any] = None) -> Opt
 def tool_generate_video(
     prompt: str,
     duration_seconds: int = 4,
+    timeout: Optional[int] = None,
     env: Any = None,
     lollms_client_instance: Any = None,
 ) -> Dict[str, Any]:
@@ -30,6 +31,10 @@ def tool_generate_video(
     Args:
         prompt: Description of the desired video.
         duration_seconds: Target duration (binding-capped).
+        timeout: Optional per-request read timeout in seconds for the render.
+            Heavy renders (long prompts, high step counts, long durations) can
+            exceed the binding default; pass a larger value (or 0 for no cap)
+            when the backend needs more time.
     Returns:
         dict with keys: success, output (saved video path), error (when success is False).
     """
@@ -37,7 +42,10 @@ def tool_generate_video(
     if ttv is None:
         return {"success": False, "error": "No TTV binding configured."}
     try:
-        result = ttv.generate_video(prompt=prompt, duration=duration_seconds)
+        call_kwargs: Dict[str, Any] = {"prompt": prompt, "duration": duration_seconds}
+        if timeout is not None:
+            call_kwargs["timeout"] = timeout
+        result = ttv.generate_video(**call_kwargs)
         video_data = getattr(result, "video", None) or getattr(result, "video_data", None) or result
         workspace = Path(getattr(env, "workspace_path", ".")) if env else Path(".")
         workspace.mkdir(parents=True, exist_ok=True)

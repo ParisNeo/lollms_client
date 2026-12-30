@@ -58,7 +58,7 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         default_aspect_ratio: str = "16:9",
         default_duration: float = 4.0,
         default_fps: int = 24,
-        timeout: int = 600,
+        timeout: int = 900,
         debug: bool = False,
         **kwargs,
     ):
@@ -421,6 +421,94 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
             return base64.b64decode(image)
         return image
 
+    # ------------------------------------------------------------------
+    # Shared sync-request plumbing (long-running renders)
+    # ------------------------------------------------------------------
+
+    def _resolve_request_timeout(self, timeout: Optional[float] = None) -> Optional[float]:
+        """
+        Return the timeout (seconds) to use for a generation request.
+
+        A per-request ``timeout`` kwarg overrides the binding-wide ``self.timeout``.
+        ``None`` (or a value <= 0) means "no read cap": the request waits as long
+        as the server keeps the connection open. Video renders routinely exceed
+        five minutes on big models/step counts, so the sync endpoint must not be
+        silently cut off by a small default.
+        """
+        candidate = self.timeout if timeout is None else timeout
+        if candidate is None:
+            return None
+        try:
+            value = float(candidate)
+        except (TypeError, ValueError):
+            ASCIIColors.warning(
+                f"Invalid timeout value {candidate!r}; falling back to {self.timeout}s."
+            )
+            return self.timeout
+        if value <= 0:
+            return None
+        return value
+
+    def _post_sync(
+        self,
+        url: str,
+        data: Dict[str, Any],
+        files: Optional[List[Any]] = None,
+        timeout: Optional[float] = None,
+        label: str = "generation",
+        open_files: Optional[List[Any]] = None,
+    ) -> bytes:
+        """
+        POST to the vLLM-Omni sync video endpoint and return the mp4 bytes.
+
+        Centralizes timeout resolution and turns transport failures into
+        actionable ``RuntimeError``s instead of leaking raw
+        ``requests.exceptions.ReadTimeout`` tracebacks out of the binding.
+
+        ``open_files`` is an optional list of file handles the caller opened for
+        the multipart upload; they are closed here once the request finishes.
+        """
+        effective_timeout = self._resolve_request_timeout(timeout)
+        started = time.monotonic()
+        try:
+            resp = self._session.post(
+                url,
+                data=data,
+                files=files or None,
+                timeout=effective_timeout,
+            )
+            resp.raise_for_status()
+            return resp.content
+        except requests.HTTPError as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            detail = self._extract_error(e.response) if e.response is not None else str(e)
+            raise RuntimeError(
+                f"vLLM-Omni {label} failed [{status}]: {detail}"
+            ) from e
+        except requests.Timeout as e:
+            elapsed = time.monotonic() - started
+            cap = "no cap" if effective_timeout is None else f"{effective_timeout:g}s"
+            raise RuntimeError(
+                f"vLLM-Omni {label} timed out after {elapsed:.0f}s "
+                f"(read timeout: {cap}). The server is still rendering or the "
+                f"request is heavier than the configured timeout allows. "
+                f"Raise the binding 'timeout' (or pass a per-request timeout, "
+                f"e.g. timeout=1800) and retry."
+            ) from e
+        except requests.ConnectionError as e:
+            raise RuntimeError(
+                f"vLLM-Omni {label} could not reach {url!r}: {e}. "
+                f"Check that the vLLM-Omni server is running and reachable."
+            ) from e
+        except requests.RequestException as e:
+            raise RuntimeError(f"vLLM-Omni {label} request failed: {e}") from e
+        finally:
+            for handle in open_files or []:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+
     def generate_video(
         self,
         prompt: str,
@@ -469,21 +557,32 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         url = f"{self.base_url}/v1/videos/sync"
         self._log_curl_equivalent(url, data, None)
 
-        try:
-            resp = self._session.post(
-                url,
-                data=data,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            return resp.content
-        except requests.HTTPError as e:
-            try:
-                detail = resp.json().get("detail", resp.text)
-            except Exception:
-                detail = resp.text
-            raise RuntimeError(f"MiniMax-H3 T2V generation failed [{resp.status_code}]: {detail}") from e
+        return self._post_sync(
+            url,
+            data,
+            timeout=kwargs.get("timeout"),
+            label="text-to-video",
+        )
 
+    def generate_video_from_image(
+        self,
+        image: Union[bytes, str, Path],
+        prompt: str = "",
+        negative_prompt: Optional[str] = None,
+        duration: Optional[float] = None,
+        fps: Optional[int] = None,
+        num_frames: Optional[int] = None,
+        num_inference_steps: int = 30,
+        seed: Optional[int] = None,
+        **kwargs,
+    ) -> bytes:
+        """
+        Image-to-video generation (I2V / FL2VA) from a single reference frame.
+
+        The reference image is persisted to a real temp file and uploaded from a
+        file handle, mirroring ``-F "input_reference=@frame.png;type=image/png"``:
+        the server keys on multipart parts that carry a genuine on-disk filename.
+        """
         print(
             f"[VllmOmniTTVBinding.generate_video_from_image] ENTERED "
             f"(image input type={type(image).__name__})",
@@ -512,7 +611,7 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
 
         data["duration"] = resolved_duration
 
-        extra_params = {
+        extra_params: Dict[str, Any] = {
             "task": "fl2va",
             "duration": resolved_duration,
         }
@@ -521,10 +620,6 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
 
         url = f"{self.base_url}/v1/videos/sync"
 
-        # Persist the reference image to a real temp file on disk and upload it
-        # from that file handle. This mirrors the working curl invocation
-        # ``-F "input_reference=@saif.png;type=image/png"`` exactly: the server
-        # keys on multipart parts that carry a genuine on-disk filename.
         tmp_ref = tempfile.NamedTemporaryFile(
             prefix="vllm_omni_ref_", suffix=".png", delete=False
         )
@@ -539,24 +634,16 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         )
 
         try:
-            with open(tmp_ref.name, "rb") as ref_handle:
-                files = [
-                    ("input_reference", ("start_frame.png", ref_handle, "image/png"))
-                ]
-                resp = self._session.post(
-                    url,
-                    data=data,
-                    files=files,
-                    timeout=self.timeout,
-                )
-            resp.raise_for_status()
-            return resp.content
-        except requests.HTTPError as e:
-            try:
-                detail = resp.json().get("detail", resp.text)
-            except Exception:
-                detail = resp.text
-            raise RuntimeError(f"MiniMax-H3 I2V generation failed [{resp.status_code}]: {detail}") from e
+            ref_handle = open(tmp_ref.name, "rb")
+            files = [("input_reference", ("start_frame.png", ref_handle, "image/png"))]
+            return self._post_sync(
+                url,
+                data,
+                files=files,
+                timeout=kwargs.get("timeout"),
+                label="image-to-video",
+                open_files=[ref_handle],
+            )
         finally:
             try:
                 os.unlink(tmp_ref.name)
@@ -652,19 +739,13 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
             ("audio", (f"voice.{audio_ext}", io.BytesIO(audio_bytes), f"audio/{audio_ext}")),
         ]
 
-        try:
-            resp = self._session.post(
-                f"{self.base_url}/v1/videos/sync",
-                data=data,
-                files=files,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            return resp.content
-        except requests.HTTPError as e:
-            raise RuntimeError(
-                f"MiniMax-H3 lipsync generation failed [{resp.status_code}]: {self._extract_error(resp)}"
-            ) from e
+        return self._post_sync(
+            f"{self.base_url}/v1/videos/sync",
+            data,
+            files=files,
+            timeout=kwargs.get("timeout"),
+            label="lipsync",
+        )
 
     def generate_video_first_and_last_frame(
         self,
@@ -733,20 +814,13 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
             ("input_references", ("end_frame.png", io.BytesIO(end_bytes), "image/png")),
         ]
 
-        try:
-            resp = self._session.post(
-                f"{self.base_url}/v1/videos/sync",
-                data=data,
-                files=files,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            return resp.content
-        except requests.HTTPError as e:
-            raise RuntimeError(
-                f"MiniMax-H3 first/last frame generation failed "
-                f"[{resp.status_code}]: {self._extract_error(resp)}"
-            ) from e
+        return self._post_sync(
+            f"{self.base_url}/v1/videos/sync",
+            data,
+            files=files,
+            timeout=kwargs.get("timeout"),
+            label="first/last-frame",
+        )
 
     def health_check(self) -> bool:
         try:
