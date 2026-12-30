@@ -153,7 +153,50 @@ Command entry keys:
 | `parameters` | List of `{name, type, description, mandatory, required, default, options}`. |
 | `output` | Optional documentation of the returned dict fields. |
 | `callback` | Optional documentation of the progress-callback dict fields. |
-| `templates` | Optional list of `{name, description, size, parameters{}}` presets. A chosen template pre-fills the parameters and lets the command run without prompts. |
+| `validate` | Optional declarative validation rules for the command's arguments. See §1.5. |
+| `templates` | Optional list of `{name, description, size, parameters{}}` presets. A chosen template pre-fills the parameters and lets the command run |
+
+### 1.5 Declarative argument validation — the `validate:` block
+
+A command may carry a `validate:` block describing argument rules in a
+UI-agnostic, host-agnostic way. Any front-end (CLI wizard, GUI dialog, headless
+API consumer) can then reject bad arguments **before** calling the method —
+the validation logic lives in the manifest, not in each consumer.
+
+```yaml
+commands:
+  - name: rotate_key
+    parameters:
+      - name: key_name
+        type: str
+        mandatory: true
+    validate:
+      required_any: [key_name]          # at least one of these must be non-empty
+      pattern:
+        key_name: "^[A-Za-z0-9_-]+$"
+      min_length:
+        key_name: 3
+      max_length:
+        key_name: 64
+      choices:
+        key_name: [prod, staging, dev]  # value must be in this static list
+      custom: check_rotate_key_args     # NAME of a callable on the binding (host resolves it)
+      enforce: true                     # false = rules advisory only
+```
+
+`validate_command_args(command, args)` (in `lollms_command_schema.py`) runs the
+declarative checks and returns a list of human-readable error strings — empty
+when the arguments are valid. It enforces:
+
+- `mandatory` parameters (from the normalized `parameters` list);
+- `required_any` (or `required`): at least one named argument must be non-empty;
+- `pattern` / `min_length` / `max_length` / `choices`, each keyed by parameter name;
+- `custom`: **only reported**, never invoked — the binding (which owns the
+  callable) resolves and runs it if it wants to.
+
+`normalize_command(...)` exposes the normalized block as `command["validate"]`
+(or `None` when the command declares none), so a host can drive a form from it
+without parsing `description.yaml` again.
 
 ---
 
@@ -375,7 +418,7 @@ The `acestep_cpp` (text-to-music) manifest uses a different `callback` vocabular
 When adding a binding or a command:
 
 1. **Declare the tiers** in `description.yaml`: `global_input_parameters`, `model_input_parameters` (canonical), and `commands`. Recover an existing manifest via `git show HEAD:<path>` if it gets damaged — never regenerate it.
-2. **For each command**, set `name`, `title`, `description`, `parameters` (with `type`, `mandatory`, `default`, `options`), and document `output` and `callback` fields. Add `templates` for one-click presets when useful. Mark `interactive: true` if the command will collect parameters mid-run.
+2. **For each command**, set `name`, `title`, `description`, `parameters` (with `type`, `mandatory`, `default`, `options`), document `output` and `callback`, and declare `validate:` rules when the command has non-trivial argument constraints (§1.5). `callback` fields. Add `templates` for one-click presets when useful. Mark `interactive: true` if the command will collect parameters mid-run.
 3. **Implement the method** on the binding with the matching name and parameter names, returning `{"status": bool, "message": str, ...}`. Accept `callback`/`progress_callback` and `request_input` (as optional kwargs) if declared.
 4. **Keep commands idempotent and non-raising** for expected failures.
 5. **Scope by alias** — never build binding config from a catch-all prefix strip; rely on `_binding_config_from_alias`.

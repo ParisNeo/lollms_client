@@ -32,6 +32,32 @@ from typing import Any, Callable, Optional
 from pathlib import Path
 from ascii_colors import ASCIIColors, trace_exception
 
+# ── FIX: ASCII colours `table()` prints AND returns ──────────────────────────
+# ``ASCIIColors.table(...)`` renders the table to stdout as a side effect *and*
+# returns the rendered string. Every call site that then does
+# ``ASCIIColors.rich_print(ASCIIColors.table(...))`` printed the table TWICE
+# (the whole "Parameter │ Value" block was duplicated in the CLI transcript).
+# Wrap ``table()`` once so it becomes a PURE renderer (no side-effect print) —
+# callers keep printing the returned string exactly once.
+def _install_pure_asciicolors_table() -> None:
+    import contextlib as _ctxlib
+    import io as _io
+
+    current = getattr(ASCIIColors, "table", None)
+    if current is None or getattr(current, "_lollms_pure", False):
+        return
+    _raw_table = current
+
+    def _pure_table(*args, **kwargs):
+        with _ctxlib.redirect_stdout(_io.StringIO()):
+            return _raw_table(*args, **kwargs)
+
+    _pure_table._lollms_pure = True
+    ASCIIColors.table = staticmethod(_pure_table)
+
+
+_install_pure_asciicolors_table()
+
 def sync_default_skills_to_user_home() -> Path:
     """Copies default skills bundled with lollms_code into ~/.lollms_client/skills/ and ensures loadable visibility."""
     user_skills_dir = (Path.home() / ".lollms_client" / "skills").resolve()
@@ -99,7 +125,15 @@ APP_DEFAULT_MEMORY_DB = APP_CONFIG_DIR / "memory.db"
 APP_DEFAULT_HANDBAG_DIR = APP_CONFIG_DIR / "handbags"
 
 def get_workspace_sandbox_dir(workspace_path: str | Path) -> Path:
-    return Path(workspace_path).resolve() / ".lollms_code"
+    ws = Path(workspace_path).resolve()
+    # One-time, best-effort migration of a legacy `.lollms_code/` folder into `.lollms/lollms_code/`
+    from lollms_client.drone_workspace import migrate_legacy_drone_dirs
+
+    try:
+        migrate_legacy_drone_dirs(ws)
+    except Exception:
+        pass
+    return ws / ".lollms/lollms_code"
 
 def get_workspace_conversation_file(workspace_path: str | Path) -> Path:
     return get_workspace_sandbox_dir(workspace_path) / "conversation_history.json"
@@ -231,7 +265,7 @@ Sub-agents share the same workspace but have isolated context windows. They are 
 
 [bold yellow]Interactive Commands:[/bold yellow]
   - [cyan]config[/cyan]: Runs the Lollms configuration wizard (changes models, bindings).
-  - [cyan]forget[/cyan]: Permanently wipes the agent's associative memory (use with caution!).
+  - [cyan]forget[/cyan]: List memories and forget selected ones — '/forget', '/forget 1 3', or '/forget all' (with confirmation).
   - [cyan]skills[/cyan]: Lists all stored skills in your `~/.lollms_client/lollms_code/skills/` directory.
   - [cyan]workspace[/cyan]: Switches the active workspace to another directory.
 
@@ -1155,7 +1189,7 @@ def create_client(config: CodeAgentConfig) -> LollmsClient:
     if global_tools_dir.exists():
         tools_folders.append(str(global_tools_dir.resolve()))
 
-    ws_tools_dir = Path(config.workspace_path) / ".lollms_code" / "tools"
+    ws_tools_dir = Path(config.workspace_path) / ".lollms/lollms_code" / "tools"
     if ws_tools_dir.exists():
         tools_folders.append(str(ws_tools_dir.resolve()))
 
@@ -1356,7 +1390,7 @@ You are {name}, a specialized engineering agent.
 
 def ensure_sandbox_structure(config: CodeAgentConfig):
     """Ensures the .lollms_code sandbox exists and cleans transient scripts."""
-    sandbox_dir = Path(config.workspace_path) / ".lollms_code"
+    sandbox_dir = Path(config.workspace_path) / ".lollms/lollms_code"
     scripts_dir = sandbox_dir / "scripts"
     scratchpad = sandbox_dir / "scratchpad.md"
     current_plan = sandbox_dir / "CURRENT.md"
@@ -1436,6 +1470,16 @@ def build_environment_context(config: CodeAgentConfig) -> str:
 - User: `{_user}` | Host: `{_host}` | Working Dir: `{workspace_root}`
 - Execution: Use `python script.py` to run scripts. All relative paths resolve from workspace root '.'.
 - Transient Scripts: Place temporary experiments in `.lollms_code{path_sep}scripts{path_sep}`.
+- YOU ARE ALREADY INSIDE THIS WORKSPACE. You have direct file tools — NEVER ask the user to
+  paste/upload code or to tell you what the project contains. Scout it yourself with
+  `tool_list_files`, `tool_find_files`, `tool_grep_files`, `tool_read_file` / `tool_show_file`
+  (and `tool_show_workspace_tree` for an overview) BEFORE answering any question about the code.
+- SCOUTING IS THE DEFAULT ACTION: a vague request like "what is this code about?" or
+  "explain the project" means: call `tool_show_workspace_tree(folder='', depth=2)` FIRST, then
+  read `README.md` / `pyproject.toml` / the main package, then answer from what you read.
+  Do NOT reply "please provide the code" — you are inside the code, go read it.
+- IF A TOOL CALL FAILS (wrong parameter / bad path): read the error, fix the argument, retry.
+  Never abandon scouting and ask the user because one tool call errored.
 === END ENVIRONMENT CONTEXT ===
 """
 
@@ -1593,7 +1637,7 @@ def create_coding_personality(config: CodeAgentConfig, client: LollmsClient) -> 
         ASCIIColors.rich_print("  [dim]💾 Initializing project-local memory...[/dim]", end="")
         try:
             from lollms_client.lollms_memory import LollmsMemoryManager, MemoryConfig
-            project_memory_db = Path(config.workspace_path) / ".lollms_code" / "memory" / "memory.db"
+            project_memory_db = Path(config.workspace_path) / ".lollms/lollms_code" / "memory" / "memory.db"
             project_memory_db.parent.mkdir(parents=True, exist_ok=True)
 
             personality.memory_manager = LollmsMemoryManager(
@@ -1691,7 +1735,7 @@ def create_coding_personality(config: CodeAgentConfig, client: LollmsClient) -> 
             collected_skill_dirs.append(p_c)
 
     # 3. Workspace-local skills directory (.lollms_code/skills/)
-    ws_skills = Path(config.workspace_path) / ".lollms_code" / "skills"
+    ws_skills = Path(config.workspace_path) / ".lollms/lollms_code" / "skills"
     if ws_skills.exists():
         collected_skill_dirs.append(ws_skills.resolve())
 
@@ -2090,7 +2134,20 @@ class StreamRenderer:
                         from lollms_client.apps.lollms_code.tool_event_dedup import ToolStartDeduper
                         _dedup = ToolStartDeduper()
                         self._tool_start_deduper = _dedup
-                    if not _dedup.should_emit(tool_name, params):
+                    _emit = _dedup.should_emit(tool_name, params)
+                    if getattr(self.config, "debug", False):
+                        import sys as _sys
+                        try:
+                            _sig = _dedup._key(tool_name, params)
+                        except Exception:
+                            _sig = ("?", "?")
+                        print(
+                            f"[LOLLMS_DEBUG] TOOL_START tool={tool_name!r} "
+                            f"params_type={type(params).__name__} sig={str(_sig)[:200]!r} "
+                            f"emit={_emit} renderer_id={id(self):#x} active={len(getattr(_dedup, '_active', set()))}",
+                            file=_sys.stderr, flush=True,
+                        )
+                    if not _emit:
                         return
                 except Exception:
                     pass
@@ -2732,6 +2789,15 @@ class StreamRenderer:
                 ASCIIColors.rich_print(f"\n[cyan]⚡ Dynamic effort scaled to: [bold yellow]{lvl.upper()}[/bold yellow][/cyan]")
                 sys.stdout.flush()
                 return True
+            elif meta and meta.get("type") == "project_memory_updated":
+                facts = meta.get("facts") or []
+                ASCIIColors.rich_print(
+                    f"\n[bold cyan]🧠 Project memory updated ({len(facts)}):[/bold cyan]"
+                )
+                for f in facts:
+                    ASCIIColors.rich_print(f"  [cyan]•[/cyan] {f}")
+                sys.stdout.flush()
+                return True
             else:
                 ASCIIColors.rich_print(f"\n[blue][INFO] {chunk}[/blue]")
                 sys.stdout.flush()
@@ -3175,7 +3241,7 @@ def dump_startup_context(personality: LollmsPersonality, client: LollmsClient):
         if not ws_path:
             return
 
-        debug_dir = ws_path / ".lollms_code" / "_debug_dumps"
+        debug_dir = ws_path / ".lollms/lollms_code" / "_debug_dumps"
         debug_dir.mkdir(parents=True, exist_ok=True)
 
         for item in debug_dir.iterdir():
@@ -3239,6 +3305,172 @@ def dump_startup_context(personality: LollmsPersonality, client: LollmsClient):
         ASCIIColors.info(f"[CLI] 🐛 Startup context dumped to: {debug_log_path}")
     except (AttributeError, OSError, RuntimeError, ValueError) as e:
         ASCIIColors.warning(f"[CLI] Failed to dump startup context: {e}")
+
+#: Memory tiers exposed by /forget (label, key, description).
+_FORGET_TIERS = (
+    ("U", "user", "USER memory — global, cross-project (about you)"),
+    ("P", "personality", "PERSONALITY memory — this persona's own experience"),
+    ("J", "project", "PROJECT memory — this workspace/project"),
+)
+
+
+def _confirm_wipe_all(personality) -> None:
+    """Ask for the explicit CONFIRM WIPE and wipe every memory area."""
+    ASCIIColors.red("\n  ⚠️  WARNING: You are about to PERMANENTLY DELETE ALL agent memories.")
+    ASCIIColors.red("  This includes user preferences, learned facts, and episodic history.")
+    ASCIIColors.yellow("  Type 'CONFIRM WIPE' to proceed, or anything else to abort.")
+    try:
+        confirm = input("  ❓ Confirmation> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        ASCIIColors.yellow("\n  ❌ Wipe aborted.")
+        return
+    if confirm == "CONFIRM WIPE":
+        if hasattr(personality, "wipe_all_memories") and personality.wipe_all_memories():
+            ASCIIColors.red("  🧠 All episodic and associative memories have been permanently wiped.")
+        else:
+            ASCIIColors.yellow("  Memory manager not initialized or failed to wipe.")
+    else:
+        ASCIIColors.green("  ✅ Wipe aborted. Memories are safe.")
+
+
+def _pick_forget_tier(arg: str) -> str | None:
+    """Step 1 of /forget — ask WHICH memory tier, or parse it from the argument.
+
+    Returns one of "user" | "personality" | "project" | "all", or None (cancel).
+    """
+    if arg:
+        first = arg.split()[0].lower()
+        alias = {
+            "u": "user", "user": "user", "global": "user",
+            "p": "personality", "pers": "personality", "personality": "personality",
+            "j": "project", "project": "project", "proj": "project",
+            "all": "all",
+        }
+        if first in alias:
+            return alias[first]
+
+    ASCIIColors.cyan("\n  🧠 Which memory tier do you want to forget from?")
+    for tag, key, desc in _FORGET_TIERS:
+        ASCIIColors.rich_print(f"    [bold cyan]{tag}[/bold cyan] — {desc}")
+    ASCIIColors.rich_print("    [bold red]A[/bold red] — ALL memory tiers (wipes everything)")
+    ASCIIColors.yellow("  Enter U / P / J / A, or 'cancel'.")
+    try:
+        choice = input("  ❓ Tier> ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        ASCIIColors.yellow("\n  ❌ Forget aborted.")
+        return None
+    mapping = {
+        "u": "user", "user": "user", "global": "user",
+        "p": "personality", "pers": "personality", "personality": "personality",
+        "j": "project", "project": "project", "proj": "project",
+        "a": "all", "all": "all",
+    }
+    return mapping.get(choice)
+
+
+def _handle_forget_command(personality, user_input: str) -> None:
+    """Selective memory deletion — two steps: pick the tier, then pick entries.
+
+    Usage:
+      /forget              → ask the tier, list it, then pick indices (or 'all')
+      /forget user         → skip step 1 for that tier
+      /forget 2 5          → delete entries 2 and 5 (from the current listing)
+      /forget all          → wipe every memory (requires CONFIRM WIPE)
+    """
+    if personality is None or not hasattr(personality, "list_memories"):
+        ASCIIColors.yellow("  Personality does not support memory management.")
+        return
+
+    arg = user_input.strip()[len("/forget"):].strip()
+
+    # ── /forget all → explicit wipe of every tier ──────────────────────
+    if arg.lower() in ("all", "a"):
+        _confirm_wipe_all(personality)
+        return
+
+    # ── direct indices ("/forget 2 5") → delete from all listed memories ──
+    if arg and all(tok.isdigit() for tok in arg.replace(",", " ").split()):
+        entries = personality.list_memories()
+        if not entries:
+            ASCIIColors.info("  🧠 No memories to forget.")
+            return
+        wanted = {int(tok) for tok in arg.replace(",", " ").split()}
+        by_index = {e["index"]: e for e in entries}
+        selected = [by_index[i] for i in sorted(wanted) if i in by_index]
+        if not selected:
+            ASCIIColors.yellow("  None of those indices matched a memory. Nothing forgotten.")
+            return
+        deleted = personality.forget_memories(selected)
+        for e in selected:
+            snippet = str(e.get("content", "")).replace("\n", " ")[:90]
+            ASCIIColors.red(f"  🗑️  Forgot: {snippet}")
+        ASCIIColors.success(f"  ✅ {deleted} memory(ies) forgotten.")
+        return
+
+    # ── STEP 1: which tier? ───────────────────────────────────────────
+    tier = _pick_forget_tier(arg)
+    if not tier:
+        ASCIIColors.green("  ✅ Nothing forgotten.")
+        return
+    if tier == "all":
+        _confirm_wipe_all(personality)
+        return
+
+    # ── STEP 2: list that tier only ───────────────────────────────────
+    all_entries = personality.list_memories()
+    entries = [e for e in all_entries if e.get("source") == tier]
+    if not entries:
+        ASCIIColors.info(f"  🧠 No memories in the '{tier}' tier.")
+        return
+
+    tag = {"user": "U", "personality": "P", "project": "J"}.get(tier, "?")
+    ASCIIColors.cyan(f"\n  🧠 {len(entries)} memories in the '{tier}' tier:")
+    for e in entries:
+        imp = float(e.get("importance") or 0.0)
+        content = str(e.get("content", "")).replace("\n", " ")
+        if len(content) > 100:
+            content = content[:97] + "…"
+        ASCIIColors.rich_print(f"  [bold cyan]{e['index']:>3}.[/bold cyan] [{tag}] [dim]({imp:.0%})[/dim] {content}")
+    ASCIIColors.yellow(
+        "\n  Enter the numbers to forget (e.g. '1 3' or '1,3'), 'all' to forget this whole tier, or 'cancel'."
+    )
+    try:
+        choice = input("  ❓ Forget> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        ASCIIColors.yellow("\n  ❌ Forget aborted.")
+        return
+
+    if not choice or choice.lower() in ("cancel", "abort", "none", "n"):
+        ASCIIColors.green("  ✅ Nothing forgotten.")
+        return
+    if choice.lower() in ("all", "a"):
+        deleted = personality.forget_memories(entries)
+        for e in entries:
+            snippet = str(e.get("content", "")).replace("\n", " ")[:90]
+            ASCIIColors.red(f"  🗑️  Forgot: {snippet}")
+        ASCIIColors.success(f"  ✅ {deleted} memory(ies) forgotten from the '{tier}' tier.")
+        return
+
+    wanted: set[int] = set()
+    for tok in choice.replace(",", " ").split():
+        if tok.isdigit():
+            wanted.add(int(tok))
+    if not wanted:
+        ASCIIColors.yellow("  No valid memory numbers selected. Nothing forgotten.")
+        return
+
+    by_index = {e["index"]: e for e in entries}
+    selected = [by_index[i] for i in sorted(wanted) if i in by_index]
+    if not selected:
+        ASCIIColors.yellow("  None of those indices matched a memory in this tier. Nothing forgotten.")
+        return
+
+    deleted = personality.forget_memories(selected)
+    for e in selected:
+        snippet = str(e.get("content", "")).replace("\n", " ")[:90]
+        ASCIIColors.red(f"  🗑️  Forgot: {snippet}")
+    ASCIIColors.success(f"  ✅ {deleted} memory(ies) forgotten.")
+
 
 def _advanced_prompt(history: PersistentHistory, commands: list[str]) -> str | None:
     """
@@ -4057,31 +4289,12 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
             show_interactive_help()
             continue
 
-        if user_input.lower() == "/forget":
-            ASCIIColors.red("\n  ⚠️  WARNING: You are about to PERMANENTLY DELETE ALL agent memories.")
-            ASCIIColors.red("  This includes user preferences, learned facts, and episodic history.")
-            ASCIIColors.yellow("  Type 'CONFIRM WIPE' to proceed, or anything else to abort.")
-
-            try:
-                confirm = input("  ❓ Confirmation> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                ASCIIColors.yellow("\n  ❌ Wipe aborted.")
-                continue
-
-            if confirm == "CONFIRM WIPE":
-                if personality and hasattr(personality, "wipe_all_memories"):
-                    if personality.wipe_all_memories():
-                        ASCIIColors.red("  🧠 All episodic and associative memories have been permanently wiped.")
-                    else:
-                        ASCIIColors.yellow("  Memory manager not initialized or failed to wipe.")
-                else:
-                    ASCIIColors.yellow("  Personality does not support memory wiping.")
-            else:
-                ASCIIColors.green("  ✅ Wipe aborted. Memories are safe.")
+        if user_input.lower() == "/forget" or user_input.lower().startswith("/forget "):
+            _handle_forget_command(personality, user_input)
             continue
 
         if user_input.lower() in ("/plan", "/current"):
-            plan_file = Path(config.workspace_path) / ".lollms_code" / "CURRENT.md"
+            plan_file = Path(config.workspace_path) / ".lollms/lollms_code" / "CURRENT.md"
             if plan_file.exists():
                 content = plan_file.read_text(encoding="utf-8", errors="ignore")
                 ASCIIColors.panel(
@@ -4094,7 +4307,7 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
             continue
 
         if user_input.lower() in ("/scratchpad", "/scratch"):
-            scratch_file = Path(config.workspace_path) / ".lollms_code" / "scratchpad.md"
+            scratch_file = Path(config.workspace_path) / ".lollms/lollms_code" / "scratchpad.md"
             if scratch_file.exists():
                 content = scratch_file.read_text(encoding="utf-8", errors="ignore")
                 ASCIIColors.panel(
@@ -4190,7 +4403,7 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
                 ASCIIColors.yellow("  No tools mounted in active session.")
             else:
                 h_tools = [t for t in active_tools if t.get("is_handbag")]
-                p_tools = [t for t in active_tools if t.get("source_file") and ".lollms_code" in t["source_file"]]
+                p_tools = [t for t in active_tools if t.get("source_file") and ".lollms/lollms_code" in t["source_file"]]
                 b_tools = [t for t in active_tools if t not in h_tools and t not in p_tools]
 
                 ASCIIColors.rule("[bold cyan]🛠️ Active Session Tools[/bold cyan]")
@@ -4437,7 +4650,7 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
                     except Exception as ex:
                         ASCIIColors.warning(f"Failed to read memory zones: {ex}")
 
-                dump_p = Path(config.workspace_path) / ".lollms_code" / "_debug_dumps" / "last_context_preview.log"
+                dump_p = Path(config.workspace_path) / ".lollms/lollms_code" / "_debug_dumps" / "last_context_preview.log"
                 dump_p.parent.mkdir(parents=True, exist_ok=True)
                 dump_p.write_text(full_sys + "\n\n" + (ws_ctx or ""), encoding="utf-8")
                 ASCIIColors.info(f"Full system prompt & context dumped to: {dump_p}")

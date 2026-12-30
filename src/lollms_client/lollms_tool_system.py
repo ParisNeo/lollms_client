@@ -218,13 +218,28 @@ def from_native_tool_calls(tool_calls: Iterable[Any]) -> List[Dict[str, Any]]:
                 call_id = getattr(tc, "id", None)
             if not name:
                 continue
+            # ── Recover a call-expression name written into `function.name` ──
+            # A small model sometimes emits the whole Python call as the native
+            # function name (`tool_show_workspace_tree(folder='')`) with empty
+            # `arguments`. Left verbatim, that name matches no tool, nothing
+            # runs, and the model loops forever re-emitting the dead call.
+            from lollms_client.lollms_tool_call_format import (
+                _normalize_call_expression_head,
+            )
+            name_str, head_params = _normalize_call_expression_head(str(name))
             try:
                 params = json.loads(raw_args) if raw_args else {}
             except (json.JSONDecodeError, TypeError):
                 params = {"raw": raw_args}
             if not isinstance(params, Mapping):
                 params = {"value": params}
-            entry: Dict[str, Any] = {"name": str(name), "parameters": dict(params)}
+            if head_params:
+                # Explicit `arguments` JSON wins over recovered head params,
+                # but when arguments is empty/{} the head is all we have.
+                merged = dict(head_params)
+                merged.update(dict(params))
+                params = merged
+            entry: Dict[str, Any] = {"name": str(name_str), "parameters": dict(params)}
             if call_id:
                 entry["id"] = str(call_id)
             out.append(entry)
@@ -247,9 +262,24 @@ _LEGACY_PARAMETER_RE = re.compile(
     r"<parameter\b[^>]*\bname\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</parameter\s*>",
     re.DOTALL | re.IGNORECASE,
 )
+# The name attribute may carry a Python call expression with its own quotes
+# (`<tool name="tool_show_workspace_tree(folder='')">`). Match a quoted value
+# whose body may contain the OTHER quote kind, so the name is not truncated at
+# the inner apostrophe.
 _TOOL_OPEN_NAME_ATTR_RE = re.compile(
-    r"<tool\b[^>]*\bname\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE
+    r"<tool\b[^>]*\bname\s*=\s*"
+    r"(?:\"(?P<dq>(?:[^\"\\]|\\.)*)\"|'(?P<sq>(?:[^'\\]|\\.)*)')",
+    re.IGNORECASE,
 )
+_TOOL_OPEN_NAME_GROUP_ERROR = "named groups only — use .group('dq') / .group('sq')"
+
+
+def _opener_name_attr(opener: str) -> str:
+    """Extract the ``name`` attribute from a ``<tool …>`` opener, quote-safe."""
+    m = _TOOL_OPEN_NAME_ATTR_RE.search(opener or "")
+    if not m:
+        return ""
+    return (m.group("dq") if m.group("dq") is not None else m.group("sq") or "").strip()
 
 
 def _legacy_parse(inner_body: str) -> Optional[Dict[str, Any]]:
@@ -312,8 +342,7 @@ def parse_tool_call_block(
         inner_body = raw_block.split(">", 1)[1] if ">" in raw_block else ""
 
     # Tool name from the opener (`<tool name="…">`) — used for typed coercion.
-    name_attr = _TOOL_OPEN_NAME_ATTR_RE.search(opener or "")
-    opener_name = name_attr.group(1).strip() if name_attr else (tool_name_hint or "")
+    opener_name = _opener_name_attr(opener or "") or (tool_name_hint or "")
     types = {}
     if param_types_by_tool and opener_name:
         types = dict(param_types_by_tool.get(opener_name) or {})

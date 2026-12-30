@@ -74,3 +74,5 @@ if __name__ == "__main__":
 - `test_discussion.py`: A smoke test for the `LollmsDiscussion` package, demonstrating in-memory and DB-backed chats, as well as artefact management.
 - `llama_cpp_server_example.py`: Basic usage specific to the local `llama_cpp_server` binding.
 - `ollama_vision_flux_klein_loop.py`: Demonstrates a multimodal loop using Ollama for vision and Flux for image generation.
+- `google_workspace_oauth.py` + `gmail_mcp_secrets_agent_example.py`: Deployer-managed Google OAuth (browser consent) → tokens stored in the secret binding → Gmail Google-hosted MCP queried for the last 15 received emails. See `docs/GOOGLE_WORKSPACE_OAUTH_MCP.md`.
+- `mcp_secrets_personality_example.py`: Per-personality security profile authenticating an MCP server (secret reference only, never a literal credential).

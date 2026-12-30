@@ -1,0 +1,63 @@
+
+title: Argon2id Encrypted Vault Secret Binding
+author: ParisNeo
+creation_date: 2026-12-26
+last_update_date: 2026-12-26
+description: >
+  Passphrase-protected local secret vault. Secrets are stored in a single
+  AES-256-GCM-encrypted file whose key is derived from the user's passphrase
+  via Argon2id (memory-hard KDF). The vault starts locked and is opened by an
+  interactive passphrase prompt or programmatically via unlock(passphrase=...).
+  An optional idle timeout auto-relocks after inactivity.
+
+global_input_parameters:
+  - name: vault_path
+    type: str
+    default: ""
+    description: "Path to the encrypted blob. Defaults to <lollms_data_folder>/secrets/vault.bin."
+    mandatory: false
+  - name: idle_timeout_seconds
+    type: int
+    default: 0
+    description: "Auto-lock the vault after this many seconds of inactivity (0 = disabled)."
+    mandatory: false
+  - name: argon2_time_cost
+    type: int
+    default: 3
+    description: "Argon2id time cost (iterations)."
+    mandatory: false
+  - name: argon2_memory_cost
+    type: int
+    default: 65536
+    description: "Argon2id memory cost in KiB."
+    mandatory: false
+  - name: argon2_parallelism
+    type: int
+    default: 4
+    description: "Argon2id parallelism (lanes)."
+    mandatory: false
+
+model_input_parameters:
+  - name: profiles
+    type: dict
+    description: >
+      Named profiles: {profile_name: {backend_hint, mcp_matrix, extra}}.
+      The mcp_matrix maps MCP server ids to secret references (keys only).
+    mandatory: false
+
+commands:
+  - name: unlock_vault
+    description: "Unlock the vault with a passphrase."
+    interactive: true
+  - name: lock_vault
+    description: "Lock the vault, wiping the master key from memory."
+    interactive: false
+  - name: rotate_key
+    description: "Re-encrypt the vault under a new passphrase."
+    interactive: true
+  - name: test_profile
+    description: "Resolve every MCP reference in a profile (values redacted)."
+    interactive: true
+  - name: list_profiles
+    description: "List registered profiles."
+    interactive: false

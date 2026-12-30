@@ -152,6 +152,7 @@ def normalize_command(cmd: Any, *, scope: str, invocable: bool) -> Dict[str, Any
         co_commands = [cmd["co_command"]] if cmd.get("co_command") else []
     output = cmd.get("output")
     callback = cmd.get("callback")
+    validate = _normalize_validation_block(cmd.get("validate"))
     return {
         "name": name,
         "title": str(cmd.get("title") or name),
@@ -161,10 +162,121 @@ def normalize_command(cmd: Any, *, scope: str, invocable: bool) -> Dict[str, Any
         "parameters": [normalize_parameter(p) for p in (cmd.get("parameters") or [])],
         "output": [normalize_output_field(p) for p in output] if output else None,
         "callback": [normalize_output_field(p) for p in callback] if callback else None,
+        "validate": validate,
         "templates": templates,
         "co_commands": co_commands,
         "invocable": bool(name) and invocable,
     }
+
+
+def _normalize_validation_block(raw: Any) -> Optional[Dict[str, Any]]:
+    """Normalizes a command's optional ``validate:`` declaration.
+
+    A binding may declare validation *rules* for its command's parameters in
+    ``description.yaml`` so that any host (CLI wizard, GUI dialog, headless API
+    consumer) can reject bad arguments before invoking the method::
+
+        commands:
+          - name: rotate_key
+            parameters: [...]
+            validate:
+              # optional: named rules, applied in order
+              required_any: [key_name]
+              pattern:
+                key_name: "^[A-Za-z0-9_-]+$"
+              min_length:
+                key_name: 3
+              custom: check_rotate_key_args   # callable name on the binding, if any
+
+    Returns the normalized dict (always a dict when a declaration exists) or
+    ``None`` when the command carries no ``validate:`` block. Unknown keys are
+    preserved so hosts can read their own custom rules without a schema bump.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return {"enforce": bool(raw)}
+    if isinstance(raw, str):
+        return {"custom": raw}
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for k, v in raw.items():
+        key = str(k)
+        if key in ("required_any", "required") and isinstance(v, list):
+            out[key] = [str(x) for x in v if str(x).strip()]
+        elif key in ("pattern", "min_length", "max_length", "choices") and isinstance(v, dict):
+            out[key] = {str(pk): pv for pk, pv in v.items()}
+        elif key == "custom" and isinstance(v, str):
+            out[key] = v.strip()
+        elif key == "enforce":
+            out[key] = bool(v)
+        else:
+            out[key] = v
+    return out
+
+
+def validate_command_args(command: Dict[str, Any], args: Dict[str, Any]) -> List[str]:
+    """Validates ``args`` against a normalized command declaration.
+
+    Returns a list of human-readable error strings (empty = valid). The check
+    is purely declarative and never invokes binding code: it enforces
+    ``mandatory`` parameters plus the command's ``validate:`` rules
+    (``required_any``, ``pattern``, ``min_length``, ``max_length``, ``choices``).
+
+    ``custom`` is a hook NAME only — the caller (which owns the binding) is the
+    one that resolves and calls it; this function merely reports its presence.
+    """
+    errors: List[str] = []
+    if not isinstance(command, dict):
+        return errors
+    args = args if isinstance(args, dict) else {}
+
+    # 1) mandatory parameters (from the normalized `parameters` list)
+    for p in command.get("parameters") or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("mandatory") and args.get(p.get("name")) in (None, ""):
+            errors.append(f"Parameter '{p.get('name')}' is required.")
+
+    # 2) declared `validate:` rules
+    rules = command.get("validate")
+    if not isinstance(rules, dict):
+        return errors
+
+    required_any = rules.get("required_any") or rules.get("required") or []
+    if required_any and not any(args.get(k) not in (None, "") for k in required_any):
+        errors.append(
+            f"At least one of {', '.join(str(k) for k in required_any)} is required."
+        )
+
+    for rule_name in ("pattern", "min_length", "max_length", "choices"):
+        per_arg = rules.get(rule_name)
+        if not isinstance(per_arg, dict):
+            continue
+        for pname, rule in per_arg.items():
+            val = args.get(pname)
+            if val in (None, ""):
+                continue
+            if rule_name == "pattern":
+                import re
+                try:
+                    if not re.match(str(rule), str(val)):
+                        errors.append(f"Parameter '{pname}' must match pattern {rule}.")
+                except re.error:
+                    errors.append(f"Invalid pattern declared for '{pname}': {rule}")
+            elif rule_name == "min_length":
+                if len(str(val)) < int(rule):
+                    errors.append(f"Parameter '{pname}' must be at least {rule} characters long.")
+            elif rule_name == "max_length":
+                if len(str(val)) > int(rule):
+                    errors.append(f"Parameter '{pname}' must be at most {rule} characters long.")
+            elif rule_name == "choices":
+                choices = rule if isinstance(rule, (list, tuple)) else [rule]
+                if val not in choices:
+                    errors.append(f"Parameter '{pname}' must be one of: {', '.join(map(str, choices))}.")
+
+    return errors
 
 
 def iter_declared_commands(description: Dict[str, Any]) -> List[tuple]:

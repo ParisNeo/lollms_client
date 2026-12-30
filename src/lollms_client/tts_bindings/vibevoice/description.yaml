@@ -7,7 +7,7 @@ description: |
   VibeVoice is a low-latency, real-time speech synthesis binding designed for 
   conversational AI. It supports immediate audio streaming and session management.
 
-input_parameters:
+global_input_parameters:
   - name: "host"
     type: "str"
     default: "localhost"
@@ -35,7 +35,7 @@ generate_audio_parameters:
     description: "Speech speed multiplier."
 
 # ACTIONS DEFINITION
-actions:
+commands:
   - name: start_conversation
     title: "Start Conversation Session"
     description: "Initializes a real-time conversation session, warming up the model buffer."

@@ -173,7 +173,7 @@ class ChatSession:
 
     @classmethod
     def get_sessions_dir(cls, workspace_path: str) -> Path:
-        s_dir = Path(workspace_path).resolve() / ".lollms_code" / "sessions"
+        s_dir = Path(workspace_path).resolve() / ".lollms/lollms_code" / "sessions"
         s_dir.mkdir(parents=True, exist_ok=True)
         return s_dir
 
@@ -255,7 +255,7 @@ class ChatSession:
             return True
 
         # Check turn checkpoint on disk
-        p_chk = Path(self.prefs.workspace_path).resolve() / ".lollms_code" / "turn_checkpoint.json"
+        p_chk = Path(self.prefs.workspace_path).resolve() / ".lollms/lollms_code" / "turn_checkpoint.json"
         if p_chk.exists():
             try:
                 c_data = json.loads(p_chk.read_text(encoding="utf-8"))
@@ -323,7 +323,7 @@ class ChatSession:
             return False
 
     def get_prompt_history_path(self) -> Path:
-        return Path(self.prefs.workspace_path).resolve() / ".lollms_code" / "prompt_history.json"
+        return Path(self.prefs.workspace_path).resolve() / ".lollms/lollms_code" / "prompt_history.json"
 
     def load_prompt_history(self) -> None:
         p = self.get_prompt_history_path()
@@ -1058,7 +1058,7 @@ def build_chat_page(
                         with ui.row().classes(f"w-full items-center justify-between px-3 py-2 border-b {BORDER} shrink-0"):
                             with ui.row().classes("items-center gap-1.5"):
                                 ui.label("📚 Sub-Workspace").classes(f"text-xs font-bold {STRONG}")
-                                ui.button(icon="folder_open", on_click=lambda: open_workspace_in_explorer(str(Path(prefs.workspace_path).resolve() / ".lollms_code" / "sub_workspace"))).props(
+                                ui.button(icon="folder_open", on_click=lambda: open_workspace_in_explorer(str(Path(prefs.workspace_path).resolve() / ".lollms/lollms_code" / "sub_workspace"))).props(
                                     "flat round dense size=xs text-color=emerald"
                                 ).tooltip("Open sub_workspace in system file explorer")
                             with ui.row().classes("gap-0.5"):
@@ -2136,7 +2136,7 @@ def build_chat_page(
         debug_log.clear()
         message_refs.clear()
         ws_root = Path(prefs.workspace_path).resolve()
-        current_md = ws_root / ".lollms_code" / "CURRENT.md"
+        current_md = ws_root / ".lollms/lollms_code" / "CURRENT.md"
         if current_md.exists():
             try:
                 current_md.write_text("# Current Task\n\nNo active task plan defined yet.\n", encoding="utf-8")
@@ -2144,7 +2144,7 @@ def build_chat_page(
                 pass
 
         # Wipe ephemeral scratchpad on new session
-        scratchpad_md = ws_root / ".lollms_code" / "scratchpad.md"
+        scratchpad_md = ws_root / ".lollms/lollms_code" / "scratchpad.md"
         if scratchpad_md.exists():
             try:
                 scratchpad_md.write_text("# Scratchpad\n\n(Empty - session notes only)\n", encoding="utf-8")
@@ -2200,7 +2200,7 @@ def build_chat_page(
                     def _save_plan():
                         try:
                             ws = Path(prefs.workspace_path).resolve()
-                            plan_file = ws / ".lollms_code" / "CURRENT.md"
+                            plan_file = ws / ".lollms/lollms_code" / "CURRENT.md"
                             plan_file.parent.mkdir(parents=True, exist_ok=True)
                             new_text = plan_editor.value or ""
                             plan_file.write_text(new_text, encoding="utf-8")
@@ -2272,7 +2272,7 @@ def build_chat_page(
                     def _save_scratchpad():
                         try:
                             ws = Path(prefs.workspace_path).resolve()
-                            scratch_file = ws / ".lollms_code" / "scratchpad.md"
+                            scratch_file = ws / ".lollms/lollms_code" / "scratchpad.md"
                             scratch_file.parent.mkdir(parents=True, exist_ok=True)
                             new_text = scratch_editor.value or ""
                             scratch_file.write_text(new_text, encoding="utf-8")
@@ -3775,7 +3775,7 @@ def build_chat_page(
             debug_log.clear()
             message_refs.clear()
             ws_root = Path(prefs.workspace_path).resolve()
-            current_md = ws_root / ".lollms_code" / "CURRENT.md"
+            current_md = ws_root / ".lollms/lollms_code" / "CURRENT.md"
             if current_md.exists():
                 try:
                     current_md.write_text("# Current Task\n\nNo active task plan defined yet.\n", encoding="utf-8")
@@ -3783,7 +3783,7 @@ def build_chat_page(
                     pass
 
             # Wipe ephemeral scratchpad on clear
-            scratchpad_md = ws_root / ".lollms_code" / "scratchpad.md"
+            scratchpad_md = ws_root / ".lollms/lollms_code" / "scratchpad.md"
             if scratchpad_md.exists():
                 try:
                     scratchpad_md.write_text("# Scratchpad\n\n(Empty - session notes only)\n", encoding="utf-8")
@@ -4091,7 +4091,7 @@ def build_chat_page(
 
     from nicegui import run as _nicegui_run  # local import: only this block needs it
 
-    IGNORED_NAMES = {"__pycache__", ".git", ".venv", "venv", "node_modules", ".lollms_code"}
+    IGNORED_NAMES = {"__pycache__", ".git", ".venv", "venv", "node_modules", ".lollms/lollms_code"}
     MAX_ENTRIES_PER_DIR = 1500   # hard cap so one huge/broken folder can't stall the page
     MAX_SEARCH_HITS = 300
 

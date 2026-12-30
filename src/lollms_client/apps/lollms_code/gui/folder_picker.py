@@ -268,7 +268,7 @@ async def _open_in_app_file_picker(title: str, start_dir: Optional[str]) -> Opti
                 try:
                     entries = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
                     for entry in entries:
-                        if entry.name.startswith(".") and entry.name not in (".lollms_code",):
+                        if entry.name.startswith(".") and entry.name not in (".lollms/lollms_code",):
                             continue
                         if entry.is_dir():
                             with ui.row().classes("w-full items-center gap-2 px-2 py-1 hover:bg-slate-100 dark:hover:bg-slate-800 rounded cursor-pointer").on(
@@ -343,7 +343,7 @@ async def _open_in_app_directory_picker(title: str, start_dir: Optional[str]) ->
                     if not subdirs:
                         ui.label("(No subdirectories)").classes("text-xs text-slate-400 italic p-2")
                     for d in subdirs:
-                        if d.name.startswith(".") and d.name not in (".lollms_code",):
+                        if d.name.startswith(".") and d.name not in (".lollms/lollms_code",):
                             continue
                         with ui.row().classes("w-full items-center gap-2 px-2 py-1 hover:bg-slate-100 dark:hover:bg-slate-800 rounded cursor-pointer").on(
                             "click", lambda p=d: refresh_listing(p)

@@ -8,7 +8,7 @@ description: |
   It authenticates with Suno using your browser cookie, maintains an active session automatically, and proxies generation requests to Suno's internal API.
 
 
-input_parameters:
+global_input_parameters:
   - name: "cookie"
     type: "str"
     default: ""

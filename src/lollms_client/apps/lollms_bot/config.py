@@ -79,7 +79,7 @@ def get_bot_home() -> Path:
     if env_home:
         home = Path(env_home).expanduser()
     else:
-        home = Path.home() / ".lollms-bot"
+        home = Path.home() / ".lollms/lollms_bot"
     home.mkdir(parents=True, exist_ok=True)
     return home
 

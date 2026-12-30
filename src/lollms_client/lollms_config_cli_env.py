@@ -51,7 +51,7 @@ def _get_project_config_file() -> Path:
     is set — see ``get_client_from_env`` — but it exists on disk regardless,
     so the wizard must be able to display it and let the user edit it.
     """
-    return Path.cwd() / ".lollms_code" / "config.yaml"
+    return Path.cwd() / ".lollms/lollms_code" / "config.yaml"
 
 
 def _is_project_config_enabled() -> bool:
@@ -402,7 +402,7 @@ def _serialize_config_map_to_yaml(config_map: Dict[str, str]) -> Dict[str, Any]:
                 return value_str
 
     known_aliases_by_modality: Dict[str, Dict[str, List[str]]] = {}
-    for mod in ("llm", "tti", "tts", "stt", "ttm", "ttv", "connection", "rag"):
+    for mod in ("llm", "tti", "tts", "stt", "ttm", "ttv", "connection", "rag", "secrets"):
         known_aliases_by_modality[mod] = {
             "bindings": _get_configured_aliases(mod, config_map, "BINDINGS"),
             "profiles": _get_configured_aliases(mod, config_map, "PROFILES"),
@@ -1114,7 +1114,7 @@ def _get_binding_commands(b_name: str, b_type: str, scope: str = "all") -> List[
 # 3. Unified Client Resolver
 # ─────────────────────────────────────────────────────────────────────────────
 
-_LAZY_MODALITIES = frozenset({"tti", "tts", "stt", "ttm", "ttv", "connection", "rag"})
+_LAZY_MODALITIES = frozenset({"tti", "tts", "stt", "ttm", "ttv", "connection", "rag", "secrets"})
 
 
 def _demote_non_llm_defaults(
@@ -1170,6 +1170,7 @@ def get_client_from_env(
     create_ttv: Optional[bool] = None,
     create_connection: Optional[bool] = None,
     create_rag: Optional[bool] = None,
+    create_secrets: Optional[bool] = None,
     run_wizard_if_fail: bool = True
 ) -> "LollmsClient":
     from lollms_client import LollmsClient
@@ -1273,7 +1274,7 @@ def get_client_from_env(
     auto_detect_map = {
         "tti": create_tti, "tts": create_tts, "stt": create_stt,
         "ttm": create_ttm, "ttv": create_ttv, "connection": create_connection,
-        "rag": create_rag,
+        "rag": create_rag, "secrets": create_secrets,
     }
     # Opt-in semantics: None means "do not create". Only True triggers loading.
     for mod, flag in auto_detect_map.items():
@@ -1301,10 +1302,12 @@ def get_client_from_env(
             active_profile_hint=(llm_active_profile if b_type == "llm" else None),
         )
 
+        # ``secrets`` maps to the singular ``secret_*`` kwarg prefix on LollmsClient.
+        kwarg_prefix = "secret" if b_type == "secrets" else b_type
         if bindings:
-            kwargs[f"{b_type}_binding_profiles"] = bindings
+            kwargs[f"{kwarg_prefix}_binding_profiles"] = bindings
         if profiles:
-            kwargs[f"{b_type}_model_profiles"] = profiles
+            kwargs[f"{kwarg_prefix}_model_profiles"] = profiles
 
         if bindings or profiles:
             ASCIIColors.info(f"[get_client_from_env] Hydrated {b_type.upper()} profiles into client.")
@@ -1328,8 +1331,8 @@ def get_client_from_env(
             if default_profile and default_profile.get("model_name") and "model_name" not in binding_config:
                 binding_config["model_name"] = default_profile["model_name"]
 
-            kwargs[f"{b_type}_binding_name"] = binding_name
-            kwargs[f"{b_type}_binding_config"] = binding_config
+            kwargs[f"{kwarg_prefix}_binding_name"] = binding_name
+            kwargs[f"{kwarg_prefix}_binding_config"] = binding_config
 
         # LLM-specific diagnostics: confirm what was actually resolved so the
         # user can immediately compare `/config` (effective) with the wizard
@@ -1578,6 +1581,13 @@ def _configure_binding_instance(b_type: str, b_name: str, alias: str, config_map
     desc = _get_binding_description(b_name, b_type)
     if desc:
         raw_params = desc.get("global_input_parameters", []) + desc.get("model_input_parameters", [])
+        # Legacy ``input_parameters`` is the binding-instance block for families
+        # that predate the global/model split (secret bindings among them). It
+        # must be merged in even when ``model_input_parameters`` is non-empty —
+        # otherwise a binding declaring only a per-model ``profiles`` dict would
+        # silently skip its own instance parameters (vault_path, argon2_* …).
+        if desc.get("input_parameters"):
+            raw_params = _normalize_legacy_input_parameters(desc.get("input_parameters", [])) + raw_params
         if not raw_params:
             raw_params = _normalize_legacy_input_parameters(desc.get("input_parameters", []))
         seen_names = set()
@@ -1585,6 +1595,11 @@ def _configure_binding_instance(b_type: str, b_name: str, alias: str, config_map
         for p in raw_params:
             pname = p.get("name", "")
             if not pname or pname == "model_name":
+                continue
+            # Composite (dict/list) declarations (e.g. the secrets binding's
+            # ``profiles`` matrix) are not scalar wizard prompts — they belong
+            # to the profile or are edited programmatically, never typed in.
+            if str(p.get("type", "str")).lower() in ("dict", "list"):
                 continue
             name_key = pname.lower()
             if name_key in seen_names:
@@ -1912,6 +1927,29 @@ def _binding_config_from_alias(
     return b_config
 
 
+#: Modalities whose ``LollmsClient`` constructor kwarg prefix differs from the
+#: modality key used in the config map / wizard menus. Only ``secrets`` is
+#: singular (``secret_binding_name``, ``secret_binding_config``, ...).
+_MODALITY_KWARG_PREFIX: Dict[str, str] = {
+    "secrets": "secret",
+}
+
+#: Modalities whose binding family folder name differs from ``{modality}_bindings``.
+_MODALITY_BINDINGS_FOLDER: Dict[str, str] = {
+    "secrets": "secret_bindings",
+}
+
+
+def _modality_kwarg_prefix(b_type: str) -> str:
+    """Returns the ``LollmsClient`` constructor kwarg prefix for a modality."""
+    return _MODALITY_KWARG_PREFIX.get(b_type, b_type)
+
+
+def _modality_bindings_folder(b_type: str) -> str:
+    """Returns the on-disk folder name holding a modality's bindings."""
+    return _MODALITY_BINDINGS_FOLDER.get(b_type, f"{b_type}_bindings")
+
+
 def _build_client_from_binding_alias(
     b_type: str,
     binding_alias: str,
@@ -1932,11 +1970,12 @@ def _build_client_from_binding_alias(
 
     b_config = _binding_config_from_alias(b_type, binding_alias, binding_name, config_map)
 
+    kwarg_prefix = _modality_kwarg_prefix(b_type)
     try:
         client = LollmsClient(
             **{
-                f"{b_type}_binding_name": binding_name,
-                f"{b_type}_binding_config": b_config,
+                f"{kwarg_prefix}_binding_name": binding_name,
+                f"{kwarg_prefix}_binding_config": b_config,
             }
         )
     except Exception as exc:
@@ -1951,7 +1990,7 @@ def _build_client_from_binding_alias(
         # re-importing the binding module so the wizard's error message points
         # to the actual syntax/dependency problem instead of a bare "not
         # exposed" sentinel.
-        mod_path = f"lollms_client.{b_type}_bindings.{binding_name}"
+        mod_path = f"lollms_client.{_modality_bindings_folder(b_type)}.{binding_name}"
         try:
             import importlib as _importlib
             _importlib.import_module(mod_path)
@@ -1984,12 +2023,17 @@ def _render_command_summary(
         for name, val in raw_params.items()
     ]
     try:
-        ASCIIColors.table(
+        # ``ASCIIColors.table`` prints the table as a side effect AND returns
+        # it; we print the returned string ourselves so the summary survives a
+        # pure ``table()`` implementation (no double render either way).
+        _rendered_summary = ASCIIColors.table(
             "Parameter", "Value",
             rows=rows,
             title=f"Configured parameters for '{cmd_name}'",
             box="rounded",
         )
+        if _rendered_summary:
+            ASCIIColors.rich_print(_rendered_summary)
     except Exception:
         for name, val in raw_params.items():
             ASCIIColors.info(f"   • {name} = {val}")
@@ -3278,12 +3322,21 @@ def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str]
         from lollms_client import LollmsClient
 
         desc = _get_binding_description(b_name, b_type) or {}
+        declared_params = list(
+            desc.get("global_input_parameters", [])
+            + desc.get("model_input_parameters", [])
+        )
+        # Legacy ``input_parameters`` (binding-instance block, e.g. secret
+        # bindings) must be merged in even when ``model_input_parameters`` is
+        # present — see ``_configure_binding_instance``.
+        if desc.get("input_parameters"):
+            declared_params = (
+                _normalize_legacy_input_parameters(desc.get("input_parameters", []))
+                + declared_params
+            )
         params_meta = {
             p.get("name", "").lower(): p
-            for p in (
-                desc.get("global_input_parameters", [])
-                + desc.get("model_input_parameters", [])
-            )
+            for p in declared_params
         }
 
         if b_alias:
@@ -3325,7 +3378,8 @@ def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str]
                 else:
                     b_config[key_lower] = v
 
-        kwargs = {f"{b_type}_binding_name": b_name, f"{b_type}_binding_config": b_config}
+        kwarg_prefix = _modality_kwarg_prefix(b_type)
+        kwargs = {f"{kwarg_prefix}_binding_name": b_name, f"{kwarg_prefix}_binding_config": b_config}
         temp_client = LollmsClient(**kwargs)
 
         raw_models = []
@@ -3353,6 +3407,9 @@ def _fetch_available_models(b_type: str, b_name: str, config_map: Dict[str, str]
             raw_models = temp_client.ttm.list_models()
         elif b_type == "ttv" and temp_client.ttv:
             raw_models = temp_client.ttv.list_models()
+        elif b_type == "secrets" and getattr(temp_client, "secrets", None):
+            # A secret binding enumerates its *secret profiles* as its "models".
+            raw_models = temp_client.secrets.list_models()
 
         model_names = []
         for m in raw_models:
@@ -4572,7 +4629,7 @@ def _reinstall_pending_models(config_map: Dict[str, str]) -> None:
     is invoked to fetch the model. Best-effort: every failure is reported and
     never raised, so a single bad profile cannot halt the whole restore.
     """
-    modalities = ("llm", "tti", "tts", "stt", "ttm", "ttv")
+    modalities = ("llm", "tti", "tts", "stt", "ttm", "ttv", "secrets")
 
     # Collect (modality, profile_alias, binding_alias, binding_name, model_name).
     pending: List[Tuple[str, str, str, str, str]] = []
@@ -5548,6 +5605,7 @@ def build_wizard_menu(
     menu.add_choice("🎬 Configure TTV", value=lambda: _modality_menu("ttv", config_map))
     menu.add_choice("🔗 Configure CONNECTION", value=lambda: _modality_menu("connection", config_map))
     menu.add_choice("📚 Configure RAG", value=lambda: _modality_menu("rag", config_map))
+    menu.add_choice("🔑 Configure SECRETS", value=lambda: _modality_menu("secrets", config_map))
 
     # In standalone mode, include direct saving options. In non-standalone mode, the calling app owns saving.
     should_include_save = include_save if include_save is not None else standalone

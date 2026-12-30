@@ -261,3 +261,54 @@ def test_generate_image_missing_binding_degrades_without_raising(tmp_path: Path)
     state.flush_remaining_buffer()
 
     assert disc.artefacts.records == [], "missing TTI must not create an artefact"
+
+
+# ---------------------------------------------------------------------------
+# Regression: exactly ONE artefact per generated image (no phantom UUID twin)
+# ---------------------------------------------------------------------------
+
+def test_generate_image_tag_registers_exactly_one_artefact(tmp_path: Path):
+    """A single <generate_image> must create exactly ONE image artefact.
+
+    Regression: a legacy "raw-name registration" block in
+    ``_handle_generate_image_tag`` fired in addition to the normalized-path
+    registration, producing a phantom ``generated_image_<uuid>`` artefact
+    (visible as a second chip in the UI) next to the real image.
+    """
+    disc = _make_discussion(tmp_path)
+    state, _ = _build_state(disc)
+
+    state.feed('<generate_image name="lantern">a glowing lantern</generate_image>')
+    state.flush_remaining_buffer()
+
+    image_records = [r for r in disc.artefacts.records if r.get("artefact_type") in ("image", "IMAGE")]
+    assert len(image_records) == 1, (
+        f"expected exactly 1 image artefact, got {len(image_records)}: "
+        f"{[r.get('title') for r in image_records]}"
+    )
+    assert image_records[0].get("title") == "lantern"
+    assert disc.artefacts.get("lantern") is not None
+    # Disk twin must land with the .png extension (not an extensionless file).
+    assert (Path(disc.workspace_data_path) / "lantern.png").is_file()
+
+
+def test_generate_image_tag_without_name_registers_one_artefact(tmp_path: Path):
+    """A nameless <generate_image> must still yield exactly ONE artefact.
+
+    Regression (the reported phantom chip): the former raw-name block invented
+    ``generated_image_<uuid8>`` while the disk registration invented a different
+    ``generated_image_<uuid6>`` — two random-UUID artefacts for one image.
+    """
+    disc = _make_discussion(tmp_path)
+    state, _ = _build_state(disc)
+
+    state.feed("<generate_image>a glowing lantern in the dark</generate_image>")
+    state.flush_remaining_buffer()
+
+    image_records = [r for r in disc.artefacts.records if r.get("artefact_type") in ("image", "IMAGE")]
+    assert len(image_records) == 1, (
+        f"expected exactly 1 image artefact for a nameless tag, got {len(image_records)}: "
+        f"{[r.get('title') for r in image_records]}"
+    )
+    disk_twins = [p for p in Path(disc.workspace_data_path).rglob("*.png") if p.is_file()]
+    assert len(disk_twins) == 1, f"expected exactly one .png disk twin, got {disk_twins}"

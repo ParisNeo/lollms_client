@@ -109,7 +109,7 @@ class ZooManager:
         return self.cache_dir / f"{zoo_type}_zoo"
 
     def get_project_target_dir(self, zoo_type: str) -> Path:
-        sandbox = self.workspace_path / ".lollms_code"
+        sandbox = self.workspace_path / ".lollms/lollms_code"
         type_folder_map = {
             "tools": "tools",
             "skills": "skills",

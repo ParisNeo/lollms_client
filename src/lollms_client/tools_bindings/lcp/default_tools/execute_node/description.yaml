@@ -18,7 +18,7 @@ description: >
   - "safe" (default): prompts per risky operation (process / filesystem / network
     heuristics) unless explicitly allowed.
   - "full_access": runs everything without prompting.
-input_parameters:
+global_input_parameters:
   - name: code
     type: str
     description: "JavaScript source. For tool_create_and_execute_node_file: the complete program to write and run. For tool_execute_node_code: a short throwaway snippet."

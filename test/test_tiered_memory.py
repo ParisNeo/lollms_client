@@ -32,7 +32,7 @@ def test_three_scopes_have_distinct_stores(tmp_path):
     # distinct databases for global / personality / project
     dbs = {scope: str(tm._scope_db_url(scope)) for scope in ALL_SCOPES}
     assert len(set(dbs.values())) == 3
-    assert ".lollms_code" in dbs[SCOPE_PROJECT]
+    assert ".lollms/lollms_code" in dbs[SCOPE_PROJECT].replace("\\", "/")
 
 
 def test_remember_and_search_per_scope(tmp_path):

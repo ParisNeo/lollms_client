@@ -66,8 +66,8 @@ class WorkflowEngine:
 
             # 2. Check workspace-local skills directory (.lollms_code/skills/)
             if not content:
-                for cand in (ws_path / ".lollms_code" / "skills" / clean_title / "SKILL.md",
-                             ws_path / ".lollms_code" / "skills" / f"{clean_title}.md"):
+                for cand in (ws_path / ".lollms/lollms_code" / "skills" / clean_title / "SKILL.md",
+                             ws_path / ".lollms/lollms_code" / "skills" / f"{clean_title}.md"):
                     if cand.exists():
                         try:
                             content = cand.read_text(encoding="utf-8", errors="ignore")
@@ -634,7 +634,7 @@ class WorkflowEngine:
 # ── Project Workflow Persistence & Discovery ─────────────────────────────────
 
 def get_project_workflows_dir(workspace_path: Union[str, Path]) -> Path:
-    ws_dir = Path(workspace_path).resolve() / ".lollms_code" / "workflows"
+    ws_dir = Path(workspace_path).resolve() / ".lollms/lollms_code" / "workflows"
     ws_dir.mkdir(parents=True, exist_ok=True)
     return ws_dir
 

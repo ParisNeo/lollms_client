@@ -54,7 +54,7 @@ def discover_available_databases(prefs: Any) -> Dict[str, str]:
     databases = {}
     ws_path = getattr(prefs, "workspace_path", None)
     if ws_path:
-        project_db = Path(ws_path) / ".lollms_code" / "memory" / "memory.db"
+        project_db = Path(ws_path) / ".lollms/lollms_code" / "memory" / "memory.db"
         if project_db.exists():
             databases["Project Memory"] = str(project_db.resolve())
 
@@ -69,7 +69,7 @@ def discover_available_databases(prefs: Any) -> Dict[str, str]:
             databases["Handbag Memory"] = str(hb_db.resolve())
 
     if not databases and ws_path:
-        fallback = Path(ws_path) / ".lollms_code" / "memory" / "memory.db"
+        fallback = Path(ws_path) / ".lollms/lollms_code" / "memory" / "memory.db"
         databases["Project Memory"] = str(fallback.resolve())
 
     return databases

@@ -465,7 +465,7 @@ _STOP_WORDS = {
     "such", "only", "own", "same", "than", "too", "very", "just", "now",
 }
 
-_IGNORED_WS_DIRS = {"__pycache__", ".venv", "venv", ".git", ".idea", ".vscode", "node_modules", ".lollms", "build", "dist", ".next", "env", ".env", ".lollms_code", ".lollms_metadata", "egg-info", "dist-info", ".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov", "site-packages", "artefacts_metadata", "discussions", ".git"}
+_IGNORED_WS_DIRS = {"__pycache__", ".venv", "venv", ".git", ".idea", ".vscode", "node_modules", ".lollms", "build", "dist", ".next", "env", ".env", ".lollms/lollms_code", ".lollms_metadata", "egg-info", "dist-info", ".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov", "site-packages", "artefacts_metadata", "discussions", ".git"}
 _IGNORED_WS_EXTS = {".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib"}
 _TEXT_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".scss", ".sql", ".md", ".txt", ".json", ".yaml", ".yml", ".xml", ".csv", ".log", ".toml", ".ini", ".cfg", ".sh", ".bash", ".ps1", ".bat", ".rdf", ".ttl", ".rs", ".go", ".rb", ".php", ".java", ".kt", ".swift", ".c", ".cpp", ".h", ".hpp"}
 _BINARY_EXTS = {".db", ".sqlite", ".sqlite3", ".xlsx", ".xls", ".parquet", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".zip", ".tar", ".gz", ".pdf", ".docx", ".mp3", ".wav", ".mp4", ".avi", ".mov"}
@@ -2803,11 +2803,192 @@ def _notify_staging_paths(personality: Any) -> None:
                 pass
 
 
+#: Assistant self-description patterns that must NEVER be memorized as a
+#: project-durable fact ("I am an AI / an autonomous agent / ...").
+_ASSISTANT_SELF_DESCRIPTION_RE = re.compile(
+    r"^(?:i\s+am|i'm|as\s+an?\b|my\s+name\s+is|i\s+(?:can|will|am\s+able\s+to)|"
+    r"this\s+assistant\b|the\s+assistant\s+(?:is|can))",
+    re.IGNORECASE,
+)
+
+#: Phrases that are only ever the assistant describing its own capabilities.
+_ASSISTANT_CAPABILITY_WORDS_RE = re.compile(
+    r"\b(?:autonomous\s+software\s+engineering\s+agent|ai\s+assistant|language\s+model|"
+    r"coding\s+agent|elite\s+agent|i\s+can\s+assist)\b",
+    re.IGNORECASE,
+)
+
+#: Questions whose answer is the assistant's self-description, never a project fact.
+_SELF_DESCRIPTION_QUESTIONS_RE = re.compile(
+    r"\b(?:what\s+can\s+you\s+do|who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|"
+    r"introduce\s+yourself|tell\s+me\s+about\s+yourself)\b",
+    re.IGNORECASE,
+)
+
+
+#: Explicit, self-declared USER facts in the user's own words. Deterministic
+#: capture (never left to the LLM classifier) so "my name is Saif" is always
+#: memorized — in the USER area.
+_USER_NAME_PATTERNS = (
+    re.compile(r"\bmy\s+name\s+(?:is|'s)\s+([A-Za-z][A-Za-z'\-]{1,40})", re.IGNORECASE),
+    re.compile(r"\bcall\s+me\s+([A-Za-z][A-Za-z'\-]{1,40})", re.IGNORECASE),
+    re.compile(r"\b(?:i\s+am|i'm)\s+([A-Za-z][A-Za-z'\-]{1,40})(?:\s*[,.!]|$)", re.IGNORECASE),
+)
+_USER_PREFERENCE_RE = re.compile(
+    r"\b(?:i\s+(?:prefer|like|love|hate|always|usually|use|want\s+you\s+to))\b",
+    re.IGNORECASE,
+)
+
+#: Personal ownership / attachment statements — WHO the user is, what matters to
+#: them. Always USER-area facts, never project facts.
+_USER_OWNERSHIP_PATTERNS = (
+    re.compile(r"\b(?:this|that|it|(?P<x>[A-Za-z0-9_.\-]{2,40}))\s+is\s+my\s+"
+               r"(?P<what>life'?s?\s*work|passion|baby|project|main\s+project|pride|dream)\b",
+               re.IGNORECASE),
+    re.compile(r"\bmy\s+(?:life'?s?\s*work|main\s+project|project|repo|repository|library|"
+               r"package|startup|company|product|tool)\s+(?:is|:=)\s+(?P<x>[A-Za-z0-9_.\-]{2,60})",
+               re.IGNORECASE),
+    re.compile(r"\bi\s+(?:built|created|wrote|authored|own|maintain|am\s+the\s+author\s+of)\s+"
+               r"(?P<x>[A-Za-z0-9_.\-][A-Za-z0-9_\- .]{1,60})",
+               re.IGNORECASE),
+    re.compile(r"\bi(?:'m|\s+am)\s+(?:working\s+on|developing|maintaining)\s+"
+               r"(?P<x>[A-Za-z0-9_.\-][A-Za-z0-9_\- .]{1,60})",
+               re.IGNORECASE),
+)
+
+
+def _extract_explicit_user_facts(user_prompt: str) -> List[str]:
+    """Capture explicit user identity / preference statements (deterministic).
+
+    Returns user-area facts ("The user's name is Saif.", …) in canonical wording
+    so they are stored once and read back naturally.
+    """
+    text = str(user_prompt or "").strip()
+    if not text:
+        return []
+    out: List[str] = []
+    for pat in _USER_NAME_PATTERNS:
+        m = pat.search(text)
+        if not m:
+            continue
+        name = (m.group(1) or "").strip().strip(" .,!?")
+        if not name or name.lower() in {"an", "a", "the", "not", "still", "here", "done", "ready"}:
+            continue
+        name = name[:1].upper() + name[1:]
+        out.append(f"The user's name is {name}.")
+        break
+    if not out and _USER_PREFERENCE_RE.search(text) and len(text) <= 200:
+        cleaned = text.strip().strip(".!?")
+        if len(cleaned) >= 8:
+            out.append(f"The user said: {cleaned}.")
+    # Personal ownership / attachment statements ("this is my life's work,
+    # lollms_client", "lollms_client is my life's work", "I built X").
+    if not out:
+        for pat in _USER_OWNERSHIP_PATTERNS:
+            m = pat.search(text)
+            if not m:
+                continue
+            named = (m.groupdict().get("x") or "").strip(" .,!?") if "x" in pat.groupindex else ""
+            what = (m.groupdict().get("what") or "").strip(" .,!?") if "what" in pat.groupindex else ""
+            # A sentence like "this is my life's work, lollms_client" names the
+            # subject AFTER the comma — recover it.
+            if not named:
+                tail = re.search(r",\s*([A-Za-z0-9_.\-][A-Za-z0-9_\- .]{1,60})", text)
+                if tail:
+                    named = tail.group(1).strip(" .,!?")
+            if named and what:
+                out.append(f"The user's {what} is {named}.")
+            elif named:
+                out.append(f"The user built/owns: {named}.")
+            else:
+                cleaned = text.strip().strip(".!?")
+                if len(cleaned) >= 8:
+                    out.append(f"The user said: {cleaned}.")
+            break
+    return out
+
+
+#: Statements that are NEVER durable memories: an ephemeral task/request
+#: ("The user asked to explain the code."), or a transient output-protocol
+#: instruction the 4B model mistakes for a "rule".
+_EPHEMERAL_REQUEST_RE = re.compile(
+    r"^(?:the\s+)?user\s+(?:asked|asks|wants|wanted|requested|requests|would\s+like|"
+    r"needs|needed|told|said|requires|required|instructed|instructs)\b"
+    r"|\bthe\s+user\s+(?:asked|requested|wants|would\s+like)\s+(?:to|me)\b",
+    re.IGNORECASE,
+)
+_OUTPUT_PROTOCOL_RE = re.compile(
+    r"\b(?:output\s+protocol|strict\s+(?:output\s+)?(?:protocol|format)|"
+    r"functional\s+xml\s+tag|first\s+token\s+of\s+(?:the|my)\s+reply|"
+    r"adherence\s+to|formatting\s+rule|reply\s+format(?:ting)?\s+rule)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_useless_memory(text: str) -> bool:
+    """Return True when ``text`` must NOT be persisted as a durable memory.
+
+    Rejects two failure families seen with small models:
+      * ephemeral task/request statements ("The user asked to explain the
+        code.") — they describe the *turn*, not a lasting fact;
+      * transient output-protocol / formatting instructions ("adherence to a
+        strict output protocol where the functional XML tag must be the FIRST
+        token…") — runtime scaffolding, not knowledge.
+    """
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _EPHEMERAL_REQUEST_RE.search(s):
+        return True
+    if _OUTPUT_PROTOCOL_RE.search(s):
+        return True
+    return False
+
+
+def _is_durable_project_fact(fact: str) -> bool:
+    """Return True if ``fact`` is a real project-durable fact, not chatter.
+
+    Rejects (in order): empty text, assistant self-descriptions (first-person
+    "I am …" claims and capability boilerplate), ephemeral user requests /
+    output-protocol instructions (``_is_useless_memory``), and generic
+    non-facts such as "Hello" / "Thank you" or one-word answers.
+    """
+    text = str(fact or "").strip()
+    if len(text) < 8:
+        return False
+    if _is_useless_memory(text):
+        return False
+    if _ASSISTANT_SELF_DESCRIPTION_RE.search(text) and _ASSISTANT_CAPABILITY_WORDS_RE.search(text):
+        return False
+    # A bare first-person assistant claim is not a project fact either.
+    if _ASSISTANT_SELF_DESCRIPTION_RE.search(text):
+        return False
+    # Drop pure greetings / acknowledgements.
+    lowered = text.lower().strip(" .!?\t")
+    if lowered in {"hello", "hi", "hey", "thanks", "thank you", "ok", "okay", "got it", "sure"}:
+        return False
+    return True
+
+
 class LollmsPersonality:
     """
     The universal execution unit. Scales from a simple system prompt to a 
     fully-armed, stateful, multi-persona ecosystem.
+
+    ``drone_name`` names the drone app that owns this personality instance; it
+    selects the per-drone workspace folder under ``<workspace>/.lollms/<drone>/``
+    (and therefore the drone's ``sub_workspace``). Drones override it on their
+    instance right after construction (``personality.drone_name = "lollms_shell"``).
     """
+
+    #: Default drone id — the workspace folder is ``.lollms/<drone_name>/``.
+    drone_name: str = "lollms_code"
+
+    #: Verified user id routing USER-scope memories (set by the calling app).
+    user_id: Optional[str] = None
+
+    #: When True, USER-scope memory access without a user_id is refused.
+    strict_user_isolation: bool = False
 
     def __init__(
         self,
@@ -2845,6 +3026,8 @@ class LollmsPersonality:
         _parent_depth: int = 0,
         lc: Optional[Any] = None,
         personality: Optional[Any] = None,
+        security_profile: Optional[str] = None,
+        secret_binding: Optional[Any] = None,
     ):
         if personality is not None:
             if name == "assistant" and hasattr(personality, "name"):
@@ -2899,6 +3082,17 @@ class LollmsPersonality:
         self.mcp_tool_names: List[str] = []
         self._tool_binding: Any = _NULL_TOOL_BINDING
         self._has_explicit_allowlist: bool = False
+        # ── Security identity (per-instance) ─────────────────────────────
+        # The profile NAME is what MCP auth resolution looks up in the secret
+        # subsystem; the secret binding instance is the actual provider. No
+        # credential value lives on the personality — only these two anchors.
+        self._security_profile: Optional[str] = security_profile
+        self._secret_binding: Optional[Any] = secret_binding
+        self._auth_epoch: int = 0
+        #: Set of MCP tool names prefixed with ``server::tool`` that the
+        #: handbag declared in ``security.denied_tools``. The dispatch seam
+        #: refuses these names before the transport runs.
+        self._mcp_denied_tool_names: set = set()
         # ``_extra_tool_files`` / ``_extra_staging_files`` are populated by
         # ``from_handbag`` and consumed by ``refresh_tools_and_skills`` and
         # ``_notify_staging_paths``. Initialise both here so a directly-built
@@ -3062,7 +3256,7 @@ class LollmsPersonality:
                 except Exception:
                     pass
                 try:
-                    self._init_user_profile(self._resolved_workspace / ".lollms_code" / "USER.md")
+                    self._init_user_profile(self._resolved_workspace / ".lollms/lollms_code" / "USER.md")
                 except Exception:
                     pass
         else:
@@ -3113,6 +3307,7 @@ class LollmsPersonality:
                     workspace_path=self._resolved_workspace,
                     personality_db_path=_hb_db,
                     owner_id=self.name,
+                    user_id=getattr(self, 'user_id', None),
                 ),
             )
         except Exception as tm_err:
@@ -3130,7 +3325,7 @@ class LollmsPersonality:
                 ASCIIColors.warning(f"[{self.name}] ProjectMemory init failed: {pm_err}")
             try:
                 self._init_user_profile(
-                    self._resolved_workspace / ".lollms_code" / "USER.md"
+                    self._resolved_workspace / ".lollms/lollms_code" / "USER.md"
                 )
             except Exception as up_err:
                 ASCIIColors.warning(f"[{self.name}] User profile init failed: {up_err}")
@@ -3320,6 +3515,8 @@ class LollmsPersonality:
         model_params: Optional[Dict[str, Any]] = None,
         max_tokens_per_turn: int = 4096,
         workspace: Optional[Union[str, Path]] = None,
+        security_profile: Optional[str] = None,
+        secret_binding: Optional[Any] = None,
         **kwargs: Any,
     ) -> "LollmsPersonality":
         """
@@ -3571,6 +3768,8 @@ class LollmsPersonality:
             max_tokens_per_turn=max_tokens_per_turn,
             extra_knowledge_bases=merged_kbs,
             extra_safe_stores=merged_safe_stores,
+            security_profile=security_profile,
+            secret_binding=secret_binding,
         )
 
         # Persist extra tools and skills for inline refresh capability.
@@ -3590,6 +3789,19 @@ class LollmsPersonality:
             _notify_staging_paths(pers)
         except Exception:
             pass
+
+        # ── Mount the handbag's declared MCP servers ─────────────────────
+        # Previously HB.enabled_mcp_servers was parsed but never consumed here.
+        # Mounting now makes the agent's declared MCP tools callable through
+        # the same tool surface as its LCP toolsets. Auth is reference-based
+        # (auth.secret_ref / auth.profile) — resolution happens at call-time in
+        # the secret subsystem, not here.
+        try:
+            pers._mount_handbag_mcp_servers(hb)
+        except Exception as _mcp_mount_err:
+            ASCIIColors.warning(
+                f"[Handbag] MCP mount skipped for '{hb.path.name}': {_mcp_mount_err}"
+            )
 
         # Parse Coworkers (Crew Handbag)
         if hb.coworkers_dir.exists():
@@ -3642,6 +3854,210 @@ class LollmsPersonality:
         ``None`` (or any null sentinel) to detach back to ``_NULL_TOOL_BINDING``.
         """
         self._init_tools(binding)
+
+    # ── Security profile / credential lifecycle ─────────────────────────
+
+    @property
+    def security_profile(self) -> Optional[str]:
+        """The active security-profile NAME (never a credential value)."""
+        return self._security_profile
+
+    def _resolve_secret_binding(self) -> Optional[Any]:
+        """Return the effective secret binding: explicit first, then client's."""
+        if self._secret_binding is not None:
+            return self._secret_binding
+        try:
+            client = self.lollms_client
+            if client is not None:
+                binding = getattr(client, "secrets", None)
+                if binding is not None:
+                    return binding
+        except Exception:
+            pass
+        return None
+
+    def set_security_profile(self, profile: Optional[str]) -> bool:
+        """Switch the instance's security profile WITHOUT resetting state.
+
+        The conversation history, tool binding, skills, memory and workspace
+        are all preserved; only the identity used by the MCP transport layer
+        changes (the next tool call resolves the new profile). MCP sessions
+        previously opened under the old profile are detached so a stale
+        credential is never silently reused.
+        """
+        old = self._security_profile
+        self._security_profile = profile
+        self._auth_epoch += 1
+        if old == profile:
+            return True
+        invalidated = self._invalidate_mcp_scopes()
+        self._push_identity_to_binding()
+        try:
+            ASCIIColors.info(
+                f"[{self.name}] security_profile '{old}' -> '{profile}' "
+                f"(auth_epoch={self._auth_epoch}, mcp_sessions_invalidated={invalidated})"
+            )
+        except Exception:
+            pass
+        return True
+
+    def rotate_credentials(self) -> bool:
+        """Force fresh credential resolution on the next MCP tool call.
+
+        Bumps `_auth_epoch` and drops every cached MCP session for THIS
+        instance's profile prefix so the next call re-resolves from the secret
+        subsystem. Useful after a secret rotation in the vault/keyring.
+        """
+        self._auth_epoch += 1
+        invalidated = self._invalidate_mcp_scopes()
+        try:
+            ASCIIColors.info(
+                f"[{self.name}] credentials rotated "
+                f"(profile='{self._security_profile}', auth_epoch={self._auth_epoch}, "
+                f"mcp_sessions_invalidated={invalidated})"
+            )
+        except Exception:
+            pass
+        return True
+
+    def _invalidate_mcp_scopes(self) -> int:
+        """Ask the tool binding (or its children) to drop sessions for our profile."""
+        binding = self._tool_binding
+        dropper = getattr(binding, "drop_auth_scope", None)
+        if callable(dropper):
+            try:
+                prefix = self._security_profile or ""
+                return int(dropper(prefix) or 0)
+            except Exception as exc:
+                ASCIIColors.warning(
+                    f"[{self.name}] drop_auth_scope failed on {binding!r}: {exc}"
+                )
+        return 0
+
+    def _push_identity_to_binding(self) -> None:
+        """Push the current security profile + secret binding to the tool binding.
+
+        Discovery (which runs before any tool call and thus before any per-call
+        ``env`` exists) needs the profile NAME and the secret binding so it can
+        resolve credentials. ``execute_tool`` still prefers per-call env values.
+        """
+        binding = self._tool_binding
+        pusher = getattr(binding, "set_ambient_identity", None)
+        if not callable(pusher):
+            return
+        try:
+            pusher(
+                security_profile=self._security_profile,
+                secret_binding=self._resolve_secret_binding(),
+            )
+        except Exception as exc:
+            ASCIIColors.warning(
+                f"[{self.name}] set_ambient_identity failed on {binding!r}: {exc}"
+            )
+
+    # ── MCP handbag mount ───────────────────────────────────────────────
+
+    def _mount_handbag_mcp_servers(self, hb: Any) -> None:
+        """Attach an MCPBinding for every enabled server declared by *hb*.
+
+        - When the personality already has an LCP/tool binding, both are wrapped
+          into a composite (:class:`LollmsCompositeToolBinding`) so the agent
+          sees LCP tools AND MCP tools through the same ``tools`` surface.
+        - ``security.denied_tools`` from every spec is collected into
+          ``_mcp_denied_tool_names`` (prefixed ``server::tool``) and enforced
+          by the dispatch seam before the transport runs.
+        - Auth fields map straight to the MCPBinding's ``auth_config``; they
+          are REFERENCE-based (``secret_ref`` / ``profile``) — never values.
+        """
+        specs = list(getattr(hb, "enabled_mcp_servers", []) or [])
+        if not specs:
+            return
+        try:
+            from lollms_client.tools_bindings.mcp import MCPBinding
+        except Exception as exc:
+            ASCIIColors.warning(
+                f"[{self.name}] MCPBinding unavailable; skipping handbag MCP mount: {exc}"
+            )
+            return
+
+        servers_cfg, denied = self._build_handbag_mcp_configs(specs)
+        if denied:
+            setattr(self, "_mcp_denied_tool_names", set(denied))
+        if not servers_cfg:
+            return
+
+        try:
+            mcp_binding = MCPBinding(servers=servers_cfg)
+        except Exception as exc:
+            ASCIIColors.error(
+                f"[{self.name}] MCPBinding could not be constructed: {exc}"
+            )
+            return
+
+        existing = self._tool_binding
+        if _is_null_tool_binding(existing):
+            self.attach_tool_binding(mcp_binding)
+            self._push_identity_to_binding()
+            return
+        try:
+            from lollms_client.lollms_tools_binding import LollmsCompositeToolBinding
+            composite = LollmsCompositeToolBinding(bindings=[existing, mcp_binding])
+            self.attach_tool_binding(composite)
+            self._push_identity_to_binding()
+        except Exception as exc:
+            ASCIIColors.warning(
+                f"[{self.name}] could not compose LCP+MCP bindings ({exc}) — "
+                "attaching MCP only."
+            )
+            self.attach_tool_binding(mcp_binding)
+            self._push_identity_to_binding()
+
+    @staticmethod
+    def _build_handbag_mcp_configs(specs: List[Any]) -> tuple:
+        """Translate MCPServerSpecs into ``MCPBinding`` servers entries.
+
+        Returns ``(servers_cfg, denied_tool_names)`` — the second list is the
+        ``server::tool`` prefixed names extracted from ``spec.security``.
+        """
+        sep = "::"
+        servers_cfg: List[Dict[str, Any]] = []
+        denied: List[str] = []
+        for spec in specs:
+            alias = getattr(spec, "server_id", None)
+            if not alias:
+                continue
+            transport = str(getattr(spec, "transport", "stdio") or "stdio").lower()
+            auth = dict(getattr(spec, "auth", {}) or {})
+
+            entry: Dict[str, Any] = {"alias": alias}
+            if transport == "stdio":
+                command = getattr(spec, "command", None)
+                if not command:
+                    continue
+                entry["type"] = "stdio"
+                entry["command"] = [command] + list(getattr(spec, "args", []) or [])
+                if getattr(spec, "env", None):
+                    entry["env"] = dict(spec.env)
+                if auth:
+                    entry["auth_config"] = auth
+            else:
+                url = getattr(spec, "url", None)
+                if not url:
+                    continue
+                entry["type"] = "http"
+                entry["url"] = url
+                if auth:
+                    entry["auth_config"] = auth
+                entry["timeout"] = float(getattr(spec, "timeout_seconds", 30) or 30) / 10.0
+
+            servers_cfg.append(entry)
+
+            security = getattr(spec, "security", {}) or {}
+            for tool_name in (security.get("denied_tools") or []):
+                if tool_name:
+                    denied.append(f"{alias}{sep}{tool_name}")
+
+        return servers_cfg, denied
 
     def _notify_staging_paths(self) -> None:
         """Push declared staging folders to the mounted toolset_staging surface.
@@ -5618,6 +6034,9 @@ class LollmsPersonality:
             "has_data_source":      self.has_data,
             "data_files":           [str(p) for p in self.data_files],
             "has_script":           self.script is not None,
+            # The profile NAME (never a credential) — round-trip so an
+            # instance restored from disk keeps its security identity.
+            "security_profile":     self._security_profile,
         }
 
     @classmethod
@@ -5633,6 +6052,7 @@ class LollmsPersonality:
             system_prompt  = data.get("system_prompt", ""),
             tools          = tools_list,
             personality_id = data.get("personality_id"),
+            security_profile = data.get("security_profile"),
             **kwargs,
         )
 
@@ -6175,6 +6595,130 @@ class LollmsPersonality:
 
     # ------------------------------------------------------------------ Independent Agentic Chat
 
+    def set_user_id(self, user_id: Optional[str]) -> None:
+        """Route USER-scope memories to ``user_id``'s isolated store.
+
+        The calling application must call this after it verified the identity.
+        PROJECT and PERSONALITY memories are unaffected.
+        """
+        object.__setattr__(self, 'user_id', user_id)
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is not None:
+            tm.set_user_id(user_id)
+
+    def list_memories(self) -> List[Dict[str, Any]]:
+        """List every memory the personality can see, one area at a time.
+
+        Three separate memory areas (never mingled):
+
+        * ``user``        — global, cross-project (``~/.lollms/lollms_client``)
+        * ``personality`` — this persona's own store (only if it has one)
+        * ``project``     — ``<workspace>/.lollms/lollms_code``
+
+        Returns a list of dicts: ``{"index", "source", "id", "content",
+        "importance", "tags"}`` where ``source`` is the area name. Used by
+        ``/forget`` so the user can select exactly what to delete.
+        """
+        from lollms_client.lollms_tiered_memory import (
+            SCOPE_GLOBAL, SCOPE_PERSONALITY, SCOPE_PROJECT,
+        )
+
+        out: List[Dict[str, Any]] = []
+        tm = getattr(self, "_tiered_memory", None)
+        areas = [
+            ("user", SCOPE_GLOBAL),
+            ("personality", SCOPE_PERSONALITY),
+            ("project", SCOPE_PROJECT),
+        ]
+        if tm is not None:
+            for source, scope in areas:
+                try:
+                    for m in tm.list_scope(scope):
+                        out.append({
+                            "source": source,
+                            "id": m.get("id"),
+                            "content": m.get("content", ""),
+                            "importance": m.get("importance", 0.0),
+                            "tags": m.get("tags") or [],
+                        })
+                except Exception:
+                    pass
+        else:
+            # Legacy fallback: project store + personality's own memory DB.
+            pm = getattr(self, "_project_memory", None)
+            if pm is not None:
+                try:
+                    for m in pm.list_all():
+                        out.append({
+                            "source": "project",
+                            "id": m.get("id"),
+                            "content": m.get("content", ""),
+                            "importance": m.get("importance", 0.0),
+                            "tags": m.get("tags") or [],
+                        })
+                except Exception:
+                    pass
+            mm = getattr(self, "memory_manager", None)
+            if mm is not None:
+                try:
+                    res = mm.list_all(page=1, page_size=0, order_by="importance_desc")
+                    for m in res.get("memories") or []:
+                        out.append({
+                            "source": "personality",
+                            "id": m.get("id"),
+                            "content": m.get("content", ""),
+                            "importance": m.get("importance", 0.0),
+                            "tags": m.get("tags") or [],
+                        })
+                except Exception:
+                    pass
+        # Hide soft-deleted (importance ~0) records from the selection list.
+        out = [r for r in out if float(r.get("importance") or 0.0) > 0.001]
+        out.sort(key=lambda r: float(r.get("importance") or 0.0), reverse=True)
+        for i, r in enumerate(out, 1):
+            r["index"] = i
+        return out
+
+    def forget_memories(self, entries: List[Dict[str, Any]]) -> int:
+        """Delete the given memory entries (as returned by :meth:`list_memories`).
+
+        Each entry's ``source`` (``user`` | ``personality`` | ``project``)
+        decides which area's store is hit — the areas never cross-delete.
+        Returns the number of entries actually deleted.
+        """
+        from lollms_client.lollms_tiered_memory import (
+            SCOPE_GLOBAL, SCOPE_PERSONALITY, SCOPE_PROJECT,
+        )
+
+        scope_of = {
+            "user": SCOPE_GLOBAL,
+            "personality": SCOPE_PERSONALITY,
+            "project": SCOPE_PROJECT,
+        }
+        deleted = 0
+        tm = getattr(self, "_tiered_memory", None)
+        pm = getattr(self, "_project_memory", None)
+        mm = getattr(self, "memory_manager", None)
+        for e in entries or []:
+            mid = e.get("id")
+            if not mid:
+                continue
+            source = e.get("source")
+            try:
+                if tm is not None and source in scope_of:
+                    if tm.forget(mid, scope=scope_of[source]):
+                        deleted += 1
+                    continue
+                if source == "project":
+                    if pm is not None and pm.forget(mid):
+                        deleted += 1
+                elif source == "personality":
+                    if mm is not None and (mm.hard_delete(mid) or mm.delete(mid)):
+                        deleted += 1
+            except Exception:
+                continue
+        return deleted
+
     def wipe_all_memories(self) -> bool:
         """
         Permanently deletes all episodic and associative memories from the personality's 
@@ -6257,7 +6801,11 @@ class LollmsPersonality:
             tree_block = (
                 f"=== WORKSPACE ===\n"
                 f"Root: ./ ({top_count} top-level items). Full tree is NOT inlined to save context.\n"
-                f"Call `tool_show_workspace_tree(folder='', depth=2)` to inspect any folder on demand.\n"
+                f"You ARE inside this workspace and can read it: `tool_show_workspace_tree(folder='', depth=2)`\n"
+                f"for an overview, `tool_list_files(directory='.')` for a flat list, then\n"
+                f"`tool_read_file(file_name='...')` / `tool_grep_files(pattern='...')` for details.\n"
+                f"A vague request (\"what is this code?\", \"explain the project\") is a cue to scout NOW —\n"
+                f"never answer by asking the user to provide the code.\n"
                 f"=== END WORKSPACE ==="
             )
         else:
@@ -6311,8 +6859,8 @@ class LollmsPersonality:
         # ── 📚 SUB-WORKSPACE (REFERENCE & DOCUMENTATION) INGESTION ──
         sub_ws_block = ""
         try:
-            from lollms_client.apps.lollms_code.sub_workspace import SubWorkspaceManager
-            sub_ws = SubWorkspaceManager(self._resolved_workspace)
+            from lollms_client.drone_workspace import SubWorkspaceManager
+            sub_ws = SubWorkspaceManager(self._resolved_workspace, drone=getattr(self, "drone_name", "lollms_code"))
             if sub_ws.has_files():
                 sub_ws_block = sub_ws.build_context_block(self.lollms_client)
         except Exception:
@@ -6484,7 +7032,12 @@ JSON:"""
                 if data.get("save_memory"):
                     content_to_save = data.get("content", "").strip()
                     task_reject_regex = re.compile(r'^(?:user\s+wants\s+to|user\s+asked\s+to|organize|create|implement|build|fix|add)\b', re.IGNORECASE)
-                    if not task_reject_regex.search(content_to_save):
+                    if (
+                        content_to_save
+                        and not task_reject_regex.search(content_to_save)
+                        and not _is_useless_memory(content_to_save)
+                        and _is_durable_project_fact(content_to_save)
+                    ):
                         self.memory_manager.add(
                             content=content_to_save,
                             importance=float(data.get("importance", 0.8)),
@@ -6511,6 +7064,37 @@ JSON:"""
         except Exception as e:
             ASCIIColors.warning(f"[{self.name}] Memory consolidation failed: {e}")
 
+    def _personalized_greeting(self) -> str:
+        """Short greeting personalized with the user's name when USER memory has it.
+
+        The greeting branches below never call the LLM (fast path), so the name
+        must come from the USER memory area directly — otherwise the agent
+        replies "Hello! How can I help…" and looks amnesic even though the name
+        is memorized.
+        """
+        default = "Hello! How can I help you with your project today?"
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is None:
+            return default
+        name: Optional[str] = None
+        try:
+            from lollms_client.lollms_tiered_memory import SCOPE_GLOBAL
+            for rec in tm.list_scope(SCOPE_GLOBAL) or []:
+                content = str(rec.get('content') or rec.get('summary') or '')
+                tags = str(rec.get('tags') or '').lower()
+                m = re.search(r"the\s+user'?s?\s+name\s+is\s+([A-Za-z][A-Za-z'\-]{1,40})",
+                              content, re.IGNORECASE)
+                if m:
+                    name = m.group(1).strip(" .,!?")
+                    if name:
+                        name = name[0].upper() + name[1:]
+                        break
+        except Exception:
+            name = None
+        if name:
+            return f"Hello {name}! How can I help you with your project today?"
+        return default
+
     def _project_episodic_consolidation(self, user_prompt: str, ai_response: str) -> None:
         """Extract project-durable facts from the turn and persist to `.lollms_code/`.
 
@@ -6520,7 +7104,10 @@ JSON:"""
         are retrievable from other sessions of the same project.
         """
         pm = getattr(self, '_project_memory', None)
-        if pm is None or not getattr(pm, 'is_ready', False):
+        tm = getattr(self, '_tiered_memory', None)
+        # A tiered memory façade (USER/PERSONALITY/PROJECT) can work without a
+        # project store — never bail out just because `_project_memory` is absent.
+        if tm is None and (pm is None or not getattr(pm, 'is_ready', False)):
             return
         if not self.lollms_client:
             return
@@ -6528,25 +7115,72 @@ JSON:"""
         try:
             clean_user = str(user_prompt or "").strip()
             clean_ai = re.sub(r'<[^>]+>', '', str(ai_response or "")).strip()
-            if len(clean_user) < 10 or len(clean_ai) < 10:
+            if len(clean_user) < 3 or len(clean_ai) < 10:
                 return
 
+            from lollms_client.lollms_tiered_memory import (
+                SCOPE_GLOBAL, SCOPE_PERSONALITY, SCOPE_PROJECT,
+            )
+
+            # ── DETERMINISTIC USER FACTS ("my name is Saif", "I prefer …") ──
+            # The LLM classifier is unreliable for short self-declarations, so
+            # capture them by rule and route them to the USER area (SCOPE_GLOBAL).
+            rule_facts = _extract_explicit_user_facts(clean_user)
+            rule_saved: List[str] = []
+            if rule_facts:
+                for rf in rule_facts:
+                    if tm is not None:
+                        ok = tm.remember(rf, scope=SCOPE_GLOBAL, tags=["#user_name", "#identity"], importance=0.95, pump=True)
+                    else:
+                        ok = None
+                    if ok is not None or tm is None:
+                        rule_saved.append(rf)
+                        ASCIIColors.success(f"[{self.name}] 📌 {SCOPE_GLOBAL} memory saved: {rf[:80]}")
+                if rule_saved:
+                    joined = "\n".join(f"• {SCOPE_GLOBAL}: {f}" for f in rule_saved)
+                    cb = getattr(self, '_active_streaming_callback', None)
+                    if cb:
+                        try:
+                            cb(
+                                f"Memory updated ({len(rule_saved)}):\n{joined}",
+                                MSG_TYPE.MSG_TYPE_INFO,
+                                {"type": "project_memory_updated", "facts": list(rule_saved), "tags": ["#user_name"]},
+                            )
+                        except Exception:
+                            pass
+                    if len(clean_ai) < 10:
+                        return
+
             classification_prompt = (
-                "Analyze this interaction. Extract PROJECT-DURABLE facts worth remembering across "
-                "future sessions of the SAME project (NOT a to-do, NOT an ephemeral request).\n"
-                "Examples of GOOD facts:\n"
-                "- 'The user's name is Amine.'\n"
-                "- 'The build system is `make`, not ninja.'\n"
-                "- 'The repo has a strict 4-space indentation rule.'\n"
-                "- 'Tests live in `test/`, run via `pytest -q`.'\n"
+                "Analyze this interaction. Extract durable facts worth remembering in a future "
+                "session (NOT a to-do, NOT an ephemeral request).\n"
+                "There are THREE SEPARATE memory areas. EVERY fact goes to EXACTLY ONE area — "
+                "NEVER mingle them, NEVER copy a fact into two areas:\n"
+                "  • 'user'        = USER MEMORY (global, cross-project): who the HUMAN is — "
+                "name, identity, language, preferences, working style, tooling habits.\n"
+                "  • 'personality' = PERSONALITY MEMORY: lessons/experience of the ASSISTANT persona "
+                "(strategy that worked, behaviour rule to keep). NOT user identity, NOT project facts.\n"
+                "  • 'project'     = PROJECT MEMORY: durable facts about THIS project — conventions, "
+                "build/test commands, structure, decisions, constraints. NOT the user's identity.\n"
+                "Examples:\n"
+                "- 'The user's name is Amine.' -> user\n"
+                "- 'The user prefers terse answers.' -> user\n"
+                "- 'Always verify edits with pytest before claiming done.' -> personality\n"
+                "- 'The build system is `make`, not ninja.' -> project\n"
+                "- 'Tests live in `test/`, run via `pytest -q`.' -> project\n"
                 "Examples of BAD (reject):\n"
                 "- 'User asked to add feature X' (ephemeral task)\n"
                 "- 'User wants to fix bug Y' (ephemeral task)\n"
-                "- Greetings, progress updates, thanks.\n\n"
+                "- Greetings, progress updates, thanks.\n"
+                "- Anything the assistant says about ITSELF or about its own capabilities — "
+                "e.g. 'I am an autonomous agent', 'I can write code and run tools', "
+                "'I am an AI assistant named ...'. The assistant's self-description is NOT a "
+                "memory fact; reject it even if the user asked 'what can you do?' / 'who are you?'.\n\n"
                 f"User: \"{clean_user}\"\n"
                 f"AI: \"{clean_ai}\"\n\n"
                 "Output EXACTLY a JSON object:\n"
-                "{\"save\": true, \"facts\": [\"fact1\", \"fact2\"], \"importance\": 0.0-1.0, \"tags\": [\"...\"]}\n"
+                "{\"save\": true, \"facts\": [{\"text\": \"fact\", \"scope\": \"user|personality|project\"}],"
+                " \"importance\": 0.0-1.0, \"tags\": [\"...\"]}\n"
                 "or {\"save\": false} if nothing is durable.\n\n"
                 "JSON:"
             )
@@ -6595,8 +7229,8 @@ JSON:"""
             if not isinstance(parsed, dict) or not parsed.get("save"):
                 return
 
-            facts = [str(f).strip() for f in (parsed.get("facts") or []) if str(f).strip()]
-            if not facts:
+            raw_facts = parsed.get("facts") or []
+            if not raw_facts:
                 return
 
             importance = float(parsed.get("importance", 0.75) or 0.75)
@@ -6607,25 +7241,73 @@ JSON:"""
                 r'build|fix|add|refactor|delete|remove)\b',
                 re.IGNORECASE,
             )
-            for fact in facts:
+
+            from lollms_client.lollms_tiered_memory import (
+                SCOPE_GLOBAL, SCOPE_PERSONALITY, SCOPE_PROJECT,
+            )
+            scope_map = {
+                "user": SCOPE_GLOBAL, "global": SCOPE_GLOBAL,
+                "personality": SCOPE_PERSONALITY,
+                "project": SCOPE_PROJECT,
+            }
+
+            # Normalise the two accepted fact shapes: a plain string (legacy →
+            # project) or {"text", "scope"} (new, scope-routed).
+            facts: List[tuple] = []
+            for item in raw_facts:
+                if isinstance(item, dict):
+                    text = str(item.get("text", "")).strip()
+                    scope = str(item.get("scope", "project")).strip().lower()
+                else:
+                    text = str(item).strip()
+                    scope = "project"
+                if text:
+                    facts.append((text, scope_map.get(scope, SCOPE_PROJECT)))
+            if not facts:
+                return
+
+            tm = getattr(self, "_tiered_memory", None)
+            saved: List[str] = []
+            _rule_norm = {f.strip().lower() for f in rule_facts} if 'rule_facts' in locals() else set()
+            for fact, scope in facts:
                 if task_reject.search(fact):
                     continue
-                pm.remember(fact, tags=tags, importance=importance, level=2)
+                if not _is_durable_project_fact(fact):
+                    continue
+                if fact.strip().lower() in _rule_norm:
+                    continue
+                if tm is not None:
+                    if tm.remember(fact, scope=scope, tags=tags, importance=importance) is None:
+                        continue
+                elif scope == SCOPE_PROJECT:
+                    # Legacy fallback without a tiered memory façade.
+                    if pm.remember(fact, tags=tags, importance=importance, level=2) is None:
+                        continue
+                saved.append(f"{scope}: {fact}")
                 ASCIIColors.success(
-                    f"[{self.name}] 📌 Project memory saved: {fact[:80]}"
+                    f"[{self.name}] 📌 {scope} memory saved: {fact[:80]}"
                 )
+
+            if saved:
+                # One consolidated notice: the user must see *what* memory was
+                # updated (and in which area).
+                joined = "\n".join(f"• {f}" for f in saved)
                 cb = getattr(self, '_active_streaming_callback', None)
                 if cb:
                     try:
                         cb(
-                            f"🧠 **Remembered (project)**: {fact}",
+                            f"Memory updated ({len(saved)}):\n{joined}",
                             MSG_TYPE.MSG_TYPE_INFO,
-                            {"type": "project_memory_saved", "content": fact, "tags": tags},
+                            {
+                                "type": "project_memory_updated",
+                                "facts": list(saved),
+                                "tags": tags,
+                            },
                         )
                     except Exception:
                         pass
         except Exception as exc:
-            ASCIIColors.warning(f"[{self.name}] Project episodic consolidation error: {exc}")
+            ASCIIColors.warning(f"[{self.name}] Episodic consolidation error: {exc}")
 
     def _autonomous_context_cleanup(self, user_prompt: str) -> str:
         """
@@ -6945,7 +7627,7 @@ JSON:"""
                 return
 
             # Use .lollms_code for persistent state index
-            state_dir = ws_path / ".lollms_code"
+            state_dir = ws_path / ".lollms/lollms_code"
             state_dir.mkdir(parents=True, exist_ok=True)
             state_db_path = state_dir / "context_state.db"
 
@@ -7004,7 +7686,7 @@ JSON:"""
         """Writes a detailed error log to the debug dumps directory."""
         ws_path = getattr(self, '_resolved_workspace', None)
         if ws_path:
-            debug_dir = ws_path / ".lollms_code"
+            debug_dir = ws_path / ".lollms/lollms_code"
             _core_dump_error(
                 error=error,
                 context_desc=context_desc,
@@ -7257,7 +7939,7 @@ JSON:"""
 
             if not is_handbag and source == "custom" and fp:
                 fp_str = str(fp).lower()
-                if ".lollms_client" in fp_str or ".lollms_hub" in fp_str or ".lollms_code" in fp_str:
+                if ".lollms_client" in fp_str or ".lollms_hub" in fp_str or ".lollms/lollms_code" in fp_str:
                     source = "global"
                 elif "skills" in fp_str:
                     source = "bundled"
@@ -8093,7 +8775,12 @@ JSON:"""
         # ── META TOOLS: on-demand workspace tree + tool catalogue ──
         # Both keep the SYSTEM PROMPT LEAN on small models: the information is
         # served only when the model actually asks for it.
-        def tool_show_workspace_tree(folder: str = "", depth: int = 2, max_items: int = 40) -> dict:
+        def tool_show_workspace_tree(
+            folder: str = "",
+            depth: int = 2,
+            max_items: int = 40,
+            path: Optional[str] = None,
+        ) -> dict:
             """
             Inspect the workspace directory tree on demand.
 
@@ -8101,7 +8788,13 @@ JSON:"""
                 folder (str, optional): Path relative to the workspace root. Empty = root.
                 depth (int, optional): How many directory levels to descend (1-6, default 2).
                 max_items (int, optional): Maximum files shown per directory (5-200, default 40).
+                path (str, optional): Alias for ``folder`` (models often emit ``path``).
             """
+            # Models routinely emit ``<path>`` instead of ``folder`` (the system
+            # prompt itself used to suggest it). Accept it as an alias rather
+            # than crashing with "unexpected keyword argument 'path'".
+            if not (folder or "").strip() and path:
+                folder = path
             try:
                 depth = int(depth) if depth is not None else 2
             except (TypeError, ValueError):
@@ -8205,6 +8898,7 @@ JSON:"""
             ),
             "parameters": [
                 {"name": "folder", "type": "str", "description": "Folder relative to workspace root (empty = root).", "optional": True},
+                {"name": "path", "type": "str", "description": "Alias for 'folder'.", "optional": True},
                 {"name": "depth", "type": "int", "description": "Directory levels to descend (1-6, default 2).", "optional": True},
                 {"name": "max_items", "type": "int", "description": "Max files shown per folder (5-200, default 40).", "optional": True},
             ],
@@ -8812,7 +9506,7 @@ JSON:"""
             object.__setattr__(self, '_scratchpad_path', None)
             return
 
-        sandbox_dir = self._resolved_workspace / ".lollms_code"
+        sandbox_dir = self._resolved_workspace / ".lollms/lollms_code"
         sandbox_dir.mkdir(parents=True, exist_ok=True)
         scratch_path = sandbox_dir / "scratchpad.md"
 
@@ -8872,7 +9566,7 @@ JSON:"""
         """Reads the CURRENT.md plan for injection into the dynamic suffix."""
         if not self._resolved_workspace:
             return ""
-        current_path = self._resolved_workspace / ".lollms_code" / "CURRENT.md"
+        current_path = self._resolved_workspace / ".lollms/lollms_code" / "CURRENT.md"
         if not current_path.exists():
             return ""
         try:
@@ -9766,11 +10460,14 @@ JSON:"""
         if getattr(self, '_artefact_manager', None) is None and (self._resolved_workspace or self.workspace_path):
             self._init_artefact_system()
 
-        # Check if targets reference sub_workspace/
-        if self._resolved_workspace and ("sub_workspace" in body or (self._resolved_workspace / ".lollms_code" / "sub_workspace").exists()):
+        # Check if targets reference sub_workspace/ (any drone's sub-workspace)
+        if self._resolved_workspace and ("sub_workspace" in body or any(
+            (self._resolved_workspace / ".lollms" / _d / "sub_workspace").exists()
+            for _d in ("lollms_code", "lollms_shell", "lollms_bot", "lollms_forge")
+        )):
             try:
-                from lollms_client.apps.lollms_code.sub_workspace import SubWorkspaceManager
-                sub_ws = SubWorkspaceManager(self._resolved_workspace)
+                from lollms_client.drone_workspace import SubWorkspaceManager
+                sub_ws = SubWorkspaceManager(self._resolved_workspace, drone=getattr(self, "drone_name", "lollms_code"))
                 targets = [t.strip().replace("\\", "/") for t in body.splitlines() if t.strip()]
                 handled = []
                 for t in targets:
@@ -9855,7 +10552,34 @@ JSON:"""
     def _execute_tool(self, tool_name: str, tool_params: Dict[str, Any], active_tools: Dict) -> Dict[str, Any]:
         from lollms_client.lollms_types import ToolContext
 
+        # ── Handbag security posture (deny-list) ─────────────────────────
+        # A handbag's mcp/*.yaml `security.denied_tools` entries are collected
+        # on `_mcp_denied_tool_names` (prefixed `server::tool`). Refuse a
+        # denied name BEFORE the dispatch seam runs — the transport never
+        # sees the call, so no credential is ever resolved for it.
+        denied = getattr(self, "_mcp_denied_tool_names", None)
+        if denied and tool_name in denied:
+            ASCIIColors.warning(
+                f"[{self.name}] Refused MCP tool '{tool_name}': declared in "
+                "the handbag security.denied_tools posture."
+            )
+            return {
+                "success": False,
+                "error": f"Tool '{tool_name}' is denied by handbag security posture.",
+                "status_code": 403,
+            }
+
         ws_dir = self._resolved_workspace or Path(".")
+        # Harvest the opaque verified tenant context (if the host set one).
+        tenant_ctx = None
+        try:
+            client = self.lollms_client
+            getter = getattr(client, "get_tenant_context", None) if client is not None else None
+            if callable(getter):
+                tenant_ctx = getter()
+        except Exception:
+            tenant_ctx = None
+
         tool_context = ToolContext(
             client=self.lollms_client,
             discussion=getattr(self, '_artefact_proxy', None),
@@ -9863,6 +10587,11 @@ JSON:"""
             callback=getattr(self, '_active_streaming_callback', None),
             event_mode=getattr(self, '_active_event_mode', EventMode.PROCESSING_TAG_MODE),
             workspace_path=ws_dir,
+            security_profile=self._security_profile,
+            secret_binding=self._resolve_secret_binding(),
+            auth_epoch=self._auth_epoch,
+            tenant_context=tenant_ctx,
+            denied_tool_names=self._mcp_denied_tool_names,
         )
         with tool_context.workspace_cwd():
             return _core_execute_tool_call(
@@ -10021,6 +10750,12 @@ JSON:"""
             - ``"filesystem"`` : reading / writing files inside the workspace.
             - ``"env"``        : reading or mutating environment variables.
             - ``"delete"``     : deleting files / directories / destructive FS ops.
+            - ``"install"``    : installing Python packages (pip install /
+              install_missing_dependencies). ``True`` auto-approves the install
+              with no prompt, ``False`` hard-blocks it, omitted keeps the
+              operator-gated prompt. Under ``python_autonomy_level="full_access"``
+              no check runs at all: the LLM installs directly into the host
+              Python environment, unpatched.
 
             Value ``True``  -> that family is pre-approved (runs silently, no prompt).
             Value ``False`` -> that family is hard-blocked (refused immediately, no prompt).
@@ -10393,7 +11128,9 @@ JSON:"""
                         _frozen = _tm_h.build_context_blocks(cleaned_prompt or '')
                     except Exception as _h_err:
                         _frozen = ''
-                        ASCIIColors.warning(f"[{self.name}] Tiered initial hydration failed: {_h_err}")
+                        if getattr(self, 'debug_mode', False):
+                            from lollms_client.lollms_tiered_memory import debug_log
+                            debug_log(f"tiered initial hydration failed: {_h_err}")
                     object.__setattr__(self, '_tiered_hydrated', True)
                     object.__setattr__(self, '_tiered_hydrated_block', _frozen or '')
                     # The system prompt was already built above (before the
@@ -10401,8 +11138,57 @@ JSON:"""
                     # very first round sees the hydrated memories.
                     if _frozen and _frozen not in stable_system_prompt:
                         stable_system_prompt += "\n" + _frozen + "\n"
+                    # Seed the hydration tracker: what the frozen snapshot
+                    # already shows must never be re-injected by the per-turn
+                    # delta hydration.
+                    _seed_ids = set(getattr(self, '_hydrated_memory_ids', set()) or set())
+                    try:
+                        _seed = _tm_h.hydrate_for_prompt(cleaned_prompt or '', already_hydrated=set())
+                        _seed_ids |= {str(_h.get('id')) for _h in (_seed.get('hydrated') or [])}
+                    except Exception:
+                        pass
+                    object.__setattr__(self, '_hydrated_memory_ids', _seed_ids)
+                    # ── DEBUG ONLY: which memories are hydrated, per tier ──
+                    # Verbose with `--debug`, completely silent in normal mode.
+                    if getattr(self, 'debug_mode', False):
+                        from lollms_client.lollms_tiered_memory import (
+                            _SCOPE_TITLES, debug_log, format_hydration_report,
+                        )
+                        _tiers = {}
+                        for _scope_name in ("global", "personality", "project"):
+                            _title = _SCOPE_TITLES.get(_scope_name, f"{_scope_name.upper()} MEMORY")
+                            _tiers[_scope_name] = (_frozen or '').count(f"=== {_title}")
+                        _frozen_text = _frozen or ""
+                        debug_log(
+                            f"hydrate-once: tiered={_tm_h is not None} "
+                            f"frozen_chars={len(_frozen_text)} frozen_lines={len([l for l in _frozen_text.splitlines() if l.strip()])}"
+                        )
+                        debug_log(format_hydration_report(_tiers, label="hydrated at chat start"))
+                        for _scope_name in ("global", "personality", "project"):
+                            try:
+                                _stored = _tm_h.list_scope(_scope_name) or []
+                            except Exception:
+                                _stored = []
+                            debug_log(
+                                f"  tier '{_scope_name}': {len(_stored)} stored, "
+                                f"{_tiers.get(_scope_name, 0)} block(s) in context"
+                            )
+                            for _rec in _stored[:10]:
+                                _c = str(_rec.get('content') or _rec.get('summary') or '')[:110]
+                                _imp = _rec.get('importance')
+                                debug_log(f"    - {_c}" + (f" [{_imp}]" if _imp else ""))
+                        # The frozen block is ONE artefact attached to the system
+                        # prompt — dump it once, after the per-tier listing.
+                        if _frozen_text.strip():
+                            debug_log("--- frozen memory block sent in the system prompt ---")
+                            for _line in _frozen_text.splitlines():
+                                if _line.strip():
+                                    debug_log(f"  | {_line[:140]}")
+                            debug_log("--- end frozen block ---")
         except Exception as _tau_h_err:
-            ASCIIColors.warning(f"[{self.name}] Tiered hydrate-once hook failed: {_tau_h_err}")
+            if getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log
+                debug_log(f"tiered hydrate-once hook failed: {_tau_h_err}")
 
         clean_input = cleaned_prompt.strip().lower()
         words = set(re.findall(r'\b[a-zA-Z]+\b', clean_input))
@@ -10508,6 +11294,71 @@ JSON:"""
         if dynamic_suffix:
             stable_system_prompt += "\n\n" + dynamic_suffix
         fused_prompt = cleaned_prompt
+
+        # ── 🧠 DELTA MEMORY HYDRATION (per-turn, relevance-gated) ──────────
+        # The hydrate-once snapshot above is KV-cache stable; anything that
+        # becomes relevant ONLY now (a later mention of a topic) is fetched
+        # here and appended to the LAST USER MESSAGE, never to the system
+        # prompt. Already-hydrated ids are tracked in `_hydrated_memory_ids`
+        # so a fact is never repeated.
+        try:
+            _tm_d = getattr(self, '_tiered_memory', None)
+            if _tm_d is not None:
+                _already = set(getattr(self, '_hydrated_memory_ids', set()) or set())
+                _delta = _tm_d.hydrate_for_prompt(cleaned_prompt or '', already_hydrated=_already)
+                _new = _delta.get('hydrated') or []
+                if not _new:
+                    # Nothing new on this turn. For a bare greeting the identity
+                    # memory is already in the system prompt but a small model
+                    # ignores it — restate the pumped USER facts right in the
+                    # last user message for salience.
+                    _gwords = {"hi", "hello", "hey", "salut", "bonjour", "coucou", "yo",
+                               "greetings", "sup", "hi there", "hello there", "good morning",
+                               "good evening", "good afternoon"}
+                    _ci = (cleaned_prompt or "").strip().lower()
+                    if _ci in _gwords or len(_ci.split()) <= 2:
+                        try:
+                            from lollms_client.lollms_tiered_memory import SCOPE_GLOBAL, is_pumped
+                            _pumped_lines = []
+                            for _rec in (_tm_d.list_scope(SCOPE_GLOBAL) or []):
+                                if not is_pumped(str(_rec.get("tags") or "").split(",")):
+                                    continue
+                                _c = str(_rec.get("content") or "").strip()
+                                if _c:
+                                    _pumped_lines.append(f"- {_c}")
+                            if _pumped_lines:
+                                fused_prompt = (
+                                    f"{fused_prompt}\n\n"
+                                    f"[USER IDENTITY — you know this about the person you're talking to]\n"
+                                    + "\n".join(_pumped_lines) + "\n"
+                                )
+                        except Exception:
+                            pass
+                if _new:
+                    for _h in _new:
+                        _already.add(str(_h.get('id')))
+                    object.__setattr__(self, '_hydrated_memory_ids', _already)
+                    _delta_block = _delta.get('block') or ''
+                    if _delta_block:
+                        fused_prompt = (
+                            f"{fused_prompt}\n\n"
+                            f"[MEMORY — memories relevant to THIS message, loaded now]\n"
+                            f"{_delta_block}\n"
+                        )
+                    asc = _delta.get('by_scope') or {}
+                    _tier_counts = {_s: len(asc.get(_s) or []) for _s in ('global', 'personality', 'project')}
+                    if getattr(self, 'debug_mode', False):
+                        from lollms_client.lollms_tiered_memory import debug_log, format_hydration_report
+                        debug_log(format_hydration_report(_tier_counts, label="delta-hydrated this turn"))
+                        for _h in _new:
+                            debug_log(
+                                f"  ▸ [{_h.get('scope')}] {str(_h.get('content',''))[:110]} "
+                                f"(score {_h.get('score')})"
+                            )
+        except Exception as _dh_err:
+            if getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log
+                debug_log(f"delta memory hydration failed: {_dh_err}")
 
         # ── 🚀 APPROVAL HYDRATION: Ensure user 'yes' executes pending migration plans ──
         if is_approval and self._resolved_workspace:
@@ -10820,7 +11671,7 @@ JSON:"""
 
             if getattr(self, 'debug_mode', False):
                 try:
-                    debug_dir = self._resolved_workspace / ".lollms_code" / "_debug_dumps"
+                    debug_dir = self._resolved_workspace / ".lollms/lollms_code" / "_debug_dumps"
                     debug_dir.mkdir(parents=True, exist_ok=True)
                     short_log_path = debug_dir / f"prompt_dump_round_{round_count}_shortened.md"
 
@@ -10844,7 +11695,7 @@ JSON:"""
 
             if getattr(self, 'debug_mode', False):
                 try:
-                    debug_dir = self._resolved_workspace / ".lollms_code" / "_debug_dumps"
+                    debug_dir = self._resolved_workspace / ".lollms/lollms_code" / "_debug_dumps"
                     debug_dir.mkdir(parents=True, exist_ok=True)
                     full_log_path = debug_dir / f"full_prompt_round_{round_count}.log"
 
@@ -11134,7 +11985,7 @@ JSON:"""
 
             if getattr(self, 'debug_mode', False) and raw_llm_output_buffer:
                 try:
-                    debug_dir = self._resolved_workspace / ".lollms_code" / "_debug_dumps"
+                    debug_dir = self._resolved_workspace / ".lollms/lollms_code" / "_debug_dumps"
                     debug_dir.mkdir(parents=True, exist_ok=True)
                     raw_output_log_path = debug_dir / f"raw_llm_output_round_{round_count}.log"
 
@@ -11157,10 +12008,67 @@ JSON:"""
                 if ss.completed_actions:
                     ASCIIColors.warning(f"[{self.name}] 🛡️ Blocked {len(ss.completed_actions)} unprompted hallucinated action(s) on greeting '{cleaned_prompt}'.")
                     ss.completed_actions = []
-                final_response = "Hello! How can I help you with your project today?"
+                final_response = self._personalized_greeting()
                 if streaming_callback:
                     streaming_callback(final_response, MSG_TYPE.MSG_TYPE_CHUNK, {})
                 break
+
+            # ── 🚫 ASK-FOR-CODE GUARD (personality loop) ──
+            # A small model often answers "Please provide the code…" even
+            # though read tools are mounted and it sits INSIDE the workspace.
+            # It may or may not remember to emit <done/> — so this guard is
+            # NOT gated on terminator detection: an un-terminated "give me the
+            # code" reply is the *most* common form (the generic no-<done/>
+            # continuation below would otherwise just nudge for a tag).
+            # Nudge the model to scout instead (max 2 nudges).
+            if not ss.completed_actions:
+                try:
+                    from lollms_client.lollms_discussion._mixin_chat import (
+                        _ASK_USER_FOR_CODE_RE, _READ_EVIDENCE_TOOL_RE,
+                    )
+                    _p_text = re.sub(
+                        r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text() or ""
+                    ).strip()
+                    _p_tools = active_tools if isinstance(active_tools, dict) else (active_tools or {})
+                    _p_read_tools = [
+                        str(n) for n in (_p_tools.keys() if isinstance(_p_tools, dict) else _p_tools)
+                        if _READ_EVIDENCE_TOOL_RE.search(str(n))
+                    ]
+                    _p_n = int(getattr(self, "_ask_code_nudges", 0))
+                    if (
+                        _p_text
+                        and _ASK_USER_FOR_CODE_RE.search(_p_text)
+                        and _p_read_tools
+                        and _p_n < 2
+                    ):
+                        object.__setattr__(self, "_ask_code_nudges", _p_n + 1)
+                        ASCIIColors.warning(
+                            f"[{self.name}] Model asked the user for code while "
+                            f"{len(_p_read_tools)} read tool(s) are mounted — "
+                            f"injecting scout correction ({_p_n + 1}/2)."
+                        )
+                        virtual_history.append(SimpleNamespace(
+                            sender_type="assistant",
+                            content=_p_text[:1500] or "[asked the user for code]",
+                        ))
+                        virtual_history.append(SimpleNamespace(
+                            sender_type="user",
+                            content=(
+                                "[SYSTEM: INVALID ANSWER — YOU ASKED THE USER FOR CODE YOU "
+                                "CAN READ YOURSELF. You are INSIDE the workspace. Do NOT ask "
+                                "the user to paste a file or say where the code is. "
+                                f"You have these read tools mounted: {', '.join(_p_read_tools[:6])}. "
+                                "Call them NOW (e.g. `<tool name=\"tool_list_files\"><directory>.</directory></tool>` "
+                                "or `<tool name=\"tool_show_workspace_tree\"><folder>.</folder></tool>`) "
+                                "and answer from what you actually read. Do not emit <done/> before "
+                                "you have read something.]"
+                            ),
+                        ))
+                        continue
+                except Exception as _p_ask_exc:
+                    ASCIIColors.warning(
+                        f"[{self.name}] ask-for-code guard error: {type(_p_ask_exc).__name__}: {_p_ask_exc}"
+                    )
 
             if ss.was_done_detected():
                 final_response = re.sub(r'(?i)</*\s*(?:done|end)\s*/?\s*>', '', ss.get_clean_text()).strip()
@@ -11231,9 +12139,24 @@ JSON:"""
                                 # ── 🛑 FAILURE LOOP GUARD (PRE-EXECUTION) ──
                                 fail_count = failed_tool_signatures.get(context_aware_sig, 0)
                                 if fail_count >= 2:
+                                    # Name the tool's required parameters so the message is
+                                    # actionable for a 4B model — "adapt your approach" is not.
+                                    _req_hint = ""
+                                    try:
+                                        _tspec = active_tools.get(tool_name) or {}
+                                        _reqs = [
+                                            p.get("name") for p in (_tspec.get("parameters") or [])
+                                            if isinstance(p, dict) and p.get("name") and not p.get("optional")
+                                        ]
+                                        if _reqs:
+                                            _req_hint = (
+                                                f" This tool requires: {', '.join(_reqs)} — supply a real non-empty value. "
+                                            )
+                                    except Exception:
+                                        pass
                                     rep_msg = (
                                         f"🛑 BLOCKED: Tool '{tool_name}' with identical parameters has already failed {fail_count} times in this turn. "
-                                        f"Execution was blocked to prevent an infinite loop. "
+                                        f"Execution was blocked to prevent an infinite loop.{_req_hint}"
                                         f"Do NOT call this tool again with the same parameters. Adapt your approach or inform the user."
                                     )
                                     action_reports.append(rep_msg)
@@ -11852,7 +12775,7 @@ JSON:"""
                     ) or len(clean_input) < 4
 
                     if is_greeting:
-                        final_response = "Hello! How can I help you with your project today?"
+                        final_response = self._personalized_greeting()
                         ASCIIColors.info(f"[{self.name}] Synthesized friendly greeting for '{cleaned_prompt}'.")
                         if streaming_callback:
                             streaming_callback(final_response, MSG_TYPE.MSG_TYPE_CHUNK, {})
@@ -13567,7 +14490,7 @@ JSON:"""
     def _get_checkpoint_path(self) -> Optional[Path]:
         if not self._resolved_workspace:
             return None
-        return self._resolved_workspace / ".lollms_code" / "turn_checkpoint.json"
+        return self._resolved_workspace / ".lollms/lollms_code" / "turn_checkpoint.json"
 
     def _save_round_checkpoint(
         self,

@@ -93,7 +93,7 @@ class AgentEvent:
 
 
 def build_user_profile_context(workspace_path: str) -> str:
-    user_md_path = Path(workspace_path) / ".lollms_code" / "USER.md"
+    user_md_path = Path(workspace_path) / ".lollms/lollms_code" / "USER.md"
     if not user_md_path.exists():
         return ""
     try:
@@ -216,7 +216,7 @@ def ensure_handbag_structure(prefs: GuiPrefs) -> None:
 
 
 def ensure_sandbox_structure(prefs: GuiPrefs) -> None:
-    sandbox_dir = Path(prefs.workspace_path) / ".lollms_code"
+    sandbox_dir = Path(prefs.workspace_path) / ".lollms/lollms_code"
     scripts_dir = sandbox_dir / "scripts"
     scratchpad = sandbox_dir / "scratchpad.md"
     current_plan = sandbox_dir / "CURRENT.md"
@@ -275,7 +275,7 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
     if global_tools_dir.exists():
         tools_folders.append(str(global_tools_dir.resolve()))
 
-    ws_tools_dir = Path(prefs.workspace_path) / ".lollms_code" / "tools"
+    ws_tools_dir = Path(prefs.workspace_path) / ".lollms/lollms_code" / "tools"
     if ws_tools_dir.exists():
         tools_folders.append(str(ws_tools_dir.resolve()))
 
@@ -461,7 +461,7 @@ def create_personality(prefs: GuiPrefs, client):
     if prefs.enable_memory:
         try:
             from lollms_client.lollms_memory import LollmsMemoryManager, MemoryConfig
-            project_memory_db = Path(prefs.workspace_path) / ".lollms_code" / "memory" / "memory.db"
+            project_memory_db = Path(prefs.workspace_path) / ".lollms/lollms_code" / "memory" / "memory.db"
             project_memory_db.parent.mkdir(parents=True, exist_ok=True)
             personality.memory_manager = LollmsMemoryManager(
                 db_path=f"sqlite:///{project_memory_db}",
@@ -498,7 +498,7 @@ def create_personality(prefs: GuiPrefs, client):
             collected_skill_dirs.append(p_c)
 
     # 4. Workspace-local skills directory (.lollms_code/skills/)
-    ws_skills = Path(prefs.workspace_path) / ".lollms_code" / "skills"
+    ws_skills = Path(prefs.workspace_path) / ".lollms/lollms_code" / "skills"
     if ws_skills.exists():
         collected_skill_dirs.append(ws_skills.resolve())
 
@@ -806,7 +806,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
     if hb_root:
         if hb_root == default_hb_root:
             persona_source = "default"
-        elif str(hb_root).startswith(str(ws_root / ".lollms_code")):
+        elif str(hb_root).startswith(str(ws_root / ".lollms/lollms_code")):
             persona_source = "project"
         elif ".lollms_client" in str(hb_root):
             persona_source = "global"
@@ -835,7 +835,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
             seen_tool_keys.add(p_obj.parent.name.lower())
             seen_tool_keys.add(str(p_obj).lower())
 
-        is_in_project_tools = bool(src_file and str(ws_root / ".lollms_code" / "tools").lower() in str(src_file).lower())
+        is_in_project_tools = bool(src_file and str(ws_root / ".lollms/lollms_code" / "tools").lower() in str(src_file).lower())
         is_in_handbag_tools = bool(t.get("is_handbag") or (hb_root and src_file and str(hb_root).lower() in str(src_file).lower()))
 
         if is_in_handbag_tools:
@@ -847,7 +847,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
             builtin_tools.append(t)
 
     # Disk scan for project extra tools strictly in .lollms_code/tools
-    proj_tools_dir = ws_root / ".lollms_code" / "tools"
+    proj_tools_dir = ws_root / ".lollms/lollms_code" / "tools"
     if proj_tools_dir.exists():
         for entry in sorted(proj_tools_dir.iterdir()):
             if entry.name.startswith(".") or entry.name in ("__pycache__",):
@@ -916,7 +916,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
 
         resolved_fp = str(Path(fp).resolve()) if fp else ""
         resolved_hb = str(hb_root.resolve()) if hb_root else ""
-        resolved_ws = str((ws_root / ".lollms_code" / "skills").resolve())
+        resolved_ws = str((ws_root / ".lollms/lollms_code" / "skills").resolve())
 
         if s.get("is_handbag") or (resolved_hb and resolved_fp and resolved_hb in resolved_fp):
             handbag_skills.append(s)
@@ -926,7 +926,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
             other_skills.append(s)
 
     # Disk scan for project extra skills in .lollms_code/skills
-    proj_skills_dir = ws_root / ".lollms_code" / "skills"
+    proj_skills_dir = ws_root / ".lollms/lollms_code" / "skills"
     if proj_skills_dir.exists():
         for entry in sorted(proj_skills_dir.iterdir()):
             if entry.name.startswith(".") or entry.name in ("__pycache__", "README.md"):
@@ -994,7 +994,7 @@ def get_subws_tools_and_skills(personality, prefs: GuiPrefs, client=None) -> Dic
             "scope": "default",
         })
     # B. Project Handbags (.lollms_code/handbags/)
-    ws_hb_dir = ws_root / ".lollms_code" / "handbags"
+    ws_hb_dir = ws_root / ".lollms/lollms_code" / "handbags"
     if ws_hb_dir.exists():
         for item in sorted(ws_hb_dir.iterdir()):
             if item.is_dir() and not item.name.startswith("."):
@@ -1124,7 +1124,7 @@ def get_scratchpad_content(personality, workspace_path: Optional[str] = None) ->
 
     ws = getattr(personality, "_resolved_workspace", None) or getattr(personality, "workspace_path", None) or workspace_path
     if ws:
-        p = Path(ws) / ".lollms_code" / "scratchpad.md"
+        p = Path(ws) / ".lollms/lollms_code" / "scratchpad.md"
         if p.exists():
             try:
                 return p.read_text(encoding="utf-8", errors="ignore")
@@ -1145,7 +1145,7 @@ def get_current_plan_content(personality=None, workspace_path: Optional[str] = N
     if not ws:
         return ""
 
-    plan_path = Path(ws).resolve() / ".lollms_code" / "CURRENT.md"
+    plan_path = Path(ws).resolve() / ".lollms/lollms_code" / "CURRENT.md"
     if not plan_path.exists():
         return ""
     try:

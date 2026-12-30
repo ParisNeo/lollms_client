@@ -18,16 +18,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-MODALITIES = ["llm", "tti", "tts", "stt", "ttm", "ttv", "connection", "rag"]
+MODALITIES = ["llm", "tti", "tts", "stt", "ttm", "ttv", "connection", "rag", "secrets"]
 MODALITY_LABELS = {
     "llm": "LLM (text)", "tti": "TTI (image)", "tts": "TTS (speech)",
     "stt": "STT (transcription)", "ttm": "TTM (music)", "ttv": "TTV (video)",
     "connection": "CONNECTION (channels)", "rag": "RAG (knowledge)",
+    "secrets": "SECRETS (vault)",
 }
 MODALITY_ICONS = {
     "llm": "psychology", "tti": "palette", "tts": "record_voice_over",
     "stt": "hearing", "ttm": "music_note", "ttv": "videocam",
-    "connection": "hub", "rag": "auto_stories",
+    "connection": "hub", "rag": "auto_stories", "secrets": "key",
 }
 
 _IMPORT_ERROR: Optional[str] = None
@@ -336,8 +337,8 @@ class EnvStore:
             Path.home() / ".lollms_client" / "config.yaml",
             Path.home() / ".lollms_client" / ".env",
             Path.home() / ".lollms-client" / ".env",
-            Path.cwd() / ".lollms_code" / "config.yaml",
-            Path.cwd() / ".lollms_code" / ".env",
+            Path.cwd() / ".lollms/lollms_code" / "config.yaml",
+            Path.cwd() / ".lollms/lollms_code" / ".env",
         ])
 
         seen: set[str] = set()
@@ -464,8 +465,11 @@ class EnvStore:
                     if k.startswith(prefix) and k != prefix + "BINDING_NAME":
                         key_lower = k[len(prefix):].lower()
                         b_config[key_lower] = to_bool(v) if key_lower == "verify_ssl_certificate" else v
-                kwargs[f"{b_type}_binding_name"] = b_name
-                kwargs[f"{b_type}_binding_config"] = b_config
+                # ``secrets`` maps to the singular ``secret_*`` kwarg prefix on
+                # LollmsClient (secret_binding_name / secret_binding_config).
+                kwarg_prefix = "secret" if b_type == "secrets" else b_type
+                kwargs[f"{kwarg_prefix}_binding_name"] = b_name
+                kwargs[f"{kwarg_prefix}_binding_config"] = b_config
                 found_any = True
 
             if not found_any:

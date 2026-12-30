@@ -160,6 +160,7 @@ class TieredMemory:
         global_db_path: Optional[str] = None,
         data_dir: Union[str, Path, None] = None,
         owner_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> None:
         self.workspace_path: Optional[Path] = (
             Path(workspace_path).resolve() if workspace_path else None
@@ -168,17 +169,59 @@ class TieredMemory:
         self._personality_db_path = personality_db_path
         self._global_db_path = global_db_path
         self._owner_id = owner_id
+        self._user_id = user_id
         # Lazy store handles, keyed by scope
         self._stores: Dict[str, Any] = {}
 
+    # ────────────────────────────────────────────────── user routing
+    @property
+    def user_id(self) -> Optional[str]:
+        """The user this façade routes USER-scope memories to (None = shared)."""
+        return self._user_id
+
+    @property
+    def is_user_scoped(self) -> bool:
+        """True when the USER memory store is isolated to one user_id."""
+        return bool(self._user_id)
+
+    @staticmethod
+    def _user_slug(user_id: str) -> str:
+        """Filesystem-safe, collision-resistant folder name for a user id."""
+        import hashlib
+        clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(user_id)).strip("._-") or "user"
+        digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:10]
+        return f"{clean[:48]}-{digest}"
+
+    def set_user_id(self, user_id: Optional[str]) -> None:
+        """Re-point USER-scope memories at another user (or back to shared).
+
+        Drops the cached USER store so the next access opens the new database.
+        Uses of the personality/project scopes are unaffected.
+        """
+        self._user_id = user_id
+        self._stores.pop(SCOPE_GLOBAL, None)
+
     # ────────────────────────────────────────────── store resolution
     def _scope_db_url(self, scope: str) -> Optional[str]:
-        """Return the sqlite URL for a scope, or None when unavailable."""
-        mem_dir = self._data_dir / "memory"
+        """Return the sqlite URL for a scope, or None when unavailable.
+
+        Layout (one folder per concern, never shared between scopes):
+
+        * global      → ``<data_dir>/lollms_client/memory/global_memory.db``
+          (the user's cross-project memory: ``~/.lollms/lollms_client``)
+        * personality → the handbag DB when attached, else
+          ``<data_dir>/lollms_client/memory/personality_<slug>.db``
+        * project     → ``<workspace>/.lollms/lollms_code/episodic_memory.db``
+        """
+        mem_dir = self._data_dir / "lollms_client" / "memory"
         if scope == SCOPE_GLOBAL:
             if self._global_db_path:
                 p = Path(self._global_db_path.replace("sqlite:///", ""))
                 return self._global_db_path if self._global_db_path.startswith("sqlite://") else _sqlite_url(p)
+            if self._user_id:
+                # MULTI-USER: one isolated database per user under users/<slug>/
+                user_dir = self._data_dir / "lollms_client" / "users" / self._user_slug(self._user_id)
+                return _sqlite_url(user_dir / "memory" / "global_memory.db")
             return _sqlite_url(mem_dir / "global_memory.db")
         if scope == SCOPE_PERSONALITY:
             if self._personality_db_path:
@@ -192,7 +235,7 @@ class TieredMemory:
         if scope == SCOPE_PROJECT:
             if not self.workspace_path:
                 return None
-            return _sqlite_url(self.workspace_path / ".lollms_code" / "episodic_memory.db")
+            return _sqlite_url(self.workspace_path / ".lollms/lollms_code" / "episodic_memory.db")
         return None
 
     def _scope_owner(self, scope: str) -> str:
@@ -741,6 +784,137 @@ class TieredMemory:
 
         return "\n\n".join(blocks)
 
+    def hydrate_for_prompt(
+        self,
+        query: str,
+        *,
+        already_hydrated: Optional[Iterable[Any]] = None,
+        scopes: Sequence[str] = ALL_SCOPES,
+        top_k: int = 3,
+        min_score: float = 0.25,
+    ) -> Dict[str, Any]:
+        """Hydrate ONLY the memories relevant to ``query`` that weren't loaded yet.
+
+        Relevance = prompt-token overlap (content + tags), reinforced by the
+        pumped (/pinned) flag and the record's importance. Records scoring
+        below ``min_score`` are **not** returned — we never hydrate useless
+        noise. Already-hydrated ids are skipped so a long conversation does not
+        re-inject the same facts.
+
+        Returns ``{"block": str, "hydrated": [{"scope", "id", "content",
+        "score"}], "by_scope": {scope: [ids]}}``.
+        """
+        already = {str(x) for x in (already_hydrated or ())}
+        _stop = {
+            "the", "and", "for", "with", "that", "this", "from", "into", "not",
+            "are", "was", "were", "you", "your", "can", "could", "would",
+            "please", "how", "what", "when", "where", "who", "why", "does",
+            "did", "have", "has", "had", "its", "their", "our", "our",
+        }
+        q_tokens = {
+            w for w in re.split(r"[^a-z0-9_#]+", str(query or "").lower())
+            if len(w) >= 3 and w not in _stop
+        }
+        hydrated: List[Dict[str, Any]] = []
+        by_scope: Dict[str, List[Any]] = {}
+        blocks: List[str] = []
+
+        for scope in scopes:
+            mgr = self.get_store(scope)
+            if not mgr:
+                continue
+            try:
+                listing = mgr.list_all(
+                    level=None, page=1, page_size=200,
+                    ignore_owner=False, order_by="importance_desc",
+                ).get("memories", []) or []
+            except Exception:
+                continue
+            scored: List[tuple] = []
+            for rec in listing:
+                if not isinstance(rec, dict):
+                    continue
+                rid = rec.get("id")
+                if rid is None or str(rid) in already:
+                    continue
+                if _OBJECTIVE_TAG in str(rec.get("tags") or "").lower():
+                    continue  # objectives are rendered separately
+                content_l = str(rec.get("content") or "").lower()
+                if not content_l:
+                    continue
+                tags_l = str(rec.get("tags") or "").lower()
+                # Light stemming + word-boundary match: 'tests' hits 'test',
+                # but 'not' never matches inside 'nothing'.
+                _hay = content_l + " " + tags_l
+                _words = set(re.findall(r"[a-z0-9_#]+", _hay))
+
+                def _matches(tok: str) -> bool:
+                    stems = {tok, tok[:-1] if tok.endswith("s") else tok}
+                    if any(s in _words for s in stems if len(s) >= 3):
+                        return True
+                    # allow plural/inflection suffix (pytest → pytests)
+                    return any(w.startswith(s) and len(w) - len(s) <= 3
+                               for s in stems if len(s) >= 4 for w in _words)
+
+                _pumped = is_pumped(str(rec.get("tags") or "").split(","))
+                hits = sum(1 for tok in q_tokens if _matches(tok))
+                # HARD RELEVANCE GATE: a non-pumped memory is admitted ONLY if
+                # it shares at least one prompt token — importance alone must
+                # never hydrate noise.
+                if q_tokens and not _pumped and hits == 0:
+                    continue
+                score = 0.50 * (hits / max(1, len(q_tokens))) if q_tokens else 0.0
+                try:
+                    score += 0.25 * float(rec.get("importance") or 0.0)
+                except Exception:
+                    pass
+                if _pumped:
+                    score += 0.35
+                if score < min_score:
+                    continue
+                scored.append((score, rec))
+            if not scored:
+                continue
+            scored.sort(key=lambda x: x[0], reverse=True)
+            lines: List[str] = []
+            picked = scored[:max(1, top_k)]
+            for score, rec in picked:
+                c = str(rec.get("content") or "").strip()
+                if not c:
+                    continue
+                hydrated.append({"scope": scope, "id": rec.get("id"),
+                                  "content": c, "score": round(score, 2)})
+                by_scope.setdefault(scope, []).append(rec.get("id"))
+                lines.append(f"- {c}")
+            if lines:
+                title = _SCOPE_TITLES.get(scope, f"{scope.upper()} MEMORY")
+                blocks.append("\n".join(
+                    [f"=== {title} (relevant to this message) ==="] + lines +
+                    [f"=== END {scope.upper()} MEMORY ==="]
+                ))
+
+        return {"block": "\n\n".join(blocks), "hydrated": hydrated, "by_scope": by_scope}
+
+    def list_scope(self, scope: str = SCOPE_PROJECT) -> List[Dict[str, Any]]:
+        """List the live memories of ONE scope (sorted by importance, dividers hidden).
+
+        Returns a list of dicts from ``LollmsMemoryManager._to_dict``; soft-deleted
+        (importance ~0) records are filtered out.
+        """
+        scope = self._normalize_scope(scope)
+        mgr = self.get_store(scope)
+        if not mgr:
+            return []
+        try:
+            res = mgr.list_all(page=1, page_size=0, order_by="importance_desc")
+            return [
+                m for m in (res.get("memories") or [])
+                if isinstance(m, dict) and float(m.get("importance") or 0.0) > 0.001
+            ]
+        except Exception as exc:
+            ASCIIColors.warning(f"[TieredMemory] list_scope({scope}) failed: {exc}")
+            return []
+
     def forget(self, memory_id: str, *, scope: str = SCOPE_PROJECT) -> bool:
         mgr = self.get_store(scope)
         if not mgr or not memory_id:
@@ -773,6 +947,44 @@ _FINDING_RE = re.compile(
     r"<finding\b(?P<attrs>[^>]*)>(?P<body>.*?)</finding>",
     re.DOTALL | re.IGNORECASE,
 )
+
+
+def debug_log(message: str, enabled: bool = True) -> None:
+    """Emit a single ``[LOLLMS_DEBUG]`` line to stderr — only when *enabled*.
+
+    stderr (not stdout) because the interactive CLI renderer owns stdout:
+    debug output stays visible with ``--debug`` and is completely silent in
+    normal mode.
+    """
+    if not enabled:
+        return
+    try:
+        import sys
+        print(f"[LOLLMS_DEBUG] {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def format_hydration_report(by_scope: Dict[str, Any], *, label: str = "hydrated") -> str:
+    """One-line debug banner: how many memories are in context, per tier.
+
+    Accepts either a list of ids (``{"global": ["a", "b"]}``) or a ready-made
+    count (``{"global": 2}``) so callers can report cheaply.
+    """
+    parts = []
+    for scope in ALL_SCOPES:
+        v = by_scope.get(scope)
+        if v is None:
+            n = 0
+        elif isinstance(v, (list, tuple, set, dict)):
+            n = len(v)
+        else:
+            try:
+                n = int(v)
+            except Exception:
+                n = 0
+        parts.append(f"{scope}={n}")
+    return f"[MEMORY {label}] " + " | ".join(parts)
 
 
 def parse_finding_tags(text: str) -> List[Dict[str, Any]]:
@@ -820,15 +1032,42 @@ def strip_finding_tags(text: str) -> str:
     return _FINDING_RE.sub("", text)
 
 
+#: The contract for each memory area: WHAT it holds and WHAT it must never hold.
+#: The agent is required to route every fact to exactly one area — never mingle.
+SCOPE_CONTRACTS: Dict[str, str] = {
+    SCOPE_GLOBAL: (
+        "USER MEMORY (global, cross-project, ~/.lollms/lollms_client): the human — "
+        "their name, identity, language, preferences, working style, tooling habits. "
+        "Never project-specific."
+    ),
+    SCOPE_PERSONALITY: (
+        "PERSONALITY MEMORY (this personality's own store, if it has one): the "
+        "persona's accumulated experience — lessons, strategies, behaviour rules "
+        "learned over time. Never user identity, never project facts."
+    ),
+    SCOPE_PROJECT: (
+        "PROJECT MEMORY (<workspace>/.lollms/lollms_code): durable facts about THIS "
+        "project — conventions, build/test commands, structure, decisions, constraints. "
+        "Never the user's personal identity."
+    ),
+}
+
+
 def build_finding_instructions() -> str:
-    """System-prompt instructions teaching the three tiers, hashtags, pumping and recall."""
+    """System-prompt instructions teaching the three memory areas, hashtags, pumping and recall."""
     return (
         "\n=== PERSISTENT TIERED MEMORY (SURVIVES CONTEXT COMPRESSION) ===\n"
         "Memory is HYDRATED ONCE at the start of the conversation; afterwards YOU decide what "
-        "to recall. You have THREE persistent scopes:\n"
-        "  • global      — system-wide: user preferences, user name, intimate knowledge.\n"
-        "  • personality — your accumulated experience (cross-platform / cross-user lessons).\n"
-        "  • project     — durable findings about THIS project for future sessions.\n"
+        "to recall. You have THREE SEPARATE memory areas — NEVER MINGLE THEM:\n"
+        "  • scope=\"global\"      — USER MEMORY (cross-project, ~/.lollms/lollms_client): who the "
+        "user is — name, identity, language, preferences, working style. NOT project facts.\n"
+        "  • scope=\"personality\" — PERSONALITY MEMORY (this persona's store, if it has one): "
+        "experience/lessons this personality accumulates. NOT user identity, NOT project facts.\n"
+        "  • scope=\"project\"     — PROJECT MEMORY (<workspace>/.lollms/lollms_code): durable facts "
+        "about THIS project — conventions, build/test commands, structure, decisions. NOT user identity.\n"
+        "ROUTING RULE: before persisting, ask WHICH AREA OWNS THE FACT. One fact, one area only. "
+        "A user preference goes to global; a project convention goes to project; a persona lesson "
+        "goes to personality. Never copy a fact into another area.\n"
         "PERSIST a finding at ANY time:\n"
         '  <finding scope="project" tags="#architecture #decision" importance="0.9">The finding text</finding>\n'
         "Persist the CURRENT TASK OBJECTIVE with the objective tag:\n"

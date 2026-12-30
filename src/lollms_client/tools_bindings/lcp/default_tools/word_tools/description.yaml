@@ -8,7 +8,7 @@ description: >
   three-layer OOXML integrity check before being committed to the workspace.
 tools:
   - name: tool_build_word
-    description: Creates a new Word document from a sandboxed python-docx recipe. Root object pre-bound as doc. Hints: styles, tables, images via media(), headers/footers, TOC field via OXML, sections via doc.add_section().
+    description: "Creates a new Word document from a sandboxed python-docx recipe. Root object pre-bound as doc. Hints: styles, tables, images via media(), headers/footers, TOC field via OXML, sections via doc.add_section()."
     parameters:
       - name: file
         type: str
@@ -21,7 +21,7 @@ tools:
         mandatory: false
         default: ""
   - name: tool_edit_word
-    description: Edits an existing Word document in place via a sandboxed python-docx recipe. Edit vocabulary hints: add_comment(doc, paragraph, text) for comments, WD_COLOR_INDEX for highlights, styles/fonts/alignment for reformatting, doc.add_section(WD_SECTION.NEW_PAGE) for sections, OXML field codes (qn) for links/TOC. Transactional save: pre-edit bytes restored on validation failure.
+    description: "Edits an existing Word document in place via a sandboxed python-docx recipe. Edit vocabulary hints: add_comment(doc, paragraph, text) for comments, WD_COLOR_INDEX for highlights, styles/fonts/alignment for reformatting, doc.add_section(WD_SECTION.NEW_PAGE) for sections, OXML field codes (qn) for links/TOC. Transactional save: pre-edit bytes restored on validation failure."
     parameters:
       - name: file
         type: str

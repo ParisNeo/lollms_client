@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 class MemoryMixin:
     """Adds multi-level persistent memory to LollmsDiscussion."""
 
-    def _init_memory(self, memory_manager: Optional['LollmsMemoryManager'] = None):
+    def _init_memory(self, memory_manager: Optional['LollmsMemoryManager'] = None,
+                     user_id: Optional[str] = None):
         object.__setattr__(self, 'memory_manager', memory_manager)
         # Initialize the transient short-term FailureMemory
         if not hasattr(self, "failure_memory") or not self.failure_memory:
@@ -40,10 +41,68 @@ class MemoryMixin:
                     ws = _cand
                     break
             _pdb = getattr(memory_manager, "db_path", None) if memory_manager is not None else None
-            object.__setattr__(self, '_tiered_memory', TieredMemory(workspace_path=ws, personality_db_path=_pdb))
+            object.__setattr__(
+                self,
+                '_tiered_memory',
+                TieredMemory(workspace_path=ws, personality_db_path=_pdb, user_id=user_id),
+            )
         except Exception as _tm_err:
             object.__setattr__(self, '_tiered_memory', None)
             ASCIIColors.warning(f"[LollmsDiscussion] TieredMemory init failed: {_tm_err}")
+
+    # ──────────────────────────────────────────── user-memory routing
+    def _check_user_routing(self, scope: str) -> None:
+        """Enforce the multi-user contract for USER-scope memory access.
+
+        With ``strict_user_isolation=True`` a USER-scope write/read without a
+        verified ``user_id`` is refused. Single-user hosts keep the historical
+        shared-store behaviour (with a one-time warning on first misuse).
+        """
+        from lollms_client.lollms_tiered_memory import SCOPE_GLOBAL
+        if scope != SCOPE_GLOBAL:
+            return
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is None or tm.is_user_scoped:
+            return
+        if getattr(self, 'strict_user_isolation', False):
+            raise PermissionError(
+                "USER memory access refused: strict_user_isolation is on and no user_id "
+                "was set on this discussion. Call discussion.set_user_id(<verified id>) "
+                "or construct it with user_id=… ."
+            )
+        if not getattr(self, '_user_scope_warned', False):
+            object.__setattr__(self, '_user_scope_warned', True)
+            ASCIIColors.warning(
+                "[LollmsDiscussion] USER-scope memory is using the SHARED global store — "
+                "set user_id=… (or call set_user_id) to isolate it per user."
+            )
+
+    def set_user_id(self, user_id: Optional[str]) -> None:
+        """Route USER-scope memories to ``user_id``'s isolated store.
+
+        Call this from your application *after* you verified the user's identity
+        (session cookie, JWT, …). Passing ``None`` returns to the shared store.
+        PROJECT and PERSONALITY memories are unaffected.
+        """
+        object.__setattr__(self, 'user_id', user_id)
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is not None:
+            tm.set_user_id(user_id)
+
+    def remember_user(self, content: str, *, tags: Optional[List[str]] = None,
+                      importance: float = 0.8) -> Optional[str]:
+        """Persist a fact about the USER (global, cross-project, user-isolated)."""
+        return self.save_finding(content, scope="global", tags=tags, importance=importance)
+
+    def remember_personality(self, content: str, *, tags: Optional[List[str]] = None,
+                             importance: float = 0.8) -> Optional[str]:
+        """Persist a lesson for the PERSONALITY (its own experience store)."""
+        return self.save_finding(content, scope="personality", tags=tags, importance=importance)
+
+    def remember_project(self, content: str, *, tags: Optional[List[str]] = None,
+                         importance: float = 0.85) -> Optional[str]:
+        """Persist a durable fact about the PROJECT (workspace-scoped)."""
+        return self.save_finding(content, scope="project", tags=tags, importance=importance)
 
     def save_finding(self, content: str, *, scope: str = "project", tags: Optional[List[str]] = None, importance: float = 0.85) -> Optional[str]:
         """Persist an important finding (or the objective) so compression can't lose it."""
@@ -51,10 +110,15 @@ class MemoryMixin:
         if tm is None:
             return None
         try:
+            from lollms_client.lollms_tiered_memory import SCOPE_GLOBAL
+            if str(scope).strip().lower() in ("global", "user"):
+                self._check_user_routing(SCOPE_GLOBAL)
             tag_list = list(tags or [])
             if any(str(t).lower() == "objective" for t in tag_list):
                 return tm.set_objectives(content, scope=scope)
             return tm.save_finding(content, scope=scope, tags=tag_list, importance=importance)
+        except PermissionError:
+            raise
         except Exception as exc:
             ASCIIColors.warning(f"[LollmsDiscussion] save_finding failed: {exc}")
             return None
@@ -164,17 +228,75 @@ class MemoryMixin:
             if mm is not None and user_message:
                 mm.auto_pull_deep_memories(user_message)
         except Exception as ex:
-            ASCIIColors.warning(f"[Memory] initial hydrate deep-pull failed: {ex}")
+            if getattr(self, '_debug_mode', False) or getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log
+                debug_log(f"initial hydrate deep-pull failed: {ex}")
         block = ""
         try:
             tm = getattr(self, '_tiered_memory', None)
             if tm is not None:
                 block = tm.build_context_blocks(user_message or '') or ""
         except Exception as ex:
-            ASCIIColors.warning(f"[Memory] initial hydrate tiered block failed: {ex}")
+            if getattr(self, '_debug_mode', False) or getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log
+                debug_log(f"initial hydrate tiered block failed: {ex}")
         object.__setattr__(self, '_memory_hydrated', True)
         object.__setattr__(self, '_hydrated_memory_block', block)
+        # Seed the per-turn hydration tracker with what the frozen block covers,
+        # and (debug) report which memories were hydrated, per tier.
+        try:
+            _seed_ids = set(getattr(self, '_hydrated_memory_ids', set()) or set())
+            tm_seed = getattr(self, '_tiered_memory', None)
+            if tm_seed is not None:
+                _seed = tm_seed.hydrate_for_prompt(user_message or '', already_hydrated=set())
+                _seed_ids |= {str(h.get('id')) for h in (_seed.get('hydrated') or [])}
+                if getattr(self, '_debug_mode', False) or getattr(self, 'debug_mode', False):
+                    from lollms_client.lollms_tiered_memory import debug_log, format_hydration_report
+                    asc = _seed.get('by_scope') or {}
+                    counts = {s: len(asc.get(s) or []) for s in ('global', 'personality', 'project')}
+                    debug_log(format_hydration_report(counts, label="hydrated at discussion start"))
+                    for _h in (_seed.get('hydrated') or []):
+                        debug_log(
+                            f"  ▸ [{_h.get('scope')}] {str(_h.get('content',''))[:110]} "
+                            f"(score {_h.get('score')})"
+                        )
+            object.__setattr__(self, '_hydrated_memory_ids', _seed_ids)
+        except Exception:
+            pass
         return block
+
+    def hydrate_memory_delta(self, user_message: str) -> str:
+        """Hydrate ONLY the memories relevant to ``user_message`` that were not
+        already loaded in this discussion. Returns the block to attach to the
+        last user message (empty string when nothing new is relevant)."""
+        tm = getattr(self, '_tiered_memory', None)
+        if tm is None or not user_message:
+            return ""
+        try:
+            _already = set(getattr(self, '_hydrated_memory_ids', set()) or set())
+            delta = tm.hydrate_for_prompt(user_message, already_hydrated=_already)
+            new = delta.get('hydrated') or []
+            if not new:
+                return ""
+            for h in new:
+                _already.add(str(h.get('id')))
+            object.__setattr__(self, '_hydrated_memory_ids', _already)
+            if getattr(self, '_debug_mode', False) or getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log, format_hydration_report
+                asc = delta.get('by_scope') or {}
+                counts = {s: len(asc.get(s) or []) for s in ('global', 'personality', 'project')}
+                debug_log(format_hydration_report(counts, label="delta-hydrated this turn (discussion)"))
+                for h in new:
+                    debug_log(
+                        f"  ▸ [{h.get('scope')}] {str(h.get('content',''))[:110]} "
+                        f"(score {h.get('score')})"
+                    )
+            return delta.get('block') or ""
+        except Exception as ex:
+            if getattr(self, '_debug_mode', False) or getattr(self, 'debug_mode', False):
+                from lollms_client.lollms_tiered_memory import debug_log
+                debug_log(f"discussion delta memory hydration failed: {ex}")
+            return ""
 
     def _build_memory_system_instructions(self, mm: Optional['LollmsMemoryManager']) -> str:
         return mm.build_system_instructions() if mm else ""

@@ -31,7 +31,7 @@ import re
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from ascii_colors import ASCIIColors, trace_exception
 
@@ -58,6 +58,7 @@ except ImportError:
         MSG_TYPE_ARTEFACT_SYMBOL_DETECTED = 55
         MSG_TYPE_SCRATCHPAD_UPDATE = 56
         MSG_TYPE_ROUND_INFO = 61
+        MSG_TYPE_WARMUP = 69
 
 
 def _get_artefact_visibility():
@@ -127,7 +128,7 @@ _USER_PREFIX_RE = re.compile(
 
 _IGNORED_WS_DIRS = {
     "__pycache__", ".venv", "venv", ".git", ".idea", ".vscode", "node_modules",
-    ".lollms", "build", "dist", ".next", "env", ".env", ".lollms_code",
+    ".lollms", "build", "dist", ".next", "env", ".env", ".lollms/lollms_code",
     ".lollms_metadata", "egg-info", "dist-info", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", "htmlcov", "site-packages", "artefacts_metadata", "discussions",
     ".versions", "versions"
@@ -873,35 +874,114 @@ def build_progressive_continuation_prompt(stall_count: int, recent_tools: Option
 _build_progressive_continuation_prompt = build_progressive_continuation_prompt
 
 
+_MAX_TOOL_IMAGES_PER_RESULT = 12
+_MAX_BASE64_IMAGE_SCAN_CHARS = 64 * 1024 * 1024
+
+_BASE64_MAGIC_MIME: Dict[str, str] = {
+    "/9j/": "image/jpeg",
+    "iVBORw0KGgo": "image/png",
+    "R0lGOD": "image/gif",
+    "UklGR": "image/webp",
+    "Qk0": "image/bmp",
+}
+
+
+def _sniff_base64_image_mime(b64: str) -> Optional[str]:
+    """Returns the MIME type when *b64* decodes to a known image magic header."""
+    if not b64 or len(b64) < 16 or len(b64) > _MAX_BASE64_IMAGE_SCAN_CHARS:
+        return None
+    head = b64.lstrip()[:32]
+    for magic, mime in _BASE64_MAGIC_MIME.items():
+        if head.startswith(magic):
+            return mime
+    return None
+
+
+def _iter_image_payloads(value: Any, depth: int = 0) -> Iterator[Tuple[str, Optional[str]]]:
+    """Recursively yields ``(b64_payload, mime_hint)`` for every base64 image in *value*.
+
+    Accepts a data URI (``data:image/...;base64,...``) or a bare base64 blob whose
+    decoded bytes carry a known image magic header. Any field name is honoured —
+    tools are free to return images under ``image_b64``, ``images``, ``plot``,
+    ``frames``, or a deeply nested dict/list. Depth is bounded so a malformed
+    result can never loop.
+    """
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return
+        if text.startswith("data:") and ";base64," in text:
+            header, _, payload = text.partition(";base64,")
+            mime = header.split(":", 1)[1] or None
+            yield payload, mime
+            return
+        mime = _sniff_base64_image_mime(text)
+        if mime:
+            yield text, mime
+        return
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _iter_image_payloads(v, depth + 1)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_image_payloads(item, depth + 1)
+
+
 def inject_tool_images_for_vlm(tool_result: Dict[str, Any], client: Optional[Any] = None) -> List[Dict[str, str]]:
-    """Extracts base64 images from a tool result and formats them as image_url content blocks for VLM models."""
-    if not client:
+    """Extracts base64 images from a tool result and formats them as image_url content blocks.
+
+    Images may be returned by a tool under **any** field: the collector walks the
+    whole result dict (nested dicts/lists included) and collects every value that
+    is either a ``data:image/...;base64,...`` URI or a bare base64 blob whose
+    magic header identifies an image. Explicit ``image_media_types`` entries are
+    honoured as MIME hints; workspace image paths in ``image_filename`` /
+    ``context_files`` are read from disk as a legacy fallback.
+    """
+    if not client or not isinstance(tool_result, dict):
         return []
 
     vision_capable = False
     try:
-        if hasattr(client, 'llm') and hasattr(client.llm, 'supports_vision'):
-            vision_capable = bool(client.llm.supports_vision)
-        elif hasattr(client, 'supports_vision'):
-            vision_capable = bool(client.supports_vision)
-        elif hasattr(client, 'has_vision_capability'):
+        # The client accessor is the single source of truth: it honours the
+        # active model profile's declared vision flag. Only when it is absent
+        # do we fall back to raw attribute probes — and those are OR-ed so a
+        # stale ``supports_vision = False`` default can never shadow a
+        # profile-declared capability.
+        if hasattr(client, 'has_vision_capability'):
             vision_capable = bool(client.has_vision_capability())
+        if not vision_capable and hasattr(client, 'llm') and getattr(client.llm, 'supports_vision', False):
+            vision_capable = bool(client.llm.supports_vision)
+        if not vision_capable and getattr(client, 'supports_vision', False):
+            vision_capable = bool(client.supports_vision)
     except Exception:
         pass
 
     if not vision_capable:
         return []
 
-    raw_images = tool_result.get("images") or tool_result.get("image_b64") or []
-    if isinstance(raw_images, str):
-        raw_images = [raw_images]
-    if not isinstance(raw_images, list):
-        raw_images = []
+    # 1. Collect every base64 image anywhere in the result (insertion-ordered).
+    collected: List[Tuple[str, Optional[str]]] = []
+    seen_payloads: Set[str] = set()
+    for payload, mime_hint in _iter_image_payloads(tool_result):
+        key = payload
+        if key in seen_payloads:
+            continue
+        seen_payloads.add(key)
+        collected.append((payload, mime_hint))
+        if len(collected) >= _MAX_TOOL_IMAGES_PER_RESULT:
+            break
 
+    # 2. Explicit ``image_media_types`` acts as a MIME hint for images that have
+    #    no self-describing header. The list is applied positionally only when
+    #    its length matches the number of collected images.
     raw_media = tool_result.get("image_media_types")
     media_types = list(raw_media) if isinstance(raw_media, (list, tuple)) else []
-    content_blocks: List[Dict[str, str]] = []
 
+    # 3. Legacy path-based injection (tools that reference workspace image files
+    #    instead of carrying the bytes).
     candidate_paths: List[str] = []
     image_filename = tool_result.get("image_filename")
     if isinstance(image_filename, str) and image_filename.strip():
@@ -914,51 +994,41 @@ def inject_tool_images_for_vlm(tool_result: Dict[str, Any], client: Optional[Any
             str(p).strip() for p in context_files
             if isinstance(p, str) and p.strip()
         )
-
-    seen_paths: Set[str] = set()
     for path_str in candidate_paths:
         path = Path(path_str)
         if path.suffix.lower() not in _IMAGE_FILE_EXTS:
             continue
-        try:
-            resolved = str(path.resolve())
-        except Exception:
-            resolved = path_str
-        if resolved in seen_paths:
-            continue
-        seen_paths.add(resolved)
         try:
             if not path.is_file() or path.stat().st_size > _MAX_INJECTABLE_IMAGE_BYTES:
                 continue
             file_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
         except Exception:
             continue
-        if file_b64 in raw_images:
+        if file_b64 in seen_payloads:
             continue
-        mime_aligned = len(media_types) == len(raw_images)
-        raw_images.append(file_b64)
-        if mime_aligned:
-            media_types.append(_IMAGE_MIME_BY_EXT.get(path.suffix.lower(), "image/png"))
+        seen_payloads.add(file_b64)
+        collected.append((file_b64, _IMAGE_MIME_BY_EXT.get(path.suffix.lower(), "image/png")))
+        if len(collected) >= _MAX_TOOL_IMAGES_PER_RESULT:
+            break
 
-    if not raw_images:
+    if not collected:
         return []
 
-    for idx, img_b64 in enumerate(raw_images):
-        if not isinstance(img_b64, str) or not img_b64.strip():
+    content_blocks: List[Dict[str, str]] = []
+    for idx, (img_b64, mime_hint) in enumerate(collected):
+        img_b64 = img_b64.strip()
+        if not img_b64:
             continue
-        mtype = media_types[idx] if idx < len(media_types) else "image/png"
-        if ";" in img_b64 and "base64," in img_b64:
-            url = img_b64
-        else:
-            url = f"data:{mtype};base64,{img_b64}"
+        mtype = mime_hint or _sniff_base64_image_mime(img_b64)
+        if not mtype and idx < len(media_types) and isinstance(media_types[idx], str):
+            mtype = media_types[idx]
+        mtype = mtype or "image/png"
         content_blocks.append({
             "type": "image_url",
-            "image_url": {"url": url}
+            "image_url": {"url": f"data:{mtype};base64,{img_b64}"},
         })
 
     return content_blocks
-
-_inject_tool_images_for_vlm = inject_tool_images_for_vlm
 
 
 def dump_error(

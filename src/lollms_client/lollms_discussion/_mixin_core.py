@@ -54,6 +54,8 @@ class CoreMixin:
             workspace_path: Optional[str|Path] = None,
             auto_create_db: bool = True,
             auto_sync_workspace: bool = True,
+            user_id: Optional[str] = None,
+            strict_user_isolation: bool = False,
             _from_db_reload: bool = False,
         ):
             _init_t0 = time.perf_counter()
@@ -277,7 +279,12 @@ class CoreMixin:
                 except Exception as sync_ex:
                     ASCIIColors.warning(f"[CoreMixin] Auto-ingestion/heal of workspace files failed: {sync_ex}")
 
-            self._init_memory(memory_manager)
+            # User routing: the calling app passes the identity it has ALREADY
+            # verified. ``strict_user_isolation=True`` refuses USER-scope memory
+            # access when no user_id is set (multi-user hosts must pass one).
+            object.__setattr__(self, 'user_id', user_id)
+            object.__setattr__(self, 'strict_user_isolation', bool(strict_user_isolation))
+            self._init_memory(memory_manager, user_id=user_id)
 
             _init_elapsed = time.perf_counter() - _init_t0
             _mode = "agentic" if getattr(self, "disable_artefact_versioning", False) else "managed"
@@ -311,7 +318,10 @@ class CoreMixin:
             'max_context_size': kwargs.pop('max_context_size', None),
             'internet_config': kwargs.pop('internet_config', None),
             'workspace_path': kwargs.pop('workspace_path', None),
-            'auto_create_db': kwargs.pop('auto_create_db', False)
+            'auto_create_db': kwargs.pop('auto_create_db', False),
+            # User routing: the verified identity the calling app already owns.
+            'user_id': kwargs.pop('user_id', None),
+            'strict_user_isolation': kwargs.pop('strict_user_isolation', False),
         }
         if db_manager:
            with db_manager.get_session() as session:
@@ -1420,7 +1430,7 @@ class CoreMixin:
             "bower_components", "egg-info", "dist-info",
             ".venv", ".git", ".svn", ".hg", ".tox", ".nox", ".mypy_cache",
             ".pytest_cache", ".ruff_cache", ".idea", ".vscode", ".next",
-            ".nuxt", ".cache", ".lollms", ".lollms_code", ".lollms_metadata",
+            ".nuxt", ".cache", ".lollms", ".lollms/lollms_code", ".lollms_metadata",
             "htmlcov", "artefacts_metadata", ".versions", "versions",
         }
 

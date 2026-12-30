@@ -149,6 +149,7 @@ class LollmsClient():
         tools_binding_name: Optional[str] = None,
         connection_binding_name: Optional[str] = None,
         rag_binding_name: Optional[str] = None,
+        secret_binding_name: Optional[str] = None,
 
         # Modality Binding Directories
         llm_bindings_dir: Path = Path(__file__).parent / "llm_bindings",
@@ -160,6 +161,7 @@ class LollmsClient():
         tools_bindings_dir: Path = Path(__file__).parent / "tools_bindings",
         connection_bindings_dir: Path = Path(__file__).parent / "connection_bindings",
         rag_bindings_dir: Path = Path(__file__).parent / "rag_bindings",
+        secret_bindings_dir: Path = Path(__file__).parent / "secret_bindings",
 
         # Configurations
         llm_binding_config: Optional[Dict[str, Any]] = None,
@@ -171,6 +173,7 @@ class LollmsClient():
         tools_binding_config: Optional[Dict[str, Any]] = None,
         connection_binding_config: Optional[Dict[str, Any]] = None,
         rag_binding_config: Optional[Dict[str, Any]] = None,
+        secret_binding_config: Optional[Dict[str, Any]] = None,
         user_name ="user",
         ai_name = "assistant",
         callback: Optional[Callable[[str, MSG_TYPE, Optional[Dict]], bool]] = None,
@@ -194,6 +197,7 @@ class LollmsClient():
         connection_binding_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsBindingProfile']]] = None,
         rag_binding_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsBindingProfile']]] = None,
         tools_binding_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsBindingProfile']]] = None,
+        secret_binding_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsBindingProfile']]] = None,
 
         llm_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
         tti_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
@@ -204,6 +208,7 @@ class LollmsClient():
         connection_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
         rag_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
         tools_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
+        secret_model_profiles: Optional[Dict[str, Union[Dict[str, Any], 'LollmsModelProfile']]] = None,
 
         # Modalities whose default model should NOT be instantiated eagerly at
         # construction (lazy-mounted on first use). ``None`` ⇒ legacy behavior
@@ -265,6 +270,16 @@ class LollmsClient():
         self.tools_binding_manager = LollmsTOOLBindingManager(tools_bindings_dir)
         self.connection_binding_manager = LollmsConnectionBindingManager(connection_bindings_dir)
         self.rag_binding_manager = LollmsRAGBindingManager(rag_bindings_dir) if LollmsRAGBindingManager else None
+        # Secret-binding manager (a family like every other; lazy — the package
+        # may be absent on a stripped install, so import defensively).
+        try:
+            from lollms_client.secret_bindings import LollmsSecretBindingManager
+            self.secret_binding_manager = LollmsSecretBindingManager(secret_bindings_dir)
+        except Exception as _sm_err:
+            self.secret_binding_manager = None
+            ASCIIColors.warning(
+                f"[LollmsClient] secret_bindings family unavailable: {_sm_err}"
+            )
 
         self.llm: Optional[LollmsLLMBinding] = None
         self.tts: Optional[LollmsTTSBinding] = None
@@ -275,6 +290,7 @@ class LollmsClient():
         self.tools: Optional[LollmsToolBinding] = None
         self.connection: Optional[LollmsConnectionBinding] = None
         self.rag: Optional[LollmsRAGBinding] = None
+        self.secrets: Optional[Any] = None
 
         # Multi-Binding Registries (Instantiated Models)
         self.llms: Dict[str, LollmsLLMBinding] = {}
@@ -286,6 +302,7 @@ class LollmsClient():
         self.toolss: Dict[str, LollmsToolBinding] = {}
         self.connections: Dict[str, LollmsConnectionBinding] = {}
         self.rags: Dict[str, LollmsRAGBinding] = {}
+        self.secretss: Dict[str, Any] = {}
 
         self._active_llm_alias: Optional[str] = None
         self._active_tti_alias: Optional[str] = None
@@ -296,6 +313,7 @@ class LollmsClient():
         self._active_tools_alias: Optional[str] = None
         self._active_connection_alias: Optional[str] = None
         self._active_rag_alias: Optional[str] = None
+        self._active_secret_alias: Optional[str] = None
 
         # 🖼️ VLM Image Description Cache (Image Hash -> Text Description)
         self._image_description_cache: Dict[str, str] = {}
@@ -305,6 +323,12 @@ class LollmsClient():
         self._fast_token_coefficient: float = self._parse_fast_token_coefficient()
 
         self._binding_init_errors: Dict[str, str] = {}
+
+        # 🔐 Verified tenant isolation context (see secret_bindings._tenant).
+        # Populated ONLY by the host after its own authority has validated an
+        # identity (JWT/session middleware). The secret resolver refuses
+        # tenant-scoped references without a valid, non-expired context.
+        self._tenant_context: Optional[Any] = None
 
         # 🧠 Profile Registries (Declarative Configs - Universal Two-Tier Architecture)
         self.llm_binding_profiles_registry: Dict[str, LollmsBindingProfile] = {}
@@ -316,6 +340,7 @@ class LollmsClient():
         self.tools_binding_profiles_registry: Dict[str, LollmsBindingProfile] = {}
         self.connection_binding_profiles_registry: Dict[str, LollmsBindingProfile] = {}
         self.rag_binding_profiles_registry: Dict[str, LollmsBindingProfile] = {}
+        self.secrets_binding_profiles_registry: Dict[str, LollmsBindingProfile] = {}
 
         self.llm_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
         self.tti_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
@@ -326,6 +351,7 @@ class LollmsClient():
         self.tools_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
         self.connection_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
         self.rag_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
+        self.secrets_model_profiles_registry: Dict[str, LollmsModelProfile] = {}
 
         # Backward compatibility: Map legacy extra_llms to llm_model_profiles
         legacy_extra_llms = kwargs.pop("extra_llms", None)
@@ -361,6 +387,7 @@ class LollmsClient():
         self._register_binding_profiles(connection_binding_profiles, self.connection_binding_profiles_registry, "CONNECTION", connection_binding_name, connection_binding_config)
         self._register_binding_profiles(rag_binding_profiles, self.rag_binding_profiles_registry, "RAG", rag_binding_name, rag_binding_config)
         self._register_binding_profiles(tools_binding_profiles, self.tools_binding_profiles_registry, "TOOLS", tools_binding_name, tools_binding_config)
+        self._register_binding_profiles(secret_binding_profiles, self.secrets_binding_profiles_registry, "SECRET", secret_binding_name, secret_binding_config)
 
         # 2. Register Execution Layer Profiles (Models / Stores) — including CONNECTION & RAG
         self._register_model_profiles(llm_model_profiles, self.llm_model_profiles_registry, "LLM", self.llm_binding_profiles_registry)
@@ -372,6 +399,7 @@ class LollmsClient():
         self._register_model_profiles(connection_model_profiles, self.connection_model_profiles_registry, "CONNECTION", self.connection_binding_profiles_registry)
         self._register_model_profiles(rag_model_profiles, self.rag_model_profiles_registry, "RAG", self.rag_binding_profiles_registry)
         self._register_model_profiles(tools_model_profiles, self.tools_model_profiles_registry, "TOOLS", self.tools_binding_profiles_registry)
+        self._register_model_profiles(secret_model_profiles, self.secrets_model_profiles_registry, "SECRET", self.secrets_binding_profiles_registry)
 
         # 3. Tools binding remains direct (not part of the two-tier profile system yet)
         if tools_binding_name:
@@ -381,6 +409,11 @@ class LollmsClient():
                 if getattr(self, "lollms_data_folder", None):
                     tools_cfg.setdefault('lollms_data_folder', str(self.lollms_data_folder))
                 self.tools = self.tools_binding_manager.create_binding(binding_name=tools_binding_name, **tools_cfg)
+                # NOTE: secret binding is NOT created here — it goes through the
+                # two-tier profile path below (secret_binding_name → master binding
+                # profile → master model profile → _maybe_eager). Keeping the SECRET
+                # modality on the profile path ensures switch/mount/ensure behave
+                # identically to every other modality.
                 if self.tools is None:
                     msg = f"Failed to create MCP binding: {tools_binding_name}"
                     if callback: callback(f"❌ {msg}", MSG_TYPE.MSG_TYPE_ERROR, {})
@@ -454,8 +487,20 @@ class LollmsClient():
 
         _lazy = {str(m).lower() for m in (lazy_modalities or set())}
 
+        def _is_lazy(modality_name: str) -> bool:
+            """True when the caller opted this modality out of eager mounting.
+
+            The ``secrets`` family is spelled ``SECRET`` in the registries but
+            ``secrets`` in the modality naming used by callers/config maps, so
+            both spellings must match.
+            """
+            key = modality_name.lower()
+            if key in _lazy:
+                return True
+            return key == "secret" and "secrets" in _lazy
+
         def _maybe_eager(registry, switch_method, modality_name):
-            if modality_name.lower() in _lazy:
+            if _is_lazy(modality_name):
                 return
             _eagerly_instantiate_default(registry, switch_method, modality_name)
 
@@ -468,6 +513,7 @@ class LollmsClient():
         _maybe_eager(self.connection_model_profiles_registry, self.switch_connection, "CONNECTION")
         _maybe_eager(self.rag_model_profiles_registry, self.switch_rag, "RAG")
         _maybe_eager(self.tools_model_profiles_registry, self.switch_tools, "TOOLS")
+        _maybe_eager(self.secrets_model_profiles_registry, self.switch_secrets, "SECRET")
 
         # Post-init: Surface silent failures for modalities with profiles but no active binding
         modalities_to_check = [
@@ -477,11 +523,12 @@ class LollmsClient():
             ("TTV", self.ttv_model_profiles_registry, self.ttv, "ttv"),
             ("TTM", self.ttm_model_profiles_registry, self.ttm, "ttm"),
             ("TOOLS", self.tools_model_profiles_registry, self.tools, "tools"),
+            ("SECRET", self.secrets_model_profiles_registry, self.secrets, "secrets"),
         ]
         for name, registry, binding, key in modalities_to_check:
             # Skip modalities the caller asked to lazy-instantiate: their binding
             # being None at construction is intentional (mounted on first use).
-            if key.lower() in _lazy:
+            if _is_lazy(key):
                 continue
             if not binding and registry:
                 err = self._binding_init_errors.get(key, "Unknown initialization error")
@@ -632,14 +679,14 @@ class LollmsClient():
 
         candidate_yamls = [
             Path.home() / ".lollms_client" / "config.yaml",
-            Path.cwd() / ".lollms_code" / "config.yaml",
+            Path.cwd() / ".lollms/lollms_code" / "config.yaml",
         ]
         if self.system_dir:
             candidate_yamls.insert(0, Path(self.system_dir) / "config.yaml")
 
         candidate_envs = [
             Path.home() / ".lollms_client" / ".env",
-            Path.cwd() / ".lollms_code" / ".env",
+            Path.cwd() / ".lollms/lollms_code" / ".env",
         ]
         if self.system_dir:
             candidate_envs.insert(0, Path(self.system_dir) / ".env")
@@ -915,9 +962,14 @@ class LollmsClient():
     def switch_connection(self, alias: str, callback=None) -> bool:
         return self._switch_modality(alias, self.connection_model_profiles_registry, self.connection_binding_profiles_registry, self.connections, self.connection_binding_manager, "connection", "connection", "_active_connection_alias", callback)
 
-    def switch_rag(self, alias: str, callback=None) -> bool:
-        return self._switch_modality(alias, self.rag_model_profiles_registry, self.rag_binding_profiles_registry, self.rags, self.rag_binding_manager, "rag", "rag", "_active_rag_alias", callback)
+    def switch_rag(self, alias: str, callback=None) -> bool: return self._switch_modality(alias, self.rag_model_profiles_registry, self.rag_binding_profiles_registry, self.rags, self.rag_binding_manager, "rag", "rag", "_active_rag_alias", callback)
 
+    def switch_secrets(self, alias: str, callback=None) -> bool:
+        return self._switch_modality(
+            alias, self.secrets_model_profiles_registry, self.secrets_binding_profiles_registry,
+            self.secretss, self.secret_binding_manager, "secrets", "secrets",
+            "_active_secret_alias", callback,
+        )
     def set_default_model_profile(self, alias: str, modality: str = "llm") -> bool:
         """
         Marks the given execution-layer profile as the SOLE persistent default
@@ -992,6 +1044,8 @@ class LollmsClient():
     def mount_ttm(self, alias: str) -> bool: return self.switch_ttm(alias)
     def mount_connection(self, alias: str) -> bool: return self.switch_connection(alias)
     def mount_tools(self, alias: str) -> bool: return self.switch_tools(alias)
+
+    def mount_secrets(self, alias: str) -> bool: return self.switch_secrets(alias)
 
     # --- Lazy LLM mounting (parity with ensure_tti/ensure_tts/...) ---
     def ensure_llm(self, alias: Optional[str] = None) -> bool:
@@ -1120,8 +1174,80 @@ class LollmsClient():
         return self._update_binding(binding_name, config, self.ttm_binding_profiles_registry, self.ttm_model_profiles_registry, self.ttms, self.switch_ttm, "TTM")
 
     def update_tools_binding(self, binding_name: str, config: Optional[Dict[str, Any]] = None):
-        return self._update_binding(binding_name, config, self.tools_binding_profiles_registry, self.tools_model_profiles_registry, self.toolss, self.switch_tools, "TOOLS")
+        return self._update_binding(
+            binding_name,
+            config,
+            self.tools_binding_profiles_registry,
+            self.tools_model_profiles_registry,
+            self.toolss,
+            self.switch_tools,
+            "TOOLS",
+        )
 
+    def update_secret_binding(self, binding_name: str, config: Optional[Dict[str, Any]] = None):
+        return self._update_binding(
+            binding_name,
+            config,
+            self.secrets_binding_profiles_registry,
+            self.secrets_model_profiles_registry,
+            self.secretss,
+            self.switch_secrets,
+            "SECRETS",
+        )
+
+    # ── Host-verified tenant isolation contract ─────────────────────────
+    def set_tenant_context(
+        self,
+        *,
+        tenant_id: str,
+        verified_by: str,
+        ttl_seconds: Optional[int] = None,
+        scopes: Optional[tuple] = None,
+    ) -> "TenantContext":
+        """Register an authority-verified tenant context for the current session.
+
+        MUST be called only after the host application has validated the
+        caller's identity through its own strong authority (signed JWT,
+        validated session cookie, mTLS identity, …). NEVER pass a user id that
+        was read verbatim from an untrusted request body — this would enable
+        privilege escalation across secret profiles.
+
+        Args:
+            tenant_id:   Verified tenant / user identifier.
+            verified_by: Opaque provenance tag (e.g. ``"jwt:sha256"``).
+            ttl_seconds: Optional override of the default 1h lifetime.
+            scopes:      Optional tuple of scope labels.
+
+        Returns:
+            The constructed :class:`TenantContext` (also stored on ``self``).
+        """
+        from lollms_client.secret_bindings import build_tenant_context, DEFAULT_TTL_SECONDS
+
+        ctx = build_tenant_context(
+            tenant_id=tenant_id,
+            verified_by=verified_by,
+            ttl_seconds=ttl_seconds or DEFAULT_TTL_SECONDS,
+            scopes=scopes,
+        )
+        self._tenant_context = ctx
+        return ctx
+
+    def clear_tenant_context(self) -> None:
+        """Remove the active tenant context (e.g. when a request finishes)."""
+        self._tenant_context = None
+
+    def get_tenant_context(self) -> Optional[Any]:
+        """Return the active :class:`TenantContext`, or ``None``.
+
+        An expired context is transparently cleared and ``None`` is returned —
+        callers see the same "no context" state they would get after an
+        explicit :meth:`clear_tenant_context`.
+        """
+        ctx = getattr(self, "_tenant_context", None)
+        if ctx is not None and getattr(ctx, "is_expired", lambda: False)():
+            self._tenant_context = None
+            return None
+        return ctx
     def update_connection_binding(self, binding_name: str, config: Optional[Dict[str, Any]] = None):
         return self._update_binding(binding_name, config, self.connection_binding_profiles_registry, self.connection_model_profiles_registry, self.connections, self.switch_connection, "CONNECTION")
 
@@ -1388,10 +1514,17 @@ class LollmsClient():
                 pass
 
         child_bindings = getattr(target_binding, "child_bindings", None)
-        if isinstance(child_bindings, dict):
-            return any(getattr(child, "vision_enabled", False) or getattr(child, "supports_vision", False)
-                       for child in child_bindings.values())
+        if isinstance(child_bindings, dict) and child_bindings:
+            if any(
+                getattr(child, "vision_enabled", False) or getattr(child, "supports_vision", False)
+                for child in child_bindings.values()
+            ):
+                return True
 
+        # The active profile's DECLARED vision flag is authoritative (the user
+        # explicitly set VISION_ENABLED=true). It must win over a binding-level
+        # probe (e.g. llama.cpp mmproj detection) and over an empty-false
+        # router child scan above.
         if hasattr(self, "_active_llm_alias") and self._active_llm_alias in self.llm_model_profiles_registry:
             active_profile = self.llm_model_profiles_registry[self._active_llm_alias]
             if getattr(active_profile, "vision_enabled", False):
@@ -2443,6 +2576,10 @@ class LollmsClient():
         """Ensure the TOOLS binding is instantiated, mounting it lazily if needed."""
         return self._ensure_modality_binding("tools", alias)
 
+    def ensure_secrets(self, alias: Optional[str] = None) -> bool:
+        """Ensure the SECRET binding is instantiated, mounting it lazily if needed."""
+        return self._ensure_modality_binding("secrets", alias)
+
     def get_modality_binding(self, modality: str, alias: Optional[str] = None):
         """Return a mounted binding instance for *modality*, mounting on demand.
 
@@ -2767,6 +2904,7 @@ class LollmsClient():
             "tools": (self.tools_binding_profiles_registry, self.tools_model_profiles_registry),
             "connection": (self.connection_binding_profiles_registry, self.connection_model_profiles_registry),
             "rag": (self.rag_binding_profiles_registry, self.rag_model_profiles_registry),
+            "secrets": (self.secrets_binding_profiles_registry, self.secrets_model_profiles_registry),
         }
 
         document: Dict[str, Any] = {}

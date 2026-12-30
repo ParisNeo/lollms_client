@@ -111,6 +111,110 @@ class SkillsManager:
     def has_visible_skills(self) -> bool:
         return any(s.visibility == "visible" for s in self.get_unique_skills())
 
+    # ─────────────────────────────────────────────────────────── skill references
+
+    #: Hard ceiling on a single reference file read (chars). References can be
+    #: long (spec sheets, tables…) so the cap is generous but bounded — reading a
+    #: huge file must never silently blow the context window.
+    MAX_REFERENCE_CHARS: int = 60_000
+
+    def _skill_base_dir(self, skill: Skill) -> Optional[Path]:
+        """Return the folder that owns ``skill`` (where its ``references/`` lives)."""
+        if skill.source_dir:
+            return Path(skill.source_dir)
+        if skill.file_path:
+            return Path(skill.file_path).parent
+        return None
+
+    def _references_root(self, skill: Skill) -> Optional[Path]:
+        """The skill's ``references/`` folder, or ``None`` if it has none."""
+        base = self._skill_base_dir(skill)
+        if base is None:
+            return None
+        ref_root = (base / "references")
+        return ref_root if ref_root.is_dir() else None
+
+    def _resolve_skill_reference(self, skill: Skill, rel_path: str) -> Optional[Path]:
+        """Resolve ``rel_path`` strictly inside the skill's ``references/`` folder.
+
+        Returns the resolved ``Path`` or ``None`` when the target escapes the
+        folder (``..``, absolute path, symlink pointing outside) or does not
+        exist. Callers turn ``None`` into a friendly error.
+        """
+        ref_root = self._references_root(skill)
+        if ref_root is None:
+            return None
+        try:
+            root_resolved = ref_root.resolve()
+            candidate = (root_resolved / str(rel_path)).resolve()
+        except Exception:
+            return None
+        # Confinement: the candidate must be root itself or live under root.
+        if candidate != root_resolved and root_resolved not in candidate.parents:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def _skill_has_references(self, skill: Skill) -> bool:
+        root = self._references_root(skill)
+        return bool(root is not None and any(p.is_file() for p in root.rglob("*")))
+
+    def list_skill_references(self, title: str) -> List[Dict[str, Any]]:
+        """Enumerate the files under a skill's ``references/`` subfolder.
+
+        Returns a list of ``{"path": <relative>, "size": <bytes>}`` dicts (empty
+        when the skill has no references folder). Relative paths are POSIX-style
+        and are what ``read_skill_reference`` expects.
+        """
+        skill = self.get_skill(title)
+        if not skill:
+            return []
+        root = self._references_root(skill)
+        if root is None:
+            return []
+        out: List[Dict[str, Any]] = []
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                try:
+                    rel = p.relative_to(root).as_posix()
+                    size = p.stat().st_size
+                except Exception:
+                    continue
+                out.append({"path": rel, "size": size})
+        return out
+
+    def read_skill_reference(self, title: str, path: str) -> Optional[Dict[str, Any]]:
+        """Read one file from a skill's ``references/`` subfolder.
+
+        Returns ``{"path": …, "content": …, "truncated": bool, "size": int}`` or
+        ``None`` when the skill/reference cannot be resolved safely (unknown
+        skill, no references folder, path outside the folder, missing file).
+        Content is truncated to :attr:`MAX_REFERENCE_CHARS` with an explicit
+        marker so the model always knows the tail was cut.
+        """
+        skill = self.get_skill(title)
+        if not skill:
+            return None
+        target = self._resolve_skill_reference(skill, path)
+        if target is None:
+            return None
+        try:
+            raw = target.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return None
+        truncated = len(raw) > self.MAX_REFERENCE_CHARS
+        content = raw[: self.MAX_REFERENCE_CHARS]
+        if truncated:
+            content += (
+                f"\n\n… [reference truncated at {self.MAX_REFERENCE_CHARS:,} chars — "
+                f"pass a more specific reference path to read the rest]"
+            )
+        return {
+            "path": str(path),
+            "content": content,
+            "truncated": truncated,
+            "size": len(raw),
+        }
+
     # ─────────────────────────────────────────────────────────── persistence
 
     def reload(self):
@@ -926,7 +1030,23 @@ class SkillsManager:
                 """
                 target_title = (title or name or skill_name or kwargs.get("skill") or "").strip()
                 if not target_title:
-                    return {"success": False, "error": "No skill title or name provided."}
+                    # The schema declares `title` as a required parameter, but this
+                    # callable declares defaults on everything (so the generic
+                    # required-parameter safety net in LCP can't catch an empty
+                    # payload). Fail with an actionable message that names the
+                    # available skills, so a small model can retry correctly.
+                    try:
+                        _avail = [s.title for s in self.list_skills()][:15]
+                    except Exception:
+                        _avail = []
+                    _hint = (f" Available skills: {', '.join(_avail)}." if _avail else "")
+                    return {
+                        "success": False,
+                        "error": (
+                            "Missing required parameter 'title'. Call "
+                            "tool_load_skill(title=\"<skill title>\")." + _hint
+                        ),
+                    }
 
                 skill = self.get_skill(target_title)
                 if not skill:
@@ -991,12 +1111,26 @@ class SkillsManager:
                         f"\nRequired tool(s) ({', '.join(f'`{t}`' for t in active_now)}) "
                         f"were verified and activated in your session."
                     )
+                references_notice = ""
+                if self._skill_has_references(skill):
+                    try:
+                        ref_count = len(self.list_skill_references(skill.title))
+                    except Exception:
+                        ref_count = 0
+                    if ref_count:
+                        references_notice = (
+                            f"\nThis skill also ships {ref_count} reference file(s) under its "
+                            f"`references/` folder (not inlined to save context). Call "
+                            f"`tool_list_skill_references` / `tool_read_skill_reference` to pull "
+                            f"one in on demand."
+                        )
                 receipt = (
                     f"✅ Skill '{skill.title}'{read_only_note} is now ACTIVE and fully loaded in the "
                     f"'=== ACTIVE SKILLS (Always Visible) ===' section of your system prompt ({persistence_note}). "
                     f"Its complete content ({len(content):,} chars, {len(content.split()):,} words) is available there. "
                     f"Do NOT re-read it with file tools — consult the ACTIVE SKILLS section directly and follow its methodology now."
                     + tool_notice
+                    + references_notice
                 )
                 return {
                     "success": True,
@@ -1018,6 +1152,131 @@ class SkillsManager:
                     {"name": "title", "type": "str", "description": "The title of the skill to activate."}
                 ],
                 "callable": tool_load_skill,
+            }
+
+        # ── Skill references: skills may carry sub-files under `references/` ──
+        # Offered only when at least one ACTIVE (visible) skill actually has a
+        # references folder, so we never advertise a tool that would no-op.
+        if any(s.visibility == "visible" and self._skill_has_references(s) for s in unique_skills_list):
+            def tool_list_skill_references(title: str = "", name: str = "", skill_name: str = "", **kwargs) -> dict:
+                """
+                List the reference sub-files shipped inside a skill's `references/` folder.
+                Call this before reading a skill's deep documentation to discover the
+                available files (they are not loaded automatically to save context).
+
+                Args:
+                    title (str, optional): The title of the skill.
+                    name (str, optional): Alias for title.
+                    skill_name (str, optional): Alias for title.
+                """
+                target_title = (title or name or skill_name or kwargs.get("skill") or "").strip()
+                if not target_title:
+                    return {"success": False, "error": "No skill title or name provided."}
+                skill = self.get_skill(target_title)
+                if not skill:
+                    return {"success": False, "error": f"Skill '{target_title}' not found."}
+                refs = self.list_skill_references(skill.title)
+                if not refs:
+                    return {
+                        "success": True,
+                        "output": f"Skill '{skill.title}' has no reference files in its references/ folder.",
+                    }
+                lines = [
+                    f"Reference files available for skill '{skill.title}' "
+                    f"(in the skill's references/ folder):"
+                ]
+                for r in refs:
+                    lines.append(f"- {r['path']} ({r['size']:,} bytes)")
+                lines.append("")
+                lines.append(
+                    "Use `tool_read_skill_reference` with the skill title and one of the "
+                    "paths above to load a file's content on demand."
+                )
+                return {
+                    "success": True,
+                    "output": "\n".join(lines),
+                    "references": refs,
+                }
+
+            tools["tool_list_skill_references"] = {
+                "name": "tool_list_skill_references",
+                "description": (
+                    "List the reference sub-files inside a skill's `references/` folder. "
+                    "Skills can ship deep documentation (specs, tables, long guides) as "
+                    "separate files under references/; call this to see what is available, "
+                    "then use tool_read_skill_reference to load a specific file."
+                ),
+                "parameters": [
+                    {"name": "title", "type": "str", "description": "The title of the skill."}
+                ],
+                "callable": tool_list_skill_references,
+            }
+
+            def tool_read_skill_reference(
+                title: str = "",
+                path: str = "",
+                file: str = "",
+                reference: str = "",
+                skill_name: str = "",
+                **kwargs,
+            ) -> dict:
+                """
+                Read one reference file from a skill's `references/` folder.
+
+                Args:
+                    title (str, optional): The title of the skill.
+                    path (str, optional): Path of the reference file, relative to the
+                        skill's references/ folder (as shown by tool_list_skill_references).
+                    file (str, optional): Alias for path.
+                    reference (str, optional): Alias for path.
+                    skill_name (str, optional): Alias for title.
+                """
+                target_title = (title or skill_name or kwargs.get("skill") or "").strip()
+                rel_path = (path or file or reference or "").strip()
+                if not target_title:
+                    return {"success": False, "error": "No skill title or name provided."}
+                if not rel_path:
+                    return {"success": False, "error": "No reference path provided."}
+                skill = self.get_skill(target_title)
+                if not skill:
+                    return {"success": False, "error": f"Skill '{target_title}' not found."}
+                if self._references_root(skill) is None:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Skill '{skill.title}' has no references/ folder "
+                            f"(or it could not be located on disk)."
+                        ),
+                    }
+                ref = self.read_skill_reference(skill.title, rel_path)
+                if ref is None:
+                    return {
+                        "success": False,
+                        "error": (
+                            f"Reference file '{rel_path}' not found for skill "
+                            f"'{skill.title}' or outside its references/ folder."
+                        ),
+                    }
+                return {
+                    "success": True,
+                    "output": ref["content"],
+                    "path": ref["path"],
+                    "truncated": ref["truncated"],
+                    "size": ref["size"],
+                }
+
+            tools["tool_read_skill_reference"] = {
+                "name": "tool_read_skill_reference",
+                "description": (
+                    "Read one reference file from a skill's `references/` folder. "
+                    "Use the path shown by tool_list_skill_references; the returned content "
+                    "is the file's text (truncated with an explicit marker if very long)."
+                ),
+                "parameters": [
+                    {"name": "title", "type": "str", "description": "The title of the skill."},
+                    {"name": "path", "type": "str", "description": "Reference file path relative to the skill's references/ folder."},
+                ],
+                "callable": tool_read_skill_reference,
             }
 
             def tool_unload_skill(title: str = "", name: str = "", skill_name: str = "", **kwargs) -> dict:

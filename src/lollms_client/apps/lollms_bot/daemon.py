@@ -172,6 +172,10 @@ def _finish_personality(personality: "LollmsPersonality", p_cfg: Dict[str, Any])
     if personality is None:
         return None
 
+    # This personality belongs to the lollms_bot drone: its workspace folder is
+    # <workspace>/.lollms/lollms_bot/ (including its on-demand sub_workspace).
+    personality.drone_name = "lollms_bot"
+
     personality.role = str(p_cfg.get("role", "assistant"))
     personality.category = str(p_cfg.get("category", "assistant"))
 

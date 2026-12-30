@@ -179,8 +179,9 @@ _AUTO_APPROVE_PYTHON: bool = False
 _CONFIRM_HANDLER: Optional[Any] = None
 # Canonical restriction families accepted by `set_restriction_defaults`.
 _RESTRICTION_FAMILIES: frozenset = frozenset(
-    {"network", "process", "filesystem", "env", "delete"}
+    {"network", "process", "filesystem", "env", "delete", "install"}
 )
+
 # Discussion-scoped per-family default policy. Maps a restriction family
 # ("network", "process", "filesystem", "env", "delete") to one of
 # "allow" | "ask" | "deny". Set once per discussion via
@@ -291,6 +292,11 @@ _RISK_CATEGORY_SIGNALS: Dict[str, Tuple[str, ...]] = {
     "delete": (
         "deletes files", "deletes directories", "recursive delete",
     ),
+    # Package installation. Detected independently by `_detect_install_ops`
+    # (the reason-based signals cover a kernel reason string mentioning pip).
+    "install": (
+        "pip install", "package installation", "pip_install",
+    ),
 }
 
 # AST-detectable destructive filesystem operations. The detector walks every
@@ -355,7 +361,93 @@ def _detect_deletion_ops(source: str) -> List[str]:
     return sorted(found)
 
 
+# ── Package-install ("install") family detection ────────────────────────────
+# A snippet that asks to install a Python package is a distinct risk surface
+# from "process" (it mutates the host's site-packages). We detect it with the
+# same AST heuristic style as deletions/env so the operator can enable or
+# disable the whole family via `family_permissions={"install": True/False}`.
+_INSTALL_PIP_SIGNALS: Tuple[str, ...] = (
+    "pip", "pip3", "pipmaster", "uv", "conda", "poetry", "pdm", "easy_install",
+)
+
+
+def _install_argv_targets(argv: List[str]) -> bool:
+    """True when argv (or a shell string) looks like `... pip install ... <pkgs>`."""
+    tokens: List[str] = []
+    for arg in argv:
+        text = str(arg).lower()
+        # A single shell string ("pip install numpy") must be tokenized so
+        # both the installer signal and the `install` subcommand are visible.
+        tokens.extend(text.split())
+    if not tokens:
+        return False
+    return (
+        "install" in tokens
+        and any(sig in tok for sig in _INSTALL_PIP_SIGNALS for tok in tokens)
+    )
+
+
+def _detect_install_ops(source: str) -> List[str]:
+    """Returns the sorted list of package-install operations found in `source`.
+
+    Detects:
+      - ``subprocess.run/call/check_call/check_output/Popen(... "pip install" ...)``
+      - ``os.system("... pip install ...")`` / ``os.popen(...)``
+      - ``install_missing_dependencies([...])`` / ``check_dependencies([...])``
+      - ``pipmaster.install([...])`` / ``pipmaster.ensure(...)``
+
+    Never raises; a syntax error yields an empty list.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    def _str_items(node: ast.AST) -> List[str]:
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return [e.value for e in node.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        return []
+
+    found: set = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else (
+            func.attr if isinstance(func, ast.Attribute) else ""
+        )
+        if name in ("install_missing_dependencies", "check_dependencies"):
+            found.add(f"{name}()")
+            continue
+        if name in ("install", "ensure") and isinstance(func, ast.Attribute) \
+                and isinstance(func.value, ast.Name) and func.value.id == "pipmaster":
+            found.add(f"pipmaster.{name}()")
+            continue
+        if name in ("run", "call", "check_call", "check_output", "Popen"):
+            args = list(node.args) + [kw.value for kw in node.keywords]
+            for arg in args:
+                items = _str_items(arg)
+                if items and _install_argv_targets(items):
+                    found.add(f"subprocess.{name}(pip install)")
+                    break
+            continue
+        if name in ("system", "popen") and isinstance(func, ast.Attribute) \
+                and isinstance(func.value, ast.Name) and func.value.id == "os":
+            args = list(node.args) + [kw.value for kw in node.keywords]
+            for arg in args:
+                items = _str_items(arg)
+                if items and _install_argv_targets(items):
+                    found.add(f"os.{name}(pip install)")
+                    break
+            continue
+    return sorted(found)
+
+
 def _detect_env_mutation_ops(source: str) -> List[str]:
+
     """Returns the sorted list of process-environment mutations in `source`.
 
     Symmetric with `_detect_deletion_ops`: a PROMPTING heuristic (not the
@@ -640,7 +732,10 @@ def _categories_for(source: str, workspace_root: Optional[Path] = None) -> froze
         categories.add("delete")
     if _detect_env_mutation_ops(source):
         categories.add("env")
+    if _detect_install_ops(source):
+        categories.add("install")
     return frozenset(categories)
+
 
 
 def set_restriction_defaults(defaults: Optional[Dict[str, str]]) -> None:
@@ -662,8 +757,9 @@ def set_restriction_defaults(defaults: Optional[Dict[str, str]]) -> None:
     # isolation (e.g. AST-extracted by the restriction-defaults test suite).
     families = globals().get(
         "_RESTRICTION_FAMILIES",
-        frozenset({"network", "process", "filesystem", "env", "delete"}),
+        frozenset({"network", "process", "filesystem", "env", "delete", "install"}),
     )
+
     allowed_statuses = {"allow", "ask", "deny"}
     clean: Dict[str, str] = {}
     if isinstance(defaults, dict):
@@ -1204,7 +1300,7 @@ def init_tools_library(config: dict = None) -> None:
 
     PER-FAMILY PERMISSIONS: `config["family_permissions"]` is an explicit
     dict mapping a restriction family name ("network", "process",
-    "filesystem", "env", "delete") to a boolean authorisation:
+    "filesystem", "env", "delete", "install") to a boolean authorisation:
       * ``True``  → the family is allowed; snippets that exercise only
         allowed families run WITHOUT prompting (in safe/strict mode).
       * ``False`` → the family is forbidden; snippets that exercise it are
@@ -2397,24 +2493,32 @@ def _run_python_source(
         # structured refusal — never a silent install.
         requested_packages = getattr(static_violation, "requested_packages", None)
         if requested_packages is not None:
-            if PIP_INSTALL_POLICY == "blocked":
+            # The "install" family can hard-deny or auto-allow the whole
+            # package-install surface (mirrors the other five families).
+            install_family = _DISCUSSION_RESTRICTION_DEFAULTS.get("install")
+            if PIP_INSTALL_POLICY == "blocked" or install_family == "deny":
                 ASCIIColors.warning(
-                    "[execute_python] Pip install refused (pip_install_policy='blocked')."
+                    "[execute_python] Pip install refused "
+                    "(pip_install_policy='blocked' / family install=deny)."
                 )
                 return {
                     "success": False,
                     "error": (
-                        "🛑 BLOCKED BY SANDBOX: package installation is disabled by "
-                        "policy ('pip_install_policy=blocked'). Ask the operator to "
-                        "change the policy or install the packages manually."
+                        "🚫 BLOCKED BY SANDBOX: package installation is disabled "
+                        "by policy ('pip_install_policy=blocked' or "
+                        "family_permissions={'install': False}). Ask the operator "
+                        "to change the policy or install the packages manually."
                     ),
                     "output": "",
                     "stderr": "pip_install_blocked_by_policy",
                 }
 
-            decision, pip_reason = _prompt_pip_install(
-                list(requested_packages), script_label
-            )
+            if install_family == "allow":
+                decision, pip_reason = "allow", "package-install family allowed"
+            else:
+                decision, pip_reason = _prompt_pip_install(
+                    list(requested_packages), script_label
+                )
             if decision != "allow":
                 return {
                     "success": False,
@@ -2994,10 +3098,10 @@ def _resolve_workspace_path(file_name: str, tool_ctx: Optional[Any] = None) -> O
 
         # 2. Resilient check under subdirectories
         sub_candidates = [
-            base / ".lollms_code" / "scripts" / clean,
-            base / ".lollms_code" / clean,
+            base / ".lollms/lollms_code" / "scripts" / clean,
+            base / ".lollms/lollms_code" / clean,
             base / "scripts" / clean,
-            base / ".lollms_code" / "scripts" / Path(clean).name,
+            base / ".lollms/lollms_code" / "scripts" / Path(clean).name,
             base / "workspace_data" / clean,
             base / "data_workspace" / clean,
         ]

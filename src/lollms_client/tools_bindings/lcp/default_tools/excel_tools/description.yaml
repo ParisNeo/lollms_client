@@ -21,7 +21,7 @@ tools:
         mandatory: false
         default: ""
   - name: tool_edit_excel
-    description: Edits an existing Excel workbook in place via a sandboxed openpyxl recipe. Opened workbook pre-bound as wb/ws (.xlsm with keep_vba=True). FORMULAS ONLY for computed cells. Transactional save: pre-edit bytes restored on validation failure.
+    description: "Edits an existing Excel workbook in place via a sandboxed openpyxl recipe. Opened workbook pre-bound as wb/ws (.xlsm with keep_vba=True). FORMULAS ONLY for computed cells. Transactional save: pre-edit bytes restored on validation failure."
     parameters:
       - name: file
         type: str

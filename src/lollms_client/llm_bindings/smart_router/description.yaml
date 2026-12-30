@@ -7,7 +7,7 @@ description: >
   A meta-binding that routes generation requests to child LLM bindings based on 
   subject matter (TF-IDF), complexity heuristics, cost weights, and latency.
   It enables cost-effective and highly capable multi-model ecosystems.
-input_parameters:
+global_input_parameters:
   - name: routing_strategy
     type: str
     description: "The routing strategy to use."

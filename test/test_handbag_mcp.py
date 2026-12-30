@@ -47,13 +47,16 @@ security:
 timeout_seconds: 45
 """
 
+# NOTE: the Authorization header now uses a ${secret:<key>} placeholder —
+# literal credentials inside a handbag are refused by the parser (see
+# ``test_parse_mcp_manifest_rejects_literal_auth_header`` below).
 HTTP_MANIFEST = """\
 title: Remote
 description: Remote HTTP server
 transport: http
 url: http://localhost:8080/mcp
 headers:
-  Authorization: "Bearer token-value"
+  Authorization: "Bearer ${secret:mcp:remote:token}"
 security:
   approval_required: true
 """
@@ -122,9 +125,25 @@ def test_loads_http_manifest_fields(tmp_path):
     assert spec.server_id == "remote"
     assert spec.transport == "http"
     assert spec.url == "http://localhost:8080/mcp"
-    assert spec.headers == {"Authorization": "Bearer token-value"}
+    # The Authorization header carries a placeholder reference — never a value.
+    assert spec.headers == {"Authorization": "Bearer ${secret:mcp:remote:token}"}
+    assert "mcp:remote:token" in spec.secret_refs
     assert spec.security["approval_required"] is True
     assert spec.is_network and not spec.is_stdio
+
+
+def test_parse_mcp_manifest_rejects_literal_auth_header(tmp_path):
+    """A literal credential in an auth header is refused (secret hygiene)."""
+    p = tmp_path / "literal.yaml"
+    p.write_text(
+        "transport: http\n"
+        "url: http://localhost:8080/mcp\n"
+        "headers:\n"
+        "  Authorization: 'Bearer supersecrettoken'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MCPConfigError):
+        parse_mcp_manifest(p)
 
 
 def test_manifests_sorted_by_server_id(tmp_path):

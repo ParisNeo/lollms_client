@@ -363,7 +363,7 @@ SANDBOX_DIR_NAMES = {".sandbox_cache", ".sandbox_tmp", ".sandbox"}
 _IGNORED_ARTEFACT_DIRS = {
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     "build", "dist", "site-packages", ".venv", "venv", "env", ".env",
-    ".git", ".idea", ".vscode", "node_modules", ".lollms", ".lollms_code",
+    ".git", ".idea", ".vscode", "node_modules", ".lollms", ".lollms/lollms_code",
     ".lollms_metadata", ".versions", "versions", "artefacts_metadata",
     ".hidden_folder",
     ".cache", ".tox", ".hg", ".svn", ".next", ".nuxt",

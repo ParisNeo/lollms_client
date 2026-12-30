@@ -32,7 +32,10 @@ class Env:
     """
 
     #: Supported modalities following the handle/registry/switch triple pattern.
-    _MODALITIES = ("llm", "tti", "ttv", "tts", "ttm")
+    #: ``secrets`` is included so ``env.secrets`` / ``env.secrets_switch`` come
+    #: for free — a secret backend reaches every tool through the same slot the
+    #: other modalities use (no special-casing required in tool code).
+    _MODALITIES = ("llm", "tti", "ttv", "tts", "ttm", "secrets")
 
     def __init__(self, client: Any = None, discussion: Any = None,
                  tool_context: Any = None, custom: Optional[Dict[str, Any]] = None):
@@ -96,6 +99,9 @@ class Env:
     def ttm_switch(self, profile: str) -> bool:
         return self._switch(profile, ("switch_ttm",))
 
+    def secrets_switch(self, profile: str) -> bool:
+        return self._switch(profile, ("switch_secrets",))
+
     # ------------------------------------------------------------------
     # Host-facing accessors (context entries carried by env)
     # ------------------------------------------------------------------
@@ -112,6 +118,26 @@ class Env:
         """Return the host tool context, or None."""
         return self.tool_context
 
+    def get_security_context(self) -> Optional[Dict[str, Any]]:
+        """Return an opaque, read-only view of the active tenant context.
+
+        Contains NO secret material — only the verified identity tag (`tenant_id`,
+        `verified_by`, `expires_at`, `scopes`). Tools may use the tenant id for
+        authorization decisions; the actual credential must come from
+        ``env.secrets.resolve_for_mcp(...)`` inside the transport layer.
+        """
+        client = self.client
+        if client is None:
+            return None
+        getter = getattr(client, "get_tenant_context", None)
+        if callable(getter):
+            try:
+                ctx = getter()
+                return ctx.to_opaque() if ctx is not None and hasattr(ctx, "to_opaque") else None
+            except Exception:
+                return None
+        return None
+
     def set_custom(self, key: str, value: Any) -> None:
         """Attach an arbitrary host-app payload entry readable by tools."""
         self.custom[key] = value
@@ -122,12 +148,21 @@ class Env:
 
 
 def build_env(client: Any = None, discussion: Any = None,
-              tool_context: Any = None, custom: Optional[Dict[str, Any]] = None) -> Env:
+              tool_context: Any = None, custom: Optional[Dict[str, Any]] = None,
+              security_profile: Optional[str] = None) -> Env:
     """
     Construct the unified tool runtime context. Guaranteed to return an Env
     instance (never None, never raises) even when no client is available.
+
+    ``security_profile`` (the *name* of the personality's active security
+    profile, never a secret value) is stored in the ``custom`` slot so the MCP
+    binding can pick it up during transport auth resolution without requiring
+    a second argument on ``execute_tool``.
     """
-    return Env(client=client, discussion=discussion, tool_context=tool_context, custom=custom)
+    custom_map: Dict[str, Any] = dict(custom) if custom else {}
+    if security_profile:
+        custom_map.setdefault("security_profile", security_profile)
+    return Env(client=client, discussion=discussion, tool_context=tool_context, custom=custom_map)
 
 
 class LollmsToolBinding(LollmsBaseBinding):
@@ -309,10 +344,13 @@ class LollmsToolBinding(LollmsBaseBinding):
                         clean_params = {k: v for k, v in kwargs.items() if k not in ("discussion_instance", "lollms_client_instance", "tool_context", "env")}
 
                         # Build the unified runtime context once per call; always present.
+                        # `security_profile` is threaded from the host's ToolContext
+                        # (populated by the personality) — it is a NAME, never a secret.
                         env_obj = build_env(
                             client=kwargs.get("lollms_client_instance"),
                             discussion=disc_inst,
-                            tool_context=host_tool_context
+                            tool_context=host_tool_context,
+                            security_profile=getattr(host_tool_context, "security_profile", None),
                         )
                         result = self.execute_tool(
                             tool_name,
@@ -381,6 +419,111 @@ class LollmsToolBinding(LollmsBaseBinding):
 # ---------------------------------------------------------------------------
 # Internal helper
 # ---------------------------------------------------------------------------
+
+class LollmsCompositeToolBinding(LollmsToolBinding):
+    """Fans tool discovery and execution across several child bindings.
+
+    Composed when a personality manages more than one tool surface (for example
+    an LCP toolset plus an MCP binding for the handbag's ``mcp/`` servers). The
+    composite is transparent: :meth:`discover_tools` merges every child's
+    discovered tools, and :meth:`execute_tool` routes each call to the child
+    whose tool-name set matches.
+
+    Discovery failures in one child never abort the others — the composite is
+    fail-soft by design, exactly like the LCP loader.
+    """
+
+    def __init__(self, bindings: Optional[List[Any]] = None, **kwargs: Any):
+        super().__init__(binding_name="composite", **kwargs)
+        #: Children to delegate to. Order matters: the first child that
+        #: declares a given tool name wins.
+        self._bindings: List[Any] = [b for b in (bindings or []) if b is not None]
+
+    def add_binding(self, binding: Any) -> None:
+        """Append a child binding (no-op for ``None``)."""
+        if binding is not None and binding not in self._bindings:
+            self._bindings.append(binding)
+            try:
+                self.invalidate_chat_specs_cache()
+            except Exception:
+                pass
+
+    def children(self) -> List[Any]:
+        """Return the list of child bindings (ordered)."""
+        return list(self._bindings)
+
+    def discover_tools(self, specific_tool_names: Optional[List[str]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        seen: set = set()
+        for child in self._bindings:
+            try:
+                tools = child.discover_tools(**kwargs) or []
+            except Exception as exc:
+                ASCIIColors.warning(
+                    f"[composite] child '{getattr(child, 'binding_name', '?')}' "
+                    f"discover_tools failed: {exc}"
+                )
+                continue
+            for tool in tools:
+                name = (tool or {}).get("name")
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                merged.append(tool)
+        if specific_tool_names:
+            return [t for t in merged if t.get("name") in specific_tool_names]
+        return merged
+
+    def list_tools(self, **kwargs: Any) -> List[Dict[str, Any]]:
+        return self.discover_tools(**kwargs)
+
+    def execute_tool(self, tool_name: str, params: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        for child in self._bindings:
+            try:
+                known = {t.get("name") for t in (child.discover_tools() or [])}
+            except Exception:
+                known = set()
+            if tool_name in known:
+                return child.execute_tool(tool_name, params, **kwargs)
+        return {"success": False, "error": f"Unknown composite tool: '{tool_name}'."}
+
+    def drop_auth_scope(self, scope_prefix: str) -> int:
+        """Propagate a credential invalidation to every child that supports it."""
+        touched = 0
+        for child in self._bindings:
+            fn = getattr(child, "drop_auth_scope", None)
+            if callable(fn):
+                try:
+                    touched += int(fn(scope_prefix) or 0)
+                except Exception:
+                    pass
+        return touched
+
+    def set_ambient_identity(self, **kwargs: Any) -> None:
+        """Forward the discovery-time identity to every child that supports it.
+
+        The personality calls this when it attaches a binding or changes
+        security profile; MCPBinding uses the ambient identity during tool
+        discovery, which runs before any per-call ``env`` exists.
+        """
+        for child in self._bindings:
+            fn = getattr(child, "set_ambient_identity", None)
+            if callable(fn):
+                try:
+                    fn(**kwargs)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        """Close every child binding that exposes a ``close()`` method."""
+        for child in self._bindings:
+            fn = getattr(child, "close", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
 
 def _json_schema_to_param_list(schema: Dict[str, Any]) -> List[Dict[str, Any]]:
     """

@@ -209,3 +209,39 @@ class TestDiscussionWideGrantOverride:
         )
         perm = _resolve(DELETE_SOURCE)
         assert perm.action == "ask", perm
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Rule 5: the "install" family governs package installation.
+# ─────────────────────────────────────────────────────────────────────────────
+INSTALL_SOURCE = (
+    'import subprocess\nsubprocess.run(["pip", "install", "numpy"])\n'
+)
+
+
+class TestInstallFamily:
+    def test_install_detected(self):
+        assert tools._detect_install_ops(INSTALL_SOURCE) == [
+            "subprocess.run(pip install)"
+        ]
+        assert "install" in tools._categories_for(INSTALL_SOURCE)
+
+    def test_install_detected_for_shell_string(self):
+        src = 'import os\nos.system("pip install numpy")\n'
+        assert tools._detect_install_ops(src) == ["os.system(pip install)"]
+
+    def test_install_deny_hard_blocks(self):
+        _set_policy("safe", defaults={"install": "deny", "process": "deny"})
+        assert _resolve(INSTALL_SOURCE).action == "deny"
+
+    def test_install_allow_runs_silently_with_present_families(self):
+        _set_policy("safe", defaults={"install": "allow", "process": "allow"})
+        assert _resolve(INSTALL_SOURCE).action == "run"
+
+    def test_install_allow_only_prompts_for_undeclared_process(self):
+        _set_policy("safe", defaults={"install": "allow"})
+        assert _resolve(INSTALL_SOURCE).action == "ask"
+
+    def test_full_access_ignores_install_deny(self):
+        _set_policy("full_access", defaults={"install": "deny"})
+        assert _resolve(INSTALL_SOURCE).action == "run"

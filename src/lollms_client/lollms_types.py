@@ -264,6 +264,54 @@ class MSG_TYPE(Enum):
     MSG_TYPE_CONTEXT_COMPRESSION_FAILED      = 67 # a compression stage failed
     MSG_TYPE_CONTEXT_COMPRESSION_INVALIDATED = 68 # a prior compression was invalidated by branching
 
+    # ── Pre-first-token WARM-UP events ────────────────────────────────────────
+    # Emitted by ChatMixin.chat() while the turn is being PREPARED — i.e. before
+    # the LLM binding starts streaming its first token. A slow server / model
+    # load can leave the host application waiting several seconds to minutes
+    # with no visible activity; these events narrate what is being done so a
+    # progress bar can show real stage labels instead of a static spinner.
+    #
+    # Renderer contract
+    # -----------------
+    # - FULL_CALLBACK_MODE : one MSG_TYPE_WARMUP event per stage, text=human
+    #   readable label, meta={"stage", "round_id", "status", "progress", ...}.
+    # - MIXED_MODE         : the structured event AND a processed chunk line
+    #   (MSG_TYPE_CHUNK with meta["was_processed"]=True, meta["event_type"]=
+    #   "warmup") in the text stream.
+    # - PROCESSING_TAG_MODE: only the processed chunk line (no structured
+    #   event) — keeps the single-channel contract.
+    # - SILENT_MODE        : nothing.
+    #
+    # STATUS values
+    # -------------
+    #   "start"    — a preparation stage began (meta["stage"] identifies it)
+    #   "done"     — a preparation stage completed
+    #   "waiting"  — all client-side prep is done; waiting on the model
+    #   "ready"    — first token received (emitted once per round)
+    #
+    # STAGE values (extensible; unknown stages must be tolerated by renderers)
+    #   "memory" | "rag" | "web_search" | "context" | "tools" | "prompt"
+    #   | "compression" | "model" | "first_token"
+    #
+    # meta dict shape
+    # ---------------
+    #   {
+    #     "stage":       str,      # one of the STAGE values above
+    #     "status":      str,      # "start" | "done" | "waiting" | "ready"
+    #     "detail":      str,      # optional human-readable sub-detail
+    #     "round_id":    int|None, # agentic round this warm-up belongs to
+    #     "progress":    float|None, # optional 0.0–1.0 for renderers that draw a bar
+    #     "elapsed_s":   float,    # seconds since the turn started preparing
+    #     "was_processed": True,   # mirrors the chunk flag for tag-mode renderers
+    #     "event_type":  "warmup", # present on the processed-chunk mirror only
+    #   }
+    #
+    # These events are callback-only telemetry: they never enter
+    # ai_msg.content (beyond the optional processed-chunk mirror, stripped by
+    # format_user_view) or virtual_history.
+
+    MSG_TYPE_WARMUP                = 69 # pre-first-token preparation stage narration
+
     # Convenience namespace so callers may write MSG_TYPE.CONTEXT_COMPRESSION.START.
     # NOTE: assigned after the class body (see below) — placeholder here keeps
     # enum values contiguous and documented in one place.
@@ -284,6 +332,20 @@ class _ContextCompressionEvents:
 
 
 MSG_TYPE.CONTEXT_COMPRESSION = _ContextCompressionEvents
+
+# Well-known warm-up stages (MSG_TYPE_WARMUP events). Renderers may map these
+# to localized labels; unknown stages must be shown verbatim.
+WARMUP_STAGES = {
+    "memory": "Loading memory context…",
+    "rag": "Searching your documents…",
+    "web_search": "Searching the web…",
+    "context": "Gathering conversation context…",
+    "tools": "Preparing tools…",
+    "prompt": "Building the prompt…",
+    "compression": "Compressing conversation history…",
+    "model": "Waiting for the model to respond…",
+    "first_token": "First token received",
+}
 
 
 class EventMode(Enum):
@@ -372,6 +434,11 @@ class ToolContext:
         callback: Optional[Callable] = None,
         event_mode: EventMode = EventMode.PROCESSING_TAG_MODE,
         workspace_path: Optional[Path] = None,
+        security_profile: Optional[str] = None,
+        secret_binding: Any = None,
+        auth_epoch: int = 0,
+        tenant_context: Any = None,
+        denied_tool_names: Optional[set] = None,
     ):
         self.client = client
         self.discussion = discussion
@@ -379,6 +446,18 @@ class ToolContext:
         self.callback = callback
         self.event_mode = event_mode
         self.workspace_path = workspace_path
+        # ── Security identity ───────────────────────────────────────────
+        # The profile NAME and the secret binding are the only two security
+        # facts a tool needs. The actual credential lives in the secret
+        # subsystem; this context never carries a value.
+        self.security_profile = security_profile
+        self.secret_binding = secret_binding
+        self.auth_epoch = auth_epoch
+        self.tenant_context = tenant_context
+        #: Optional deny-list of MCP tool names extracted from handbag
+        #: ``spec.security.denied_tools``. The dispatch seam must refuse any
+        #: name in this set before the transport runs.
+        self.denied_tool_names = set(denied_tool_names or ())
 
     def emit_progress(self, text: str, meta: Optional[Dict[str, Any]] = None) -> bool:
         """

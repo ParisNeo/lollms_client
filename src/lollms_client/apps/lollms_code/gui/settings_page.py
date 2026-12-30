@@ -38,6 +38,7 @@ MODALITY_ICONS = {
     "ttv": "videocam",
     "connection": "hub",
     "rag": "auto_stories",
+    "secrets": "key",
 }
 
 
@@ -1199,6 +1200,10 @@ def _instantiate_temporary_binding(env: EnvStore, modality: str, alias: str, bin
             from lollms_client.lollms_rag_binding import LollmsRAGBindingManager
             mgr = LollmsRAGBindingManager()
             return mgr.create_binding(binding_name=binding_name, **b_config)
+        elif modality == "secrets":
+            from lollms_client.secret_bindings import LollmsSecretBindingManager
+            mgr = LollmsSecretBindingManager()
+            return mgr.create_binding(binding_name, **b_config)
     except Exception as e:
         ASCIIColors.warning(f"Could not instantiate temporary binding {binding_name}: {e}")
     return None

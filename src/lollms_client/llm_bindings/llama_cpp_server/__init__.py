@@ -764,13 +764,16 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                 )
 
         # ── Vision capability detection ──────────────────────────────────────
-        self.vision_enabled = False
+        # A vision flag may already be injected by the calling profile
+        # (lollms_core._instantiate_binding_from_profile ORs it in AFTER the
+        # constructor). Never let a failed mmproj probe erase that declaration.
+        self.vision_enabled = bool(getattr(self, "vision_enabled", False))
         if self.model_name:
             model_p = self.models_dir / self.model_name
-            if model_p.exists():
-                self.vision_enabled = self._find_mmproj(model_p) is not None
+            if model_p.exists() and self._find_mmproj(model_p) is not None:
+                self.vision_enabled = True
 
-        # ── Auto-load model if provided at construction time ──────────────────
+        #  Auto-load model if provided at construction time 
         if self.model_name:
             self.load_model(self.model_name)
 
@@ -2140,7 +2143,11 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                     rows.append(["[bold]"+str(arg[-20:])+"[\bold]", ""])
             i+=1
         
-        ASCIIColors.table(*headers, rows=rows, title="llama-server Command", box="square")
+        # Print the returned string explicitly: ``ASCIIColors.table`` may be a
+        # pure renderer (no side-effect print) when the CLI patches it.
+        _cmd_table = ASCIIColors.table(*headers, rows=rows, title="llama-server Command", box="square")
+        if _cmd_table:
+            ASCIIColors.rich_print(_cmd_table)
         return cmd
 
     def _spawn_server_detached(self, model_name: str) -> tuple:
@@ -2324,6 +2331,14 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                         pass
                     self.model_name = model_name
                     self._last_error = None
+                    # Refresh the mmproj probe on the already-running path too
+                    # (OR-ed — never clobber a profile-declared vision flag).
+                    try:
+                        _mp = self.models_dir / model_name
+                        if self._find_mmproj(_mp) is not None:
+                            self.vision_enabled = True
+                    except Exception:
+                        pass
                     return True
 
                 self._ensure_capacity_locked()
@@ -2342,7 +2357,9 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                 self.model_name = model_name
                 self._last_error = None
                 model_p = self.models_dir / model_name
-                self.vision_enabled = self._find_mmproj(model_p) is not None
+                # OR-ed: a profile-declared vision flag survives a missing mmproj.
+                if self._find_mmproj(model_p) is not None:
+                    self.vision_enabled = True
                 ASCIIColors.success(f"Model '{model_name}' loaded on port {port} (vision: {self.vision_enabled}).")
                 return True
         except Exception as e:

@@ -62,7 +62,28 @@ _RESERVED_CHILD_NAMES = frozenset({"param"})
 
 _TOOL_OPEN_RE = re.compile(r"<tool\b([^>]*?)(/?)>", re.IGNORECASE | re.DOTALL)
 _TOOL_CLOSE_RE = re.compile(r"</tool\s*>", re.IGNORECASE)
-_TOOL_NAME_ATTR_RE = re.compile(r"\bname\s*=\s*[\"']([^\"']*)[\"']", re.IGNORECASE)
+# The name attribute is *usually* a bare identifier, but a small model may
+# inline a Python call expression carrying its own quotes:
+#   <tool name="tool_show_workspace_tree(folder='')">
+# A naive ``[\"']([^\"']*)[\"']`` stops at that inner apostrophe and truncates
+# the name to ``tool_show_workspace_tree(folder=``. Match a quoted attribute
+# whose body may hold the OTHER quote kind instead.
+_TOOL_NAME_ATTR_RE = re.compile(
+    r"\bname\s*=\s*"
+    r"(?:"
+    r'"(?P<dq>(?:[^"\\]|\\.)*)"'
+    r"|'(?P<sq>(?:[^'\\]|\\.)*)'"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _extract_name_attr(opener_attrs: str) -> str:
+    """Extract the ``name`` attribute value from a ``<tool …>`` attribute blob."""
+    m = _TOOL_NAME_ATTR_RE.search(opener_attrs or "")
+    if not m:
+        return ""
+    return (m.group("dq") if m.group("dq") is not None else m.group("sq") or "").strip()
 
 # Top-level child opener inside a <tool> body.
 _CHILD_OPEN_RE = re.compile(r"<([A-Za-z_][\w.\-]*)\b([^>]*?)(/?)>", re.DOTALL)
@@ -346,6 +367,49 @@ def _parse_parameters(inner_body: str, param_types: Mapping[str, str]) -> Dict[s
     return parameters
 
 
+_CALL_EXPR_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$", re.DOTALL
+)
+_CALL_KW_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^,]+)",
+    re.DOTALL,
+)
+
+
+def _normalize_call_expression_head(
+    name: str,
+) -> Tuple[str, Dict[str, Any]]:
+    """Recover ``name(kw=val, ...)`` written into the tool ``name`` attribute.
+
+    A small model sometimes inlines a Python call expression into the tag::
+
+        <tool name="tool_show_workspace_tree(folder='')"> ... </tool>
+
+    instead of the canonical ``<tool name="tool_show_workspace_tree">`` form.
+    Left verbatim, that expression is looked up as a tool name, matches
+    nothing, and the model loops forever re-emitting the same dead call.
+
+    Returns ``(clean_name, recovered_params)``. When *name* is not a call
+    expression the name is returned unchanged with an empty mapping.
+    """
+    m = _CALL_EXPR_RE.match(name or "")
+    if not m:
+        return name, {}
+    clean_name = m.group(1)
+    raw_args = (m.group(2) or "").strip()
+    if not raw_args:
+        return clean_name, {}
+
+    params: Dict[str, Any] = {}
+    for kw in _CALL_KW_RE.finditer(raw_args):
+        key = kw.group(1)
+        val = kw.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        params[key] = val
+    return clean_name, params
+
+
 def parse_tool_call(
     opener: str,
     inner_body: str,
@@ -373,9 +437,7 @@ def parse_tool_call(
     opener_match = _TOOL_OPEN_RE.search(opener or "")
     name = ""
     if opener_match:
-        attr_match = _TOOL_NAME_ATTR_RE.search(opener_match.group(1) or "")
-        if attr_match:
-            name = attr_match.group(1).strip()
+        name = _extract_name_attr(opener_match.group(1) or "")
 
     resolved_types = param_types or {}
 
@@ -405,7 +467,17 @@ def parse_tool_call(
     if not name:
         return {"name": "", "parameters": {}} if not body else None
 
-    return {"name": name, "parameters": _parse_parameters(body, resolved_types)}
+    # Recover a Python-call-expression head (``tool_x(folder='')``) written
+    # into the name attribute — see _normalize_call_expression_head.
+    name, head_params = _normalize_call_expression_head(name)
+    body_params = _parse_parameters(body, resolved_types) if body else {}
+    if head_params:
+        # Explicit XML children win over anything recovered from the head.
+        merged = dict(head_params)
+        merged.update(body_params)
+        body_params = merged
+
+    return {"name": name, "parameters": body_params}
 
 
 def parse_tool_call_text(
@@ -439,8 +511,7 @@ def iter_tool_calls(
             return
         raw_tag = text[open_match.start():close_match.end()]
         opener, inner_body = split_tool_tag(raw_tag)
-        attr_match = _TOOL_NAME_ATTR_RE.search(open_match.group(1) or "")
-        tool_name = attr_match.group(1).strip() if attr_match else ""
+        tool_name = _extract_name_attr(open_match.group(1) or "")
         types = (param_types_by_tool or {}).get(tool_name) or {}
         parsed = parse_tool_call(opener, inner_body, types)
         if parsed:

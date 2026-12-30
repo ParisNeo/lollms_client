@@ -7,7 +7,7 @@ description: |
   It uses a prompt and parameters like genre, mood, and tempo to compose music.
   The API is asynchronous, so this binding handles the process of starting and polling for the result.
 
-input_parameters:
+global_input_parameters:
   - name: "api_key"
     type: "str"
     default: ""

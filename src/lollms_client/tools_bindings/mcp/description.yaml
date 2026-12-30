@@ -1,17 +1,42 @@
+
 title: Unified MCP Binding
 author: ParisNeo
 creation_date: 2026-08-01
-last_update_date: 2026-08-01
+last_update_date: 2026-12-26
 description: >
-  This binding connects to MCP-compliant tool servers via standard input/output (stdio) for local subprocesses 
-  or streamable HTTP for remote servers. It aggregates tools from all connected servers, prefixing each tool 
-  name with a server alias. It fully supports authentication via headers, API keys, bearer tokens, and 
-  custom token introspection (OAuth).
-input_parameters:
+  This binding connects to MCP-compliant tool servers via standard input/output (stdio)
+  for local subprocesses or streamable HTTP for remote servers. It aggregates tools from
+  all connected servers, prefixing each tool name with a server alias.
+
+  AUTHENTICATION (preferred path): HTTP servers declare auth via `auth_config.secret_ref`
+  (a pointer into the secret subsystem) or via `auth_config.profile` (a named profile in
+  the secret subsystem's MCP matrix). The credential is resolved at CALL TIME and is
+  injected exclusively into the transport layer (an Authorization header for HTTP, or a
+  subprocess env var for stdio). It never enters a prompt, a log line, or the model's
+  inference context. Sessions are cached per (server_alias, auth_scope) so two callers
+  using different profiles get disjoint transports.
+
+  Legacy literal auth (`auth_config.type=api_key|bearer` with raw `key`/`token`) is still
+  accepted for backward compatibility but triggers a deprecation warning. A literal
+  credential that looks like a real secret is REFUSED unless the caller explicitly sets
+  `allow_inline_secret=True`.
+
+global_input_parameters:
   - name: servers
     type: list
     description: >
       A list of dictionaries representing MCP servers to connect to.
-      For stdio servers, include 'type': 'stdio', 'command': [...], 'cwd' (optional), and 'env' (optional).
-      For http servers, include 'type': 'http', 'url': 'http://...', and 'auth_config' (optional).
+      For stdio servers, include 'type': 'stdio', 'command': [...], 'cwd' (optional),
+      'env' (optional), and 'auth_config' (optional).
+      For http servers, include 'type': 'http', 'url': 'http://...', and 'auth_config'.
+      For both, `allow_inline_secret` (bool, default False) is an audited escape hatch
+      that permits legacy literal credentials.
     mandatory: false
+
+commands:
+  - name: drop_auth_scope
+    description: "Invalidate every cached MCP session whose auth scope starts with a prefix (used when a profile changes)."
+    interactive: false
+  - name: set_ambient_identity
+    description: "Set the discovery-time security profile + secret binding used by tool listing (populated by the personality)."
+    interactive: false

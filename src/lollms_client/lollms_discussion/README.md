@@ -1287,6 +1287,46 @@ When `EventMode.FULL_CALLBACK_MODE` (or `MIXED_MODE`, which emits them alongside
 
 These events are **callback-only**: they are never written into `ai_msg.content` or `virtual_history`, and they are suppressed entirely in `EventMode.SILENT_MODE`. Exactly one `MSG_TYPE_ROUND_END` fires per `MSG_TYPE_ROUND_START` under all exit paths — including cancellation, loop guards, and natural exhaustion of the round budget.
 
+#### Warm-up Narration Events (Pre-First-Token)
+
+A slow model load or a long prompt prefill leaves the app waiting after the user hits send, with nothing but a spinner. `chat()` narrates that window with **`MSG_TYPE_WARMUP`** events, one per preparation stage, so a progress bar can show what is actually being done.
+
+*   **`MSG_TYPE_WARMUP`**: Fired for each preparation stage of the turn.
+    *   Meta: `{"stage": str, "status": str, "detail": str, "round_id": int|None, "progress": float|None, "elapsed_s": float, "was_processed": True}`
+    *   `status` is one of: `"start"` (stage began), `"done"` (stage completed), `"ready"` (first token received, emitted on the `first_token` stage).
+
+**Stages, in the order they occur:**
+
+| Stage | What is happening |
+| :--- | :--- |
+| `memory` | memory hydration, decay and budget enforcement |
+| `rag` | document retrieval pre-hydration |
+| `web_search` | web search pre-hydration |
+| `context` | artifact / data-zone / memory context gathering |
+| `tools` | tool resolution and toolset mounting |
+| `prompt` | system-prompt assembly |
+| `compression` | pre-generation history fold (the slow step right before the call) |
+| `model` | all client prep done — waiting on the model (load / prefill) |
+| `first_token` | first token received (`detail` carries the measured time-to-first-token) |
+
+**Mode routing (handled by the single `_emit_warmup` gateway):**
+
+| EventMode | What the renderer receives |
+| :--- | :--- |
+| `FULL_CALLBACK_MODE` | a `MSG_TYPE_WARMUP` event (`text` = human label, `meta` = stage dict) |
+| `MIXED_MODE` | the `MSG_TYPE_WARMUP` event **and** a processed `MSG_TYPE_CHUNK` (`was_processed=True`, `event_type="warmup"`) |
+| `PROCESSING_TAG_MODE` | only the processed `MSG_TYPE_CHUNK` (`was_processed=True`, `event_type="warmup"`) |
+| `SILENT_MODE` | nothing |
+
+**Guarantees:**
+
+*   Each stage emits `"start"` then `"done"`. The `model` stage is closed either by `first_token` (`"ready"`) when a token arrives, or by `"done"` when the generation ends without producing text (empty answer / error) — a progress UI never stays stuck.
+*   Warm-up telemetry never enters `ai_msg.content` (the optional chunk mirror is stripped by `format_user_view`) nor `virtual_history`, and it is suppressed entirely in `EventMode.SILENT_MODE`.
+*   `stage` values are extensible: renderers must tolerate unknown stages (show the `text` label verbatim).
+*   `detail` is a human-readable suffix (counts, round number, duration), not a stable identifier.
+
+Full renderer contract: [`docs/STREAMING_MODES.md`](../../../docs/STREAMING_MODES.md) §2.1.1.
+
 ### 📡 Tool Progress Streaming & Cancellation via `ToolContext`
 
 Long-running tools (Python execution, shell commands, data processing) can stream intermediate output directly to the host application's callback during execution, and can be cooperatively cancelled mid-run. This is powered by the `ToolContext` object (defined in `lollms_client.lollms_types`), which the `ChatMixin` constructs once per `chat()` turn and injects into any tool whose signature declares `tool_context`.

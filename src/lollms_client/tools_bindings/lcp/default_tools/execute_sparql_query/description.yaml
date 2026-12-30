@@ -3,7 +3,7 @@ title: SPARQL Query & Update Runner
 author: ParisNeo & Lollms
 version: 1.1.0
 description: Parses local Turtle (.ttl)/OWL RDF graphs, executes fully compliant SPARQL 1.1 read queries, and applies SPARQL 1.1 Update operations (INSERT/DELETE DATA, INSERT/DELETE WHERE) with automatic persistence to disk.
-input_parameters:
+global_input_parameters:
   - name: file_name
     type: str
     description: Filename of the .ttl or .owl file in the workspace. Auto-discovered or auto-created for updates.

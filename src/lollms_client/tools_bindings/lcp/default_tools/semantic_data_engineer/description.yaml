@@ -3,7 +3,7 @@ title: Semantic Data Engineer & Query Tool
 author: ParisNeo & Lollms
 version: 1.1.0
 description: A complete suite of pre-compiled data engineering, filtering, schema querying, mathematical aggregation, plotting, and ontological ABox graph compilation macros. Requires zero code execution.
-input_parameters:
+global_input_parameters:
   - name: file_name
     type: str
     description: Filename of the target CSV, Excel, or SQLite file.

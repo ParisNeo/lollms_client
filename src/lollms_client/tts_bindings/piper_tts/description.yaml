@@ -11,7 +11,7 @@ description: |
   Piper uses a set of pre-trained voice models that need to be downloaded locally.
   The `list_voices` method returns a list of available voice keys.
 
-input_parameters:
+global_input_parameters:
   - name: "piper_executable_path"
     type: "str"
     default: "piper"

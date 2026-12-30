@@ -1,6 +1,6 @@
 # Universal Model Profiles — The Two-Tier Architecture
 
-> **Authoritative guide** for creating, configuring, persisting, and switching model profiles across **all nine modalities** of `LollmsClient`: LLM (text generation), TTI (text-to-image), TTS (text-to-speech), STT (speech-to-text), TTV (text-to-video), TTM (text-to-music), Connection, RAG, and Tools.
+> **Authoritative guide** for creating, configuring, persisting, and switching model profiles across **all ten modalities** of `LollmsClient`: LLM (text generation), TTI (text-to-image), TTS (text-to-speech), STT (speech-to-text), TTV (text-to-video), TTM (text-to-music), Connection, RAG, Tools, and Secrets.
 >
 > **Applies to**: `lollms_client` (core profiles machinery in `src/lollms_client/lollms_core.py`).
 
@@ -33,7 +33,7 @@
 
 ## 1. Overview — Why Two Tiers?
 
-`LollmsClient` manages **nine generation/perception modalities** through a single, uniform profile system. Before the two-tier design, each modality required a binding *name* plus a *config* dict passed directly to the constructor — one model per modality, no way to declare several, no lazy loading.
+`LollmsClient` manages **ten modalities** (generation, perception, connectivity, tools and secrets) through a single, uniform profile system. Before the two-tier design, each modality required a binding *name* plus a *config* dict passed directly to the constructor — one model per modality, no way to declare several, no lazy loading.
 
 The **Universal Two-Tier Profile Architecture** solves this with two declarative layers:
 
@@ -62,12 +62,12 @@ The **Universal Two-Tier Profile Architecture** solves this with two declarative
 
 **Key properties:**
 
-- **Universal** — the *identical* dataclasses, kwargs, registries, and switch API work for all 8 modalities.
+- **Universal** — the *identical* dataclasses, kwargs, registries, and switch API work for all 10 modalities (including `secrets`).
 - **Declarative** — profiles are plain configuration; no engines start at declaration time.
 - **Lazy** — only the model profile marked `is_default=True` is instantiated at startup. Every other model is instantiated **on first switch**, preserving RAM and VRAM.
 - **Backward compatible** — legacy `llm_binding_name` / `llm_binding_config` (and `extra_llms`) are auto-registered as `"master"` profiles.
 
-### The Nine Modalities
+### The Ten Modalities
 
 | Modality | Direction | Client attribute | Helper methods |
 |---|---|---|---|
@@ -80,6 +80,7 @@ The **Universal Two-Tier Profile Architecture** solves this with two declarative
 | `connection` | outbound messaging | `client.connection` | `send_connection_message` (auto-switches by `channel_alias`) |
 | `rag` | retrieval / knowledge graph | `client.rag` | `query_rag`, `add_document_to_rag`, `add_text_to_rag`, `query_sparql` (auto-switch by `store_alias`) |
 | `tools` | tool provisioning | `client.tools` | `list_tools`, `call_tool`, `switch_tools` |
+| `secrets` | secret / credential provisioning | `client.secrets` | `mount_secrets`, `ensure_secrets`, `resolve_for_mcp` (via `client.secrets`) |
 
 ### Common Misconceptions (Verified Facts)
 
@@ -90,7 +91,13 @@ The **Universal Two-Tier Profile Architecture** solves this with two declarative
 | "`lollms_bindings_utils.py` contains profile machinery" | ❌ It is a pure binding-discovery utility (`list_bindings`, `get_binding_desc`) |
 | "You switch LLMs with `switch_llm`" | ❌ The method is `switch_model` (LLM); other modalities use `switch_tti`, `switch_tts`, … |
 | "Bindings validate profiles via `_verify_profile_support`" | ❌ Bindings never see profiles — they receive merged plain constructor kwargs at instantiation time |
-| "Profiles exist only for LLM/TTI/TTS/TTM" | ❌ All 8 modalities (incl. Connection & RAG) share the same two-tier system |
+| "Profiles exist only for LLM/TTI/TTS/TTM" | ❌ All 10 modalities (incl. Connection, RAG & Secrets) share the same two-tier system |
+
+> **Secrets profile note** — a `secrets` *model profile* is a **named secret profile**: its
+> `model_name` is the `SecretProfile` name registered on the secret binding (the secrets
+> family enumerates its own profiles as "models" via `LollmsSecretBinding.list_models()`).
+> `secrets` is lazy by default — the vault stays locked until `ensure_secrets()` /
+> `mount_secrets()` is called. See `docs/SECRETS_AND_SECURED_MCP.md` §3.1.
 
 ---
 
@@ -257,7 +264,7 @@ deprecated in favour of the profile-driven flag.
 
 ## 3. Creating Profiles — Constructor Kwargs & Formats
 
-### 3.1 The Eighteen Profile Kwargs
+### 3.1 The Twenty Profile Kwargs
 
 The constructor accepts one binding-profiles kwarg and one model-profiles kwarg **per modality**:
 
@@ -272,6 +279,13 @@ The constructor accepts one binding-profiles kwarg and one model-profiles kwarg 
 | Connection | `connection_binding_profiles` | `connection_model_profiles` |
 | RAG | `rag_binding_profiles` | `rag_model_profiles` |
 | Tools | `tools_binding_profiles` | `tools_model_profiles` |
+| Secrets | `secret_binding_profiles` | `secret_model_profiles` |
+
+> **Naming exception** — `secrets` is the only modality whose constructor kwargs use the **singular**
+> `secret_` prefix (`secret_binding_profiles`, `secret_model_profiles`, `secret_binding_name`,
+> `secret_binding_config`) while the config-map modality key stays plural (`SECRETS_BINDINGS_*` /
+> `SECRETS_PROFILES_*`). The config API (`build_client_config`, `get_client_from_env`, the GUI
+> validator) performs the mapping automatically.
 
 Each kwarg accepts:
 
@@ -384,12 +398,13 @@ After construction, the client holds **two registries per modality** — declara
 | tools | `tools_binding_profiles_registry` | `tools_model_profiles_registry` | `toolss` | `_active_tools_alias` |
 | connection | `connection_binding_profiles_registry` | `connection_model_profiles_registry` | `connections` | `_active_connection_alias` |
 | rag | `rag_binding_profiles_registry` | `rag_model_profiles_registry` | `rags` | `_active_rag_alias` |
+| secrets | `secrets_binding_profiles_registry` | `secrets_model_profiles_registry` | `secretss` | `_active_secret_alias` |
 
 Three kinds of state, cleanly separated:
 
 - **`*_binding_profiles_registry`** — `Dict[str, LollmsBindingProfile]`. Pure configuration; never instantiated on its own.
 - **`*_model_profiles_registry`** — `Dict[str, LollmsModelProfile]`. Pure configuration.
-- **`{llms, ttis, tts_bindings, stts, ttvs, ttms, connections, rags}`** — **instance caches**: alias → live binding object. Populated lazily by `_switch_modality` / `find_available_vlm`.
+- **`{llms, ttis, tts_bindings, stts, ttvs, ttms, connections, rags, secretss}`** — **instance caches**: alias → live binding object. Populated lazily by `_switch_modality` / `find_available_vlm`.
 
 The active binding of each modality is additionally surfaced on the convenience attributes `client.llm`, `client.tti`, `client.tts`, `client.stt`, `client.ttv`, `client.ttm`, `client.connection`, `client.rag`.
 
@@ -525,9 +540,9 @@ Each binding's constructor signature defines its accepted `binding_config` keys 
 
 ## 7. Default Resolution & the Single-Default Invariant
 
-**Per-modality granularity:** the invariant is scoped **per modality** — exactly one default **model profile** and at most one default **binding profile** exist *within each* of the nine modalities (`llm`, `tti`, `tts`, `stt`, `ttv`, `ttm`, `connection`, `rag`, `tools`). Having one default per modality simultaneously (e.g. a default `llm` profile *and* a default `tti` profile) is **not** a violation — each modality owns its own single-default slot.
+**Per-modality granularity:** the invariant is scoped **per modality** — exactly one default **model profile** and at most one default **binding profile** exist *within each* of the ten modalities (`llm`, `tti`, `tts`, `stt`, `ttv`, `ttm`, `connection`, `rag`, `tools`, `secrets`). Having one default per modality simultaneously (e.g. a default `llm` profile *and* a default `tti` profile) is **not** a violation — each modality owns its own single-default slot.
 
-**Per-modality granularity:** the invariant is scoped **per modality** — exactly one default **model profile** and at most one default **binding profile** exist *within each* of the nine modalities (`llm`, `tti`, `tts`, `stt`, `ttv`, `ttm`, `connection`, `rag`, `tools`). Having one default per modality simultaneously (e.g. a default `llm` profile *and* a default `tti` profile) is **not** a violation — each modality owns its own single-default slot.
+**Per-modality granularity:** the invariant is scoped **per modality** — exactly one default **model profile** and at most one default **binding profile** exist *within each* of the ten modalities (`llm`, `tti`, `tts`, `stt`, `ttv`, `ttm`, `connection`, `rag`, `tools`, `secrets`). Having one default per modality simultaneously (e.g. a default `llm` profile *and* a default `tti` profile) is **not** a violation — each modality owns its own single-default slot.
 
 At startup, `_eagerly_instantiate_default` runs for every modality and enforces **exactly one default**:
 
@@ -1111,6 +1126,59 @@ tools = client.tools.list_tools()
 
 This enables lazy loading of toolsets and consistent switching APIs across all modalities.
 
+### 8.10 Secrets Modality
+
+The `secrets` modality is a first-class profile modality: a **binding profile** selects the
+secret backend (`vault_file`, `env_file`, `os_keyring`) and a **model profile** names a
+`SecretProfile` (the secret subsystem enumerates its profiles as its "models").
+
+| Field | Interpretation for Secrets |
+|---|---|
+| `binding_name` | `"vault_file"`, `"env_file"`, `"os_keyring"` |
+| `binding_config` | Backend parameters (`vault_path`, `env_file`, `service_name`, KDF tuning…) |
+| `model_name` | **Secret profile name** (e.g., `"prod-mcp"`) |
+| `is_default` | Secret profile mounted/selected by default |
+
+Example (programmatic):
+
+```python
+client = LollmsClient(
+    lazy_modalities=["secrets"],          # never eagerly unlock a vault
+    secret_binding_profiles={
+        "vault": {
+            "binding_name": "vault_file",
+            "binding_config": {"vault_path": "~/.lollms/secrets/vault.bin"},
+        },
+    },
+    secret_model_profiles={
+        "prod-mcp": {
+            "binding_profile_name": "vault",
+            "model_name": "prod-mcp",
+            "is_default": True,
+        },
+    },
+)
+client.ensure_secrets("prod-mcp")         # mounts on demand (vault asks for passphrase)
+injection = client.secrets.resolve_for_mcp("prod-mcp", "filesystem", tenant=tenant)
+```
+
+Config-map form (wizard / GUI / YAML):
+
+```ini
+SECRETS_BINDINGS_VAULT_BINDING_NAME=vault_file
+SECRETS_BINDINGS_VAULT_VAULT_PATH=~/.lollms/secrets/vault.bin
+SECRETS_PROFILES_PROD_MCP_BINDING_ALIAS=vault
+SECRETS_PROFILES_PROD_MCP_MODEL_NAME=prod-mcp
+SECRETS_PROFILES_PROD_MCP_IS_DEFAULT=true
+```
+
+Remember the **singular constructor prefix**: the modality key is `SECRETS_*` while the
+client kwargs are `secret_binding_profiles` / `secret_model_profiles` /
+`secret_binding_name` / `secret_binding_config`. `build_client_config(cfg, secrets=True)`
+handles that translation, and `secrets` defaults to disabled (like every non-`llm`
+modality). See `docs/SECRETS_AND_SECURED_MCP.md` §3.1 for the full contract.
+
+
 ---
 
 ## 9. Persistence Formats
@@ -1649,7 +1717,7 @@ YAML: phantom `master` profiles without a `model_name` are purged; the chosen de
 
 ### 10.1 lollms-code CLI (`apps/lollms_code/cli.py`)
 
-- `CodeAgentConfig` extracts profiles for **all 8 modalities** from env/yaml sources; preferences-only `config.json` explicitly ignores profile keys.
+- `CodeAgentConfig` extracts profiles for **all configured modalities** (including `secrets`) from env/yaml sources; preferences-only `config.json` explicitly ignores profile keys.
 - `create_client(config)` passes `llm_binding_profiles` + `llm_model_profiles` when both exist; otherwise it falls back to legacy `llm_binding_name` + `llm_binding_config`.
 - TTI/TTS/STT (and other secondary modalities) are mounted via the legacy `{modality}_binding_name` + `{modality}_binding_config` path resolved from config/env.
 - The `--profile` CLI flag marks the chosen LLM profile `is_default` at startup.

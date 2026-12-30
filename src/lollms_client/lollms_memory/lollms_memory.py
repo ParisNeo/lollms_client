@@ -1867,7 +1867,7 @@ class ProjectMemory:
             return
 
         try:
-            state_dir = self.workspace_path / ".lollms_code"
+            state_dir = self.workspace_path / ".lollms/lollms_code"
             state_dir.mkdir(parents=True, exist_ok=True)
             self._db_path = state_dir / self.DEFAULT_DB_NAME
             self._manager = LollmsMemoryManager(
@@ -1949,15 +1949,47 @@ class ProjectMemory:
         lines.append("=== END EPISODIC MEMORY ===")
         return "\n".join(lines)
 
+    def list_all(self, *, limit: int = 0) -> List[Dict[str, Any]]:
+        """Return every live episodic memory for this project (most important first).
+
+        Soft-deleted records (importance ~0 / archived) are hidden.
+        ``limit=0`` means no limit. Returns [] on failure.
+        """
+        if not self._manager:
+            return []
+        try:
+            res = self._manager.list_all(page=1, page_size=limit, order_by="importance_desc")
+            memories = res.get("memories") or []
+            return [
+                m for m in memories
+                if isinstance(m, dict) and float(m.get("importance") or 0.0) > 0.001
+            ]
+        except Exception as exc:
+            ASCIIColors.warning(f"[ProjectMemory] list_all() failed: {exc}")
+            return []
+
     def forget(self, memory_id: str) -> bool:
-        """Delete one memory by id. Returns True on success."""
+        """Permanently delete one memory by id. Returns True on success.
+
+        Uses ``hard_delete`` so the record is really gone (``delete()`` is only a
+        soft delete that leaves an archived row behind).
+        """
         if not self._manager or not memory_id:
             return False
         try:
-            self._manager.delete(memory_id)
-            return True
+            if self._manager.hard_delete(memory_id):
+                return True
+            return bool(self._manager.delete(memory_id))
         except Exception:
             return False
+
+    def forget_many(self, memory_ids: List[str]) -> int:
+        """Delete several memories by id. Returns how many were deleted."""
+        deleted = 0
+        for mid in memory_ids or []:
+            if self.forget(mid):
+                deleted += 1
+        return deleted
 
     def wipe(self) -> bool:
         """Erase ALL episodic memories for this project. Returns True on success."""

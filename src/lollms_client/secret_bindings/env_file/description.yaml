@@ -1,0 +1,37 @@
+
+title: Environment Variable Secret Binding
+author: ParisNeo
+creation_date: 2026-12-26
+last_update_date: 2026-12-26
+description: >
+  Read-through secret provider backed by process environment variables, optionally
+  seeded from a .env file. Useful for development and CI. Writes are a no-op
+  (values persist only in memory for the lifetime of the binding instance).
+  Keys are mapped to environment variables via LOLLMS_SECRET_<UPPER_KEY>.
+
+global_input_parameters:
+  - name: env_file
+    type: str
+    description: "Optional path to a .env file to load (KEY=VALUE pairs)."
+    mandatory: false
+  - name: idle_timeout_seconds
+    type: int
+    default: 0
+    description: "Ignored by env_file (environment variables cannot be locked)."
+    mandatory: false
+
+model_input_parameters:
+  - name: profiles
+    type: dict
+    description: >
+      Optional mapping of profile names to {backend_hint, mcp_matrix, extra}.
+      The mcp_matrix field maps MCP server ids to secret references.
+    mandatory: false
+
+commands:
+  - name: list_profiles
+    description: "List registered secret profiles."
+    interactive: false
+  - name: test_profile
+    description: "Resolve every MCP reference in a profile (values redacted) to verify availability."
+    interactive: true

@@ -58,7 +58,118 @@ types are callback-mode-only (`FULL_CALLBACK_MODE` / `MIXED_MODE`).
 | `live_artifact_chunk: True` | A fragment of an artifact body being streamed during build. `artifact_title` / `artifact_lang` / `is_patch` / `operation` accompany it. |
 | `live_tool_chunk: True` | A fragment of a raw tool-call tag being streamed (not for display). |
 | `tool_progress: True` | Intermediate output from a long-running tool (see section 4). |
-| `event_type: "..."` | Sub-classification of a processed chunk (`artifact_start`, `artifact_chunk`, `artifact_complete`, `symbol_detected`, `artifact_mode_switch`, ...). |
+| `event_type: "..."` | Sub-classification of a processed chunk (`artifact_start`, `artifact_chunk`, `artifact_complete`, `symbol_detected`, `artifact_mode_switch`, `warmup`, ...). |
+| `warmup: True` | Mirrors a `MSG_TYPE_WARMUP` stage as a processed chunk (tag modes only). Accompanied by `stage`, `status`, `round_id`, `elapsed_s`. |
+
+### 2.1.1 Warm-up narration (pre-first-token)
+
+A model load or long prefill can leave an app with no visible activity between
+"send" and the first streamed token. The framework narrates that window with
+`MSG_TYPE_WARMUP` events, one per preparation stage:
+
+| Stage | What is happening |
+| :--- | :--- |
+| `memory` | memory hydration / decay / budget enforcement |
+| `rag` | document retrieval pre-hydration |
+| `web_search` | web search pre-hydration |
+| `context` | artifact / data-zone / memory context gathering |
+| `tools` | tool resolution and toolset mounting |
+| `prompt` | system-prompt assembly |
+| `compression` | pre-generation history fold (slow, runs right before the call) |
+| `model` | all client prep done — waiting on the model (load / prefill) |
+| `first_token` | first token received (`status="ready"`, `detail="(N.Ns)"`) |
+
+Each stage emits `status="start"` and `status="done"`. The `model` stage is
+closed by `first_token` when a token arrives, or by `status="done"` if the
+generation ends without producing any text (empty answer / error) so a progress
+UI never stays stuck.
+
+Routing by mode (handled by the single `_emit_warmup` gateway):
+
+| Mode | What the renderer receives |
+| :--- | :--- |
+| `FULL_CALLBACK_MODE` | `MSG_TYPE_WARMUP` event, `text` = human label, `meta` = stage dict |
+| `MIXED_MODE` | `MSG_TYPE_WARMUP` event **and** a processed chunk (`event_type="warmup"`) |
+| `PROCESSING_TAG_MODE` | only the processed chunk (`was_processed=True`, `event_type="warmup"`) |
+| `SILENT_MODE` | nothing |
+
+`MSG_TYPE_WARMUP` is telemetry: it never enters `ai_msg.content` (the optional
+chunk mirror is stripped by `format_user_view`) nor `virtual_history`. Renderers
+must tolerate unknown `stage` values.
+
+#### Full `meta` shape
+
+```jsonc
+{
+  "stage":         "rag",        // memory|rag|web_search|context|tools|prompt|compression|model|first_token
+  "status":        "done",       // "start" | "done" | "ready"
+  "detail":        "(3 source(s))",  // optional human-readable suffix (counts, round, duration)
+  "round_id":      1,            // agentic round this stage belongs to (null before the loop)
+  "progress":      null,         // optional 0.0–1.0 hint for a determinate bar
+  "elapsed_s":     1.204,        // seconds since the turn started preparing
+  "was_processed": true          // mirrors the chunk flag for tag-mode renderers
+}
+```
+
+The processed-chunk mirror (`MSG_TYPE_CHUNK`) carries the same keys **plus**
+`"event_type": "warmup"`. Its `text` is the human label (with detail appended)
+followed by a newline.
+
+#### Gateway & wiring
+
+There is exactly **one** emitter — the module-level gateway
+`_emit_warmup(callback, event_mode, stage, status, detail, round_id, progress, elapsed_s, default_message)`
+in `lollms_discussion/_mixin_chat.py`. Inside `chat()` it is wrapped in a
+chat-local closure `_warmup(stage, status="start", detail="", progress=None)`
+that fills in `round_id` and `elapsed_s` automatically. Both return the
+callback's keep-going decision (`False` requests cancellation) and never raise.
+
+| Stage | Emitted at |
+| :--- | :--- |
+| `memory` | around the memory block at the top of `chat()` (hydrate-once, delta hydration, decay, budget) |
+| `rag` | around the `prehydrate_rag` retrieval block |
+| `web_search` | around the `internet_search` pre-hydration block |
+| `context` | around artifact / workshop / memory / data-zone context gathering |
+| `tools` | around `_resolve_active_tools` and the toolset mounting block |
+| `prompt` | around system-prompt assembly, just before the round loop |
+| `compression` | around `_maybe_fold_virtual_history_in_place` (the pre-generation fold, inside the round, right before the call) |
+| `model` | immediately before `generate_from_messages(...)`, with `detail=f"round {N}"` |
+| `first_token` | inside the streaming relay at the TTFT point, `status="ready"`, `detail="(N.Ns)"` |
+
+**Pairing guarantee.** `_warmup_model_pending` is set when the `model` stage
+starts and is cleared by exactly one of three endings: `first_token` (`ready`),
+a completed generation that produced no token (`done`), or a generation
+exception (`done`, detail `"(generation error)"`). Every other stage emits a
+balanced `start`/`done` pair on the linear path.
+
+#### Renderer recipe (progress bar)
+
+```python
+from lollms_client.lollms_types import EventMode, MSG_TYPE
+
+STAGE_ORDER = ["memory", "rag", "web_search", "context", "tools",
+               "prompt", "compression", "model", "first_token"]
+
+def renderer(text: str, msg_type: MSG_TYPE, meta: dict) -> None:
+    if msg_type == MSG_TYPE.MSG_TYPE_WARMUP or meta.get("event_type") == "warmup":
+        stage, status = meta.get("stage", ""), meta.get("status", "")
+        if stage == "first_token":
+            bar.complete()                      # model is answering now
+            return
+        if status == "start":
+            bar.set_label(text)                 # human label, e.g. "Searching your documents…"
+            if stage in STAGE_ORDER:
+                bar.set_progress(STAGE_ORDER.index(stage) / len(STAGE_ORDER))
+        elif status == "done" and stage != "model":
+            bar.advance()
+        return
+    # ... normal answer / tool / artifact handling
+```
+
+> The same handler serves both channels, so a renderer written against
+> `FULL_CALLBACK_MODE` also works unchanged in `PROCESSING_TAG_MODE` — just
+> match on `meta.get("event_type") == "warmup"` as well.
+
 
 ### 2.2 Dedicated events (callback modes)
 
@@ -80,6 +191,7 @@ Full `meta` shapes are documented inline in `lollms_types.py`. Summary:
 | `MSG_TYPE_ARTEFACT_CHUNK` / `_DONE` | raw artifact content on a separate stream | `title`, `content`/`chunk`, `art_type`, `is_patch` |
 | `MSG_TYPE_NOTE_CHUNK` / `_DONE`, `MSG_TYPE_SKILL_CHUNK` / `_DONE`, `MSG_TYPE_WIDGET_CHUNK` / `_DONE` | raw content of note / skill / widget blocks | see `lollms_types.py` |
 | `MSG_TYPE_INFO` | progress / tool output (callback mode) | `tool_progress: True` etc. |
+| `MSG_TYPE_WARMUP` | a pre-first-token preparation stage began / ended / the turn is waiting for the model | `stage` (`memory`/`rag`/`web_search`/`context`/`tools`/`prompt`/`compression`/`model`/`first_token`), `status` (`start`/`done`/`waiting`/`ready`), `detail`, `round_id`, `elapsed_s` |
 
 > **Callback events are telemetry**: they never enter the message content or the
 > virtual history, and are suppressed in `SILENT_MODE`.
@@ -200,7 +312,8 @@ every mode — only the *channel* changes.
 4. **Tags and callbacks are exclusive in pure modes, both in `MIXED_MODE`.**
    Use `has_tags` / `has_callbacks` to know which channel(s) will be fed.
 5. **Callback events never enter the message content or virtual history**, and
-   are suppressed entirely in `SILENT_MODE`.
+   are suppressed entirely in `SILENT_MODE`. The warm-up channel follows the
+   same rule (its tag-mode chunk mirror is stripped by `format_user_view`).
 6. **Never raise from the callback**; returning `False` requests cancellation.
 
 ---
@@ -209,6 +322,8 @@ every mode — only the *channel* changes.
 
 - `docs/TOOLCALLING_FORMAT.md` section 8 — tool lifecycle events and
   tool-progress streaming.
-- `src/lollms_client/lollms_types.py` — `EventMode`, `MSG_TYPE`, and every
-  `meta` shape.
+- `src/lollms_client/lollms_types.py` — `EventMode`, `MSG_TYPE`, `WARMUP_STAGES`,
+  and every `meta` shape.
+- `src/lollms_client/lollms_discussion/README.md` — "Warm-up Narration Events
+  (Pre-First-Token)" in the event-modes section.
 - `docs/AGENT_INTROSPECTION.md` — what the agent can inspect about itself.

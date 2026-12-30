@@ -73,7 +73,29 @@ __all__ = [
 ]
 
 
-SUPPORTED_MODALITIES: Tuple[str, ...] = ("llm", "tti", "tts", "stt", "ttm", "ttv", "connection")
+SUPPORTED_MODALITIES: Tuple[str, ...] = ("llm", "tti", "tts", "stt", "ttm", "ttv", "connection", "secrets")
+
+
+#: Maps a config-map modality key to the ``LollmsClient`` kwarg prefix.
+#: Every modality is singular-safe with the exception of ``secrets`` whose
+#: constructor kwarg is ``secret_*`` (``secret_binding_profiles`` etc.) — the
+#: modality string keeps the plural form to stay homogeneous with the other
+#: families while the client exposes the canonical singular prefix.
+_MODALITY_KWARG_PREFIX: Dict[str, str] = {
+    "llm": "llm",
+    "tti": "tti",
+    "tts": "tts",
+    "stt": "stt",
+    "ttm": "ttm",
+    "ttv": "ttv",
+    "connection": "connection",
+    "secrets": "secret",
+}
+
+
+def _modality_kwarg_prefix(modality: str) -> str:
+    """Returns the ``LollmsClient`` constructor kwarg prefix for a modality."""
+    return _MODALITY_KWARG_PREFIX.get(modality, modality)
 
 def _resolve_global_config_file() -> Path:
     """Returns the shared configuration file via the centralized path policy.
@@ -697,14 +719,15 @@ def build_client_config(config_map: Dict[str, str], **modalities: bool) -> Dict[
         if not enabled:
             continue
         prefix = modality.upper()
+        kwarg_prefix = _modality_kwarg_prefix(modality)
 
         bindings = _extract_bindings_from_env(prefix, config_map)
         profiles = _extract_profiles_from_env(prefix, bindings, config_map)
 
         if bindings:
-            kwargs[f"{modality}_binding_profiles"] = bindings
+            kwargs[f"{kwarg_prefix}_binding_profiles"] = bindings
         if profiles:
-            kwargs[f"{modality}_model_profiles"] = profiles
+            kwargs[f"{kwarg_prefix}_model_profiles"] = profiles
 
         binding_name = None
         if "master" in bindings and bindings["master"].get("binding_name"):
@@ -737,8 +760,8 @@ def build_client_config(config_map: Dict[str, str], **modalities: bool) -> Dict[
             if model_name and "model_name" not in binding_config:
                 binding_config["model_name"] = model_name
 
-            kwargs[f"{modality}_binding_name"] = binding_name
-            kwargs[f"{modality}_binding_config"] = binding_config
+            kwargs[f"{kwarg_prefix}_binding_name"] = binding_name
+            kwargs[f"{kwarg_prefix}_binding_config"] = binding_config
 
     return kwargs
 

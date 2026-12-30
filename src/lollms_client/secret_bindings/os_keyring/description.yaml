@@ -1,0 +1,51 @@
+
+title: OS Keyring Secret Binding
+author: ParisNeo
+creation_date: 2026-12-26
+last_update_date: 2026-12-26
+description: >
+  Delegates secret storage to the operating system's keyring: Windows
+  Credential Manager, Linux D-Bus Secret Service (GNOME Keyring / KWallet),
+  or macOS Keychain. When no OS keyring is available (containers, CI, some
+  headless Linux installs) the binding transparently falls back to a
+  passphrase-protected encrypted vault file. Requires the optional `keyring`
+  package; a lazy failure never breaks import.
+
+global_input_parameters:
+  - name: service_name
+    type: str
+    default: "lollms_client.secrets"
+    description: "Service name registered with the OS keyring."
+    mandatory: false
+  - name: fallback_vault_path
+    type: str
+    default: ""
+    description: "Path to the vault-file fallback (used when no OS keyring is available)."
+    mandatory: false
+  - name: idle_timeout_seconds
+    type: int
+    default: 0
+    description: "Forwarded to the fallback vault; ignored when the OS keyring is active."
+    mandatory: false
+
+model_input_parameters:
+  - name: profiles
+    type: dict
+    description: >
+      Named profiles: {profile_name: {backend_hint, mcp_matrix, extra}}.
+      mcp_matrix maps MCP server ids to secret references.
+    mandatory: false
+
+commands:
+  - name: unlock_vault
+    description: "Unlock the fallback vault (no-op when the OS keyring is active)."
+    interactive: true
+  - name: lock_vault
+    description: "Lock the fallback vault."
+    interactive: false
+  - name: test_profile
+    description: "Resolve every MCP reference in a profile (values redacted)."
+    interactive: true
+  - name: list_profiles
+    description: "List registered profiles."
+    interactive: false

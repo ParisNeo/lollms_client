@@ -1,4 +1,4 @@
-# lollms_discussion/_mixin_chat.py
+﻿# lollms_discussion/_mixin_chat.py
 # ─────────────────────────────────────────────────────────────────────────────
 # ChatMixin — High-performance single-agent conversational turn loop with 
 #             dynamic in-process Spinoff Sub-Agent Tools.
@@ -27,7 +27,13 @@ if TYPE_CHECKING:
     from .lollms_discussion import LollmsDiscussion
 from datetime import datetime
 from ascii_colors import ASCIIColors, trace_exception
-from lollms_client.lollms_types import MSG_TYPE, EventMode, ToolContext
+from lollms_client.lollms_types import (
+    MSG_TYPE,
+    EventMode,
+    ToolContext,
+    WARMUP_STAGES,
+    normalize_event_mode,
+)
 from ._message import LollmsMessage
 from lollms_client.lollms_artefact import ArtefactType, make_image_id, ArtefactVisibility
 from lollms_client.lollms_memory import FailureMemory
@@ -464,6 +470,68 @@ def _cb(callback: Optional[Callable], text: str, msg_type: MSG_TYPE, meta: Optio
     return True
 
 
+def _emit_warmup(
+    callback: Optional[Callable],
+    event_mode: Any,
+    stage: str,
+    status: str = "start",
+    detail: str = "",
+    round_id: Optional[int] = None,
+    progress: Optional[float] = None,
+    elapsed_s: float = 0.0,
+    default_message: Optional[str] = None,
+) -> bool:
+    """Narrates a pre-first-token preparation stage through the active event mode.
+
+    This is the single gateway for the WARM-UP channel so every stage honours the
+    same renderer contract (see ``MSG_TYPE.MSG_TYPE_WARMUP`` in
+    ``lollms_types.py`` and ``docs/STREAMING_MODES.md``):
+
+    - CALLBACK MODES (FULL_CALLBACK_MODE / MIXED_MODE): a structured
+      ``MSG_TYPE_WARMUP`` event with the full stage meta.
+    - TAG MODES (PROCESSING_TAG_MODE / MIXED_MODE): a processed
+      ``MSG_TYPE_CHUNK`` line flagged ``was_processed`` + ``event_type="warmup"``
+      for single-channel renderers that only read the text stream.
+    - SILENT_MODE: nothing at all.
+
+    Returns the callback's keep-going decision (``False`` requests cancellation).
+    Never raises.
+    """
+    try:
+        mode = normalize_event_mode(event_mode)
+    except Exception:
+        mode = event_mode
+    if getattr(mode, "is_silent", False):
+        return True
+
+    message = default_message or WARMUP_STAGES.get(stage) or f"Preparing: {stage}…"
+    if detail:
+        message = f"{message} {detail}"
+
+    meta: Dict[str, Any] = {
+        "stage": stage,
+        "status": status,
+        "was_processed": True,
+    }
+    if detail:
+        meta["detail"] = detail
+    if round_id is not None:
+        meta["round_id"] = round_id
+    if progress is not None:
+        meta["progress"] = progress
+    if elapsed_s:
+        meta["elapsed_s"] = round(float(elapsed_s), 3)
+
+    keep_going = True
+    if getattr(mode, "has_callbacks", False):
+        keep_going = _cb(callback, message, MSG_TYPE.MSG_TYPE_WARMUP, dict(meta))
+    if keep_going and getattr(mode, "has_tags", False):
+        chunk_meta = dict(meta)
+        chunk_meta["event_type"] = "warmup"
+        keep_going = _cb(callback, message + "\n", MSG_TYPE.MSG_TYPE_CHUNK, chunk_meta)
+    return keep_going
+
+
 _BASE64_RE = re.compile(r'^[A-Za-z0-9+/=\s]{500,}$')
 
 
@@ -801,6 +869,41 @@ _INERT_TOOL_PARAM_KEYS = {
     "force", "raw", "verbose", "vbose", "full", "no_summary", "include_metadata",
     "max_tokens", "window", "offset", "instrumentation", "injected",
 }
+
+# ── 🚫 FABRICATED-DOCUMENTATION GUARD ──
+# A small model asked to "scout the repo" tends to skip every read and invent a
+# `classes.md` / `mapping.md` describing imaginary classes (LCPManager,
+# MemorySystem, ToolRouter…). Any documentation artifact that CLAIMS knowledge
+# of the codebase is therefore refused until at least one read/list/grep tool
+# has actually run in this discussion.
+_READ_EVIDENCE_TOOL_RE = re.compile(
+    r"(?:^|_)(?:read|cat|open|view|list|ls|tree|grep|search|find|inspect|stat|head|tail)",
+    re.IGNORECASE,
+)
+# Phrases where a small model asks the USER for code it could open itself.
+# Treated as a non-answer when file-reading tools are mounted.
+_ASK_USER_FOR_CODE_RE = re.compile(
+    r"(?:"
+    r"provide\s+(?:the\s+|me\s+(?:the\s+)?)?(?:code|file|source|content)"
+    r"|share\s+(?:the\s+|me\s+(?:the\s+)?)?(?:code|file|source|content)"
+    r"|paste\s+(?:the\s+)?(?:code|file|content)"
+    r"|send\s+(?:me\s+)?(?:the\s+)?(?:code|file|files|source)"
+    r"|where\s+(?:is|are)\s+(?:the\s+)?(?:code|file|files)\b"
+    r"|tell\s+me\s+where\s+.{0,40}\b(?:located|is|are)\b"
+    r"|which\s+(?:file|code|project)\b.{0,30}\b(?:do you|should I|you want)"
+    r"|let\s+me\s+know\s+where\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_CODEBASE_DOC_CLAIM_RE = re.compile(
+    r"\b(?:class(?:es)?|architecture|component(?:s)?|module(?:s)?|router|mapping|"
+    r"dependency|dependencies|directory\s+structure|file\s+structure|codebase)\b",
+    re.IGNORECASE,
+)
+_DOC_ARTEFACT_TYPES = {"md", "markdown", "txt", "text", "rst"}
+
 
 _REPEATABLE_OBSERVATION_TOOLS = {
     "tool_computer_screenshot",
@@ -2550,9 +2653,15 @@ class _StreamState:
                                     "stream_complete": False
                                 })
                             if self.event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                                patch_notice = f'\n🔧 Detected SEARCH/REPLACE patch for {self.artefact_tracker.current_title}...\n'
-                                self.ai_message.content += patch_notice
-                                _cb(self.callback, patch_notice, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                                # Signal patch mode via metadata only — never inject visible text
+                                # into the streamed block (would corrupt the rendered diff).
+                                _cb(self.callback, "", MSG_TYPE.MSG_TYPE_CHUNK, {
+                                    "was_processed": True,
+                                    "event_type": "artifact_mode_switch",
+                                    "artifact_title": self.artefact_tracker.current_title,
+                                    "is_patch": True,
+                                    "operation": "patch"
+                                })
 
                     # Stream whole generated content directly into ai_message.content within processing block
                     self.ai_message.content += chunk
@@ -4127,6 +4236,53 @@ class _StreamState:
                             pass
                     return True
 
+                # ── 🚫 FABRICATED-DOCUMENTATION GUARD ──
+                # Never persist a documentation artifact that *claims* to describe
+                # the codebase when NOTHING has been read yet this discussion: the
+                # body would be pure invention (imaginary class names, fake
+                # routing tables). Ask the model to read first.
+                try:
+                    _doc_type = str(atype or lang or "").strip().lower().lstrip(".")
+                    _looks_doc = (
+                        _doc_type in _DOC_ARTEFACT_TYPES
+                        or str(title or "").lower().endswith((".md", ".markdown", ".txt", ".rst"))
+                    )
+                    _evidence = getattr(self.discussion, "_session_read_evidence", None)
+                    _has_evidence = bool(_evidence)
+                    if (
+                        _looks_doc
+                        and not _has_evidence
+                        and _CODEBASE_DOC_CLAIM_RE.search(body or "")
+                        and _CODEBASE_DOC_CLAIM_RE.search(str(title or "") + "\n" + (body or "")[:4000])
+                    ):
+                        self._record_dispatch_error(
+                            f"fabricated_documentation: artifact '{title}' claims codebase "
+                            f"knowledge but no file has been read in this discussion."
+                        )
+                        self._last_failure_kind = "fabricated_documentation"
+                        _fab_notice = (
+                            f"[SYSTEM ERROR: artifact '{title}' was NOT created. You have not read "
+                            f"a single file in this discussion, so anything you write about the "
+                            f"codebase would be invented. Call an inspection tool first — e.g. "
+                            f"`tool_list_files`, `tool_read_file`, `tool_grep_files` — and base the "
+                            f"artifact on the real content you retrieved.]"
+                        )
+                        try:
+                            if full_match_text:
+                                self.ai_message.content = self.ai_message.content.replace(
+                                    full_match_text, _fab_notice
+                                )
+                        except Exception:
+                            pass
+                        if self.event_mode.has_callbacks:
+                            try:
+                                _cb(self.callback, _fab_notice, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True})
+                            except Exception:
+                                pass
+                        return True
+                except Exception:
+                    pass
+
                 if is_new:
                     art = self.discussion.artefacts.add(
                         title=title, artefact_type=atype, content=body, language=lang, active=self.auto_activate,
@@ -5571,12 +5727,29 @@ class _StreamState:
         base64 str, dict payload, or result object).
         """
         try:
-            attrs = {m.group(1): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
+            attrs = {m.group(1).lower(): m.group(2) for m in re.finditer(r'(\w+)=["\']([^"\']*)["\']', tag_str)}
             name = attrs.get("name") or attrs.get("title")
             if not name:
                 sanitized_body = re.sub(r'[^a-zA-Z0-9_-]+', '_', (body or "").strip())[:24].strip('_')
                 name = sanitized_body or f"image_{uuid.uuid4().hex[:8]}"
             prompt = (body or "").strip() or name
+
+            # ── 📐 DIMENSION PASS-THROUGH (OPTIONAL CONTRACT) ──
+            # Same contract as the sibling <edit_image> branch: width/height are
+            # optional; an explicit value is clamped, a malformed one is treated
+            # as unspecified (absent) rather than coerced to a default.
+            width: Optional[int] = None
+            height: Optional[int] = None
+            if "width" in attrs:
+                try:
+                    width = max(64, min(int(attrs["width"]), 4096))
+                except (TypeError, ValueError):
+                    width = None
+            if "height" in attrs:
+                try:
+                    height = max(64, min(int(attrs["height"]), 4096))
+                except (TypeError, ValueError):
+                    height = None
 
             disc = self.discussion
             client = getattr(disc, "lollmsClient", None) or getattr(disc, "lollms_client", None)
@@ -5587,7 +5760,11 @@ class _StreamState:
                 )
                 return True
 
-            result = tti.generate_image(prompt)
+            try:
+                result = tti.generate_image(prompt, width=width, height=height)
+            except TypeError:
+                # Some bindings accept only a positional prompt.
+                result = tti.generate_image(prompt)
             images_b64: List[str] = []
 
             def _strip_data_url(s: str) -> str:
@@ -5635,61 +5812,16 @@ class _StreamState:
                 ASCIIColors.warning("[generate_image] TTI returned no usable image data.")
                 return True
 
-            # ── 🗂️ RAW-NAME ARTEFACT REGISTRATION (TEST CONTRACT) ──
-            # The DB artefact title MUST remain the exact `name` attribute the
-            # LLM used (e.g. "test_img"), NOT a normalized workspace path. The
-            # disk twin below uses the normalized path; the DB record is keyed
-            # on the raw name so `artefacts.get("test_img")` resolves.
-            img_title = attrs.get("name") or attrs.get("title") or f"generated_image_{uuid.uuid4().hex[:8]}"
-            _png_bytes = base64.b64decode(images_b64[0])
-            try:
-                self.discussion.artefacts.add(
-                    title=img_title,
-                    artefact_type="image",
-                    content="",
-                    file_ext=".png",
-                    version=1,
-                    read_only=False,
-                    physical_data=_png_bytes,
-                    images=[images_b64[0]],
-                    image_media_types=["image/png"],
-                )
-            except TypeError:
-                # Fallback: add() rejects images=/image_media_types= — persist
-                # with physical_data only, then mutate the artefact in place so
-                # downstream consumers (and tests) see the pixels in `images`.
-                try:
-                    self.discussion.artefacts.add(
-                        title=img_title,
-                        artefact_type="image",
-                        content="",
-                        file_ext=".png",
-                        version=1,
-                        read_only=False,
-                        physical_data=_png_bytes,
-                    )
-                except Exception as _pers_err:
-                    ASCIIColors.warning(f"[generate_image] Failed to persist artefact '{img_title}': {_pers_err}")
-                _art = self.discussion.artefacts.get(img_title)
-                if isinstance(_art, dict):
-                    _imgs = _art.get("images")
-                    if not isinstance(_imgs, list):
-                        _imgs = []
-                        _art["images"] = _imgs
-                    if not _imgs:
-                        _imgs.append(images_b64[0])
-                    _mts = _art.get("image_media_types")
-                    if isinstance(_mts, list) and not _mts:
-                        _mts.append("image/png")
-            except Exception as _pers_err:
-                ASCIIColors.warning(f"[generate_image] Failed to persist artefact '{img_title}': {_pers_err}")
-
             # ── 📁 AS-IS PHYSICAL PERSISTENCE (CRITICAL FIX) ──
             # The image MUST exist as a physical file in the discussion workspace.
             # Without a disk twin, the DB↔disk reconciliation sync purges the
             # record on the next pass (the artifact "disappears after first sync").
-            # We write the PNG bytes to disk FIRST, then register the artifact
-            # with physical_data so ArtefactManager.add() persists the binary twin.
+            #
+            # ⚠️ ONE artefacts.add() ONLY — the single source of truth for both
+            # the DB record and the disk twin. (A former "raw-name registration"
+            # block created a SECOND artefact with a random `generated_image_<uuid8>`
+            # title whenever the tag carried no name/title attribute, producing a
+            # phantom chip next to the real image in the UI.)
             img_rel_path = _normalize_image_workspace_path(
                 name, default_stem=f"generated_image_{uuid.uuid4().hex[:6]}"
             )
@@ -5717,6 +5849,20 @@ class _StreamState:
                 f"To view its pixels in a later turn, emit `<unlock_file>{img_rel_path}</unlock_file>`."
             )
 
+            # ── 🗂️ CANONICAL ARTEFACT TITLE (SINGLE REGISTRATION) ──
+            # Keep the exact `name` attribute the LLM used when it is a bare
+            # name (e.g. "apple") so `artefacts.get("apple")` resolves (test
+            # contract + LLM mental model). Nested paths or names that already
+            # carry an image extension use the normalized workspace path.
+            artefact_title = img_rel_path
+            if (
+                name
+                and "/" not in name
+                and "\\" not in name
+                and Path(name).suffix.lower() not in _IMAGE_ALLOWED_EXTS
+            ):
+                artefact_title = name
+
             # ── 🖼️ SINGLE-ROUND VISIBILITY (DEFAULT FOR GENERATED IMAGES) ──
             # The image is visible to the LLM for exactly ONE round (so it can
             # verify the result and decide whether to edit it), then
@@ -5724,9 +5870,10 @@ class _StreamState:
             # and the base64 payload is freed from context. The LLM can still
             # request a permanent load via <unlock_file> or visibility="full".
             art = disc.artefacts.add(
-                title=img_rel_path,
+                title=artefact_title,
                 artefact_type=ArtefactType.IMAGE,
                 content=meta_card,
+                file_ext=".png",
                 images=images_b64,
                 image_media_types=["image/png"],
                 active=bool(getattr(self, "auto_activate", True)),
@@ -10129,16 +10276,29 @@ class ChatMixin:
         return int(getattr(self, "_workspace_write_revision", 0))
 
     def _active_llm_has_vision(self) -> bool:
-        """True when the active LLM binding has vision capability (direct or via child)."""
-        active_llm = getattr(self.lollmsClient, "llm", None)
+        """True when the active LLM binding has vision capability.
+
+        Delegates to ``lollmsClient.has_vision_capability()`` — the single
+        source of truth that also honours the active model profile's declared
+        ``vision_enabled`` flag (a binding-level probe must never shadow an
+        explicit user declaration).
+        """
+        client = getattr(self, "lollmsClient", None)
+        if client is None:
+            return False
+        if hasattr(client, "has_vision_capability"):
+            try:
+                return bool(client.has_vision_capability())
+            except Exception:
+                pass
+        active_llm = getattr(client, "llm", None)
         if not active_llm:
             return False
         if getattr(active_llm, "vision_enabled", False):
             return True
-        if hasattr(active_llm, "child_bindings"):
-            for child in active_llm.child_bindings.values():
-                if getattr(child, "vision_enabled", False):
-                    return True
+        child_bindings = getattr(active_llm, "child_bindings", None)
+        if isinstance(child_bindings, dict):
+            return any(getattr(child, "vision_enabled", False) for child in child_bindings.values())
         return False
 
     @staticmethod
@@ -10818,6 +10978,28 @@ class ChatMixin:
         self.scratchpad = ""
         temperature = kwargs.get("temperature")
 
+        # ── 🔥 WARM-UP NARRATION (pre-first-token progress) ──
+        # Every stage below narrates itself through the active event mode so a
+        # host app can replace a static "waiting for server" spinner with real
+        # stage labels while the turn is being prepared.
+        _warmup_t0 = time.perf_counter()
+        _warmup_round_id: Optional[int] = None
+
+        def _warmup(stage: str, status: str = "start", detail: str = "", progress: Optional[float] = None) -> None:
+            """Emits a warm-up stage through the active event mode (no-op in SILENT)."""
+            _emit_warmup(
+                callback,
+                event_mode,
+                stage=stage,
+                status=status,
+                detail=detail,
+                round_id=_warmup_round_id,
+                progress=progress,
+                elapsed_s=time.perf_counter() - _warmup_t0,
+            )
+
+        _warmup("memory", "start")
+
         # ── 1. Safe SQLite Memory Ingestion (CONDITIONAL) ──
         # Memory Scoping: If personality has its own memory_manager (Independent Life), use it.
         # Otherwise, fallback to the Discussion's memory_manager (System-Managed Life).
@@ -10854,6 +11036,23 @@ class ChatMixin:
             except Exception as ex:
                 trace_exception(ex)
 
+        # ── 🧠 DELTA MEMORY HYDRATION (per-turn, relevance-gated) ──────────
+        # Anything that becomes relevant ONLY on this turn (a later mention of
+        # a topic) is fetched here and attached to the LAST USER MESSAGE (the
+        # message sent to the LLM — see below), never to the system prompt.
+        # Already-hydrated ids are tracked so a fact is never repeated.
+        if enable_memory and user_message and hasattr(self, 'hydrate_memory_delta'):
+            try:
+                _delta_block = self.hydrate_memory_delta(user_message)
+                if _delta_block:
+                    user_message = (
+                        f"{user_message}\n\n"
+                        f"[MEMORY — memories relevant to THIS message, loaded now]\n"
+                        f"{_delta_block}\n"
+                    )
+            except Exception as _dh_ex:
+                trace_exception(_dh_ex)
+
         # Only perform memory operations if memory is enabled AND manager exists
         if enable_memory and _mm:
             try:
@@ -10865,6 +11064,8 @@ class ChatMixin:
                 _mm.enforce_budget(token_counter=_counter)
             except Exception as ex:
                 trace_exception(ex)
+
+        _warmup("memory", "done")
 
         # ── 2. Add or Retrieve User Message ──
         user_msg = None
@@ -11057,6 +11258,7 @@ class ChatMixin:
         rag_context = ""
 
         if prehydrate_rag:
+            _warmup("rag", "start")
             rag_sources_raw: List[Dict[str, Any]] = []
             if personality and hasattr(personality, "has_data") and personality.has_data:
                 try:
@@ -11107,6 +11309,8 @@ class ChatMixin:
                 if sources_text:
                     rag_context = "\n=== RETRIEVED RAG CONTEXT ===\n" + "\n\n".join(sources_text) + "\n=== END RAG CONTEXT ===\n"
 
+            _warmup("rag", "done", detail=(f"({len(rag_sources_raw)} source(s))" if rag_sources_raw else ""))
+
         if rag_context:
             full_system_prompt += "\n" + rag_context
 
@@ -11120,6 +11324,7 @@ class ChatMixin:
             or kwargs.get("enable_internet_search")
         )
         if enable_web_search and hasattr(self, "internet_search"):
+            _warmup("web_search", "start")
             try:
                 web_hits = self.internet_search(user_message, nb_results=5)
                 if web_hits:
@@ -11145,6 +11350,7 @@ class ChatMixin:
                     full_system_prompt += "\n" + "\n".join(web_lines)
             except Exception as web_ex:
                 ASCIIColors.warning(f"[ChatMixin] Web search pre-hydration failed: {web_ex}")
+            _warmup("web_search", "done")
 
         if personality and hasattr(personality, "build_rag_system_block"):
             rag_sys_block = personality.build_rag_system_block()
@@ -11152,6 +11358,7 @@ class ChatMixin:
                 full_system_prompt += "\n" + rag_sys_block
 
         # ── 5. Active Artifacts & Memories Injection (CONDITIONAL) ──
+        _warmup("context", "start")
         # Only inject artifact context if artifacts are enabled
         if enable_artefacts:
             # ── 🌳 COMPACT WORKSPACE TREE GATE ──
@@ -11252,6 +11459,8 @@ class ChatMixin:
         if data_zones:
             full_system_prompt += "\n" + "\n\n".join(data_zones)
 
+        _warmup("context", "done")
+        _warmup("tools", "start")
         active_tools = self._resolve_active_tools(
             personality=personality,
             tools=tools,
@@ -11820,6 +12029,8 @@ class ChatMixin:
                     "tools binding is available and the toolset is discoverable."
                 )
 
+        _warmup("tools", "done", detail=(f"({len(active_tools)} available)" if active_tools else ""))
+
         # ── 🎯 WORKER-TIER EXECUTION DOCTRINE ──
         # chat() always runs the worker persona here. The orchestrator persona
         # lives in lollms_agentic.OrchestratorAgent and never reaches this code.
@@ -12021,6 +12232,10 @@ class ChatMixin:
         total_actions_this_turn = 0
 
         tool_calls_this_turn = []
+        # Native tool_call ids already dispatched (via the streaming `<tool>`
+        # interception) — so the post-generation harvest does not execute the
+        # same call a second time when a binding reports it in both places.
+        executed_native_tool_ids: set = set()
         round_count = 0
         conversational_gist = ""  # Accumulates only the conversational text for the final DB message
         worker_turn = not (orchestrator_mode or orchestrator_persona)
@@ -12160,6 +12375,8 @@ class ChatMixin:
                 content=correction_text,
             ))
 
+        _warmup("prompt", "start")
+
         def _compress_virtual_history_if_needed():
             """
             Enforces the action-window doctrine on virtual_history.
@@ -12187,6 +12404,8 @@ class ChatMixin:
                     f"action round(s) digested into the system-zone narrative; "
                     f"{len(virtual_history)} message(s) remain verbatim in window."
                 )
+
+        _warmup("prompt", "done")
 
         # Initialize loop-state flags early so nested closures can safely access them
         was_cancelled = False
@@ -13090,6 +13309,14 @@ class ChatMixin:
                                         exec_kwargs["discussion_instance"] = self
                                 except (ValueError, TypeError):
                                     pass
+                                # Record read evidence so the fabricated-doc guard
+                                # knows a real inspection happened.
+                                if _READ_EVIDENCE_TOOL_RE.search(str(tool_name or "")):
+                                    _ev = getattr(self, "_session_read_evidence", None)
+                                    if _ev is None:
+                                        _ev = set()
+                                        object.__setattr__(self, "_session_read_evidence", _ev)
+                                    _ev.add(str(tool_name))
                                 tool_res = _lcp.execute_tool(tool_name, tool_params, **exec_kwargs)
                                 if _tool_may_write_files(tool_name):
                                     _files_after = _snapshot_workspace(Path(_ws.resolve()))
@@ -13272,6 +13499,17 @@ class ChatMixin:
                         ttft = time.perf_counter() - _t_gen_start
                         _dbg(f"[TTFT] First token received in {ttft:.3f} s.")
                         object.__setattr__(self, "_ttft_logged", True)
+                        if getattr(self, "_warmup_model_pending", False):
+                            object.__setattr__(self, "_warmup_model_pending", False)
+                            _emit_warmup(
+                                callback,
+                                event_mode,
+                                stage="first_token",
+                                status="ready",
+                                detail=f"({ttft:.1f}s)",
+                                round_id=round_count,
+                                elapsed_s=time.perf_counter() - _warmup_t0,
+                            )
 
                     # ── 🧩 NATIVE TOOL-CALL INTERCEPTION ──
                     # Bindings hand us the SAME fully-XML grammar the custom
@@ -13296,6 +13534,10 @@ class ChatMixin:
                             tool_params = parsed_native.get("parameters") or {}
                             if not isinstance(tool_params, dict):
                                 tool_params = {}
+                            try:
+                                executed_native_tool_ids.add(str(tool_call_id))
+                            except Exception:
+                                pass
                             return _execute_native_tool_call(tool_name, tool_params, tool_call_id)
                         # Binding sent a tool_call_id but not a <tool> payload —
                         # treat as opaque text (should not happen with conformant
@@ -13514,6 +13756,13 @@ class ChatMixin:
             object.__setattr__(self, "_ttft_logged", False)
             round_connection_error = None
 
+            # All client-side preparation is done — the wait from here on is the
+            # model's (load / prefill). Narrate it so the app can show a real
+            # "waiting for the model" stage instead of a bare spinner.
+            _warmup_round_id = round_count
+            _warmup("model", "start", detail=f"round {round_count}")
+            object.__setattr__(self, "_warmup_model_pending", True)
+
             # ── PRE-GENERATION CONTEXT CHECK (R35 requirement #2) ──────────
             # The per-round gate above runs on the round-loop head (before the
             # prompt is assembled). We ALSO check right before text generation,
@@ -13529,10 +13778,12 @@ class ChatMixin:
                     # The helper ALWAYS prunes (no threshold/force kwargs); it
                     # folds the oldest half of the branch history and returns an
                     # int (new message count). It is a no-op when <= keep_recent.
+                    _warmup("compression", "start")
                     _maybe_fold_virtual_history_in_place(
                         virtual_history,
                         _summ_cb_if_available(self.lollmsClient),
                     )
+                    _warmup("compression", "done")
                     if len(virtual_history) < _pre_messages_before:
                         # Rebuild the wire context from the now-folded virtual
                         # history so the generation call actually SEES the
@@ -13695,31 +13946,78 @@ class ChatMixin:
                         else:
                             _tc_args = {}
 
+                        # ── Recover a call-expression name written into `function.name` ──
+                        # Small models sometimes emit the whole Python call as the
+                        # native function name (`tool_show_workspace_tree(folder='')`)
+                        # with empty `arguments`. Left verbatim, the name matches no
+                        # tool, nothing runs, and the model loops forever re-emitting
+                        # the same dead call.
+                        try:
+                            from lollms_client.lollms_tool_call_format import (
+                                _normalize_call_expression_head,
+                            )
+                            _tc_name, _head_params = _normalize_call_expression_head(_tc_name)
+                            if _head_params:
+                                _merged = dict(_head_params)
+                                _merged.update(_tc_args)
+                                _tc_args = _merged
+                        except Exception:
+                            pass
+
+                        # ── ACTUALLY EXECUTE the harvested native call ──
+                        # A binding (e.g. llama_cpp_server) may return a native
+                        # `tool_calls` array in the response dict instead of
+                        # streaming a `<tool>` chunk. The harvest used to record
+                        # a fabricated `{success: True, output: ""}` entry WITHOUT
+                        # running the tool — so the PROGRESS TRACKER then told the
+                        # model "you already did it", no output existed, and the
+                        # model re-emitted the identical call forever. Execute it
+                        # for real via the native dispatcher and record its actual
+                        # result. (`_execute_native_tool_call` emits its own
+                        # TOOL_START/TOOL_END, so we do NOT fabricate them here.)
+                        _tc_id = str(_tc.get("id") or f"native_{round_count}_{len(tool_calls_this_turn)}")
+                        # Skip a call the streaming interception already ran.
+                        if _tc_id in executed_native_tool_ids:
+                            continue
+                        executed_native_tool_ids.add(_tc_id)
+                        _exec_out = {"success": True, "output": ""}
+                        try:
+                            _exec_res = _execute_native_tool_call(_tc_name, _tc_args, _tc_id)
+                            _tr_list = (_exec_res or {}).get("tool_results") or []
+                            if _tr_list:
+                                _raw_content = _tr_list[0].get("content") or ""
+                                try:
+                                    _parsed_content = json.loads(_raw_content) if _raw_content else {}
+                                except Exception:
+                                    _parsed_content = {"output": _raw_content}
+                                if isinstance(_parsed_content, dict):
+                                    _exec_out = {
+                                        "success": _parsed_content.get("success", True) is not False
+                                        and not _parsed_content.get("error"),
+                                        "output": _parsed_content.get("output")
+                                        or _parsed_content.get("error")
+                                        or _raw_content,
+                                    }
+                                else:
+                                    _exec_out = {"success": True, "output": str(_parsed_content)}
+                        except Exception as _tc_ex:
+                            _exec_out = {"success": False, "output": str(_tc_ex)}
+
                         tool_calls_this_turn.append({
                             "name": _tc_name,
                             "params": _tc_args,
-                            "result": {"output": "", "success": True, "source": "native"},
+                            "result": {
+                                "output": _exec_out.get("output", ""),
+                                "success": bool(_exec_out.get("success")),
+                                "source": "native",
+                            },
                         })
                         turn_actions_log.append({
                             "action": "tool_call",
                             "tool_name": _tc_name,
-                            "success": True,
+                            "success": bool(_exec_out.get("success")),
                             "round": round_count,
                         })
-                        if event_mode in (EventMode.FULL_CALLBACK_MODE, EventMode.MIXED_MODE):
-                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_START, {
-                                "tool_name": _tc_name,
-                                "parameters": _tc_args,
-                                "source": "native",
-                            })
-                            _cb(callback, "", MSG_TYPE.MSG_TYPE_TOOL_END, {
-                                "tool_name": _tc_name,
-                                "parameters": _tc_args,
-                                "success": True,
-                                "output": "",
-                                "error": None,
-                                "source": "native",
-                            })
                     if _native_tcs:
                         _dbg(
                             f"[ChatMixin] Harvested {len(_native_tcs)} native tool call(s) "
@@ -13728,9 +14026,18 @@ class ChatMixin:
 
                 _t_gen_end = time.perf_counter()
                 _dbg(f"[Trace] Generation round {round_count} stream completed in {(_t_gen_end - _t_gen_start):.2f} s.")
+                if getattr(self, "_warmup_model_pending", False):
+                    # Generation ended without ever streaming a token (empty
+                    # answer / tool-only response): close the stage so a
+                    # progress UI never stays stuck on "waiting for the model".
+                    object.__setattr__(self, "_warmup_model_pending", False)
+                    _warmup("model", "done")
             except Exception as gen_err:
                 _t_gen_end = time.perf_counter()
                 ASCIIColors.warning(f"[Trace] Generation round {round_count} failed after {(_t_gen_end - _t_gen_start):.2f} s.")
+                if getattr(self, "_warmup_model_pending", False):
+                    object.__setattr__(self, "_warmup_model_pending", False)
+                    _warmup("model", "done", detail="(generation error)")
                 if self.is_generation_cancelled():
                     was_cancelled = True
                     _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="cancelled")
@@ -13923,6 +14230,73 @@ class ChatMixin:
                 _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="action")
                 _persist_round_state()
                 continue
+
+            # ── 🚫 ASK-FOR-CODE GUARD (small-model refusal to scout) ──
+            # A 4B model often replies "Please provide the code…" and closes
+            # with <done/> even though it sits INSIDE the workspace with the
+            # read tools mounted. That answer is a non-answer: nudge it, up to
+            # 2 times, to actually call tool_list_files / tool_read_file.
+            try:
+                _at_text = scrub_processing_and_status_blocks(
+                    (ss.get_clean_text_so_far() or "")[current_content_length:]
+                ).strip()
+                _dbg(
+                    "[ask-for-code guard] reached: "
+                    f"text_len={len(_at_text)} "
+                    f"regex={bool(_at_text and _ASK_USER_FOR_CODE_RE.search(_at_text))} "
+                    f"dispatched={bool(ss.was_action_dispatched())} "
+                    f"trigger={bool(getattr(ss, 'tool_trigger', None))} "
+                    f"active_tools={len(active_tools or {})}"
+                )
+                if (
+                    _at_text
+                    and _ASK_USER_FOR_CODE_RE.search(_at_text)
+                    and not ss.was_action_dispatched()
+                    and not getattr(ss, "tool_trigger", None)
+                    and active_tools
+                ):
+                    _read_tools = [
+                        n for n in active_tools
+                        if _READ_EVIDENCE_TOOL_RE.search(str(n))
+                    ]
+                    if _read_tools:
+                        _ask_n = int(getattr(self, "_ask_code_nudges", 0))
+                        if _ask_n < 2:
+                            object.__setattr__(self, "_ask_code_nudges", _ask_n + 1)
+                            ASCIIColors.warning(
+                                f"[ChatMixin] Model asked the user for code while "
+                                f"{len(_read_tools)} read tool(s) are mounted — "
+                                f"injecting scout correction ({_ask_n + 1}/2)."
+                            )
+                            virtual_history.append(SimpleNamespace(
+                                sender_type="assistant",
+                                content=_at_text[:1500] or "[asked the user for code]",
+                            ))
+                            virtual_history.append(SimpleNamespace(
+                                sender_type="user",
+                                content=(
+                                    "[SYSTEM: INVALID ANSWER — YOU ASKED THE USER FOR CODE YOU "
+                                    "CAN READ YOURSELF. You are INSIDE the workspace. Do NOT "
+                                    "ask the user to paste a file or say where the code is. "
+                                    f"You have these read tools mounted: {', '.join(_read_tools[:6])}. "
+                                    "Call them NOW (e.g. `<tool name=\"tool_list_files\"><path>.</path></tool>` "
+                                    "or `<tool name=\"tool_show_workspace_tree\"><path>.</path></tool>`) "
+                                    "and answer from what you actually read.]"
+                                ),
+                            ))
+                            _emit_round_event(MSG_TYPE.MSG_TYPE_ROUND_END, status="action")
+                            try:
+                                _persist_round_state()
+                            except Exception:
+                                pass
+                            continue
+                        else:
+                            ASCIIColors.error(
+                                "[ChatMixin] Ask-for-code guard exhausted (2 nudges) — "
+                                "allowing the turn to end."
+                            )
+            except Exception as _ask_guard_exc:
+                _dbg(f"[ask-for-code guard] EXCEPTION: {type(_ask_guard_exc).__name__}: {_ask_guard_exc}")
 
             # ── 🏁 TERMINATION TAG PROTOCOL ──
             # The <done/> tag is sovereign: any round ending in <done/> terminates
@@ -15608,6 +15982,50 @@ class ChatMixin:
                         flags=re.DOTALL | re.IGNORECASE,
                     )
 
+                    # ── ⊘ EMPTY-ARGUMENTS SELF-HEAL GUARD (XML path) ──
+                    # Mirrors the native-path guard: when the XML call omits
+                    # REQUIRED parameters, do NOT dispatch (the tool dead-ends on
+                    # its own "parameter is empty" error). Feed a schema-derived
+                    # correction instead so the model retries correctly.
+                    _xml_missing = _missing_required_tool_params(
+                        active_tools.get(tool_name), tool_params
+                    ) if active_tools else []
+                    if _xml_missing:
+                        _xm_hints: List[str] = []
+                        for _entry in ((active_tools.get(tool_name) or {}).get("parameters") or []):
+                            if not isinstance(_entry, Mapping):
+                                continue
+                            _pn = _entry.get("name")
+                            if _pn in _xml_missing:
+                                _pt = str(_entry.get("type", "string") or "string")
+                                _pd = str(_entry.get("description", "") or "").strip()
+                                _xm_hints.append(
+                                    f"`{_pn}` ({_pt})" + (f": {_pd}" if _pd else "")
+                                )
+                        _xm_hint_text = ("; ".join(_xm_hints) if _xm_hints
+                                         else ", ".join(f"`{n}`" for n in _xml_missing))
+                        _xm_err = (
+                            f"EMPTY ARGUMENTS BLOCKED: `<tool name=\"{tool_name}\">` arrived without its "
+                            f"required parameter(s): {', '.join('`' + n + '`' for n in _xml_missing)}. "
+                            f"The tool was NOT executed. Re-issue the call with each required parameter "
+                            f"as its OWN child tag (e.g. `<{_xml_missing[0]}>value</{_xml_missing[0]}>`) — "
+                            f"available parameters: {_xm_hint_text}."
+                        )
+                        ASCIIColors.warning(
+                            f"[ChatMixin] XML empty-arguments call to '{tool_name}' blocked; "
+                            f"missing required: {_xml_missing}."
+                        )
+                        virtual_history.append(SimpleNamespace(
+                            sender_type="user",
+                            content=(
+                                f'<tool_result name="{tool_name}" status="FAILED">\n'
+                                f"{_xm_err}\n"
+                                f"</tool_result>\n\n"
+                                f"Re-issue the tool call now with the required parameters above."
+                            )
+                        ))
+                        continue
+
                     tool_res = None
                     _lcp_executed = False
 
@@ -15643,6 +16061,12 @@ class ChatMixin:
                                     _lcp_files_before = _snapshot_workspace(_lcp_cwd)
 
                                 try:
+                                    if _READ_EVIDENCE_TOOL_RE.search(str(tool_name or "")):
+                                        _ev = getattr(self, "_session_read_evidence", None)
+                                        if _ev is None:
+                                            _ev = set()
+                                            object.__setattr__(self, "_session_read_evidence", _ev)
+                                        _ev.add(str(tool_name))
                                     exec_kwargs = {
                                         "lollms_client_instance": self.lollmsClient,
                                         "discussion_instance": self,

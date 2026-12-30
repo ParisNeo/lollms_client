@@ -29,7 +29,7 @@ _GREP_BINARY_EXTS = {
 _IGNORED_DIRS = {
     ".git", ".svn", ".hg", "__pycache__", "node_modules", ".venv",
     "venv", ".idea", ".vscode", ".lollms", "build", "dist", ".next",
-    "env", ".env", ".lollms_code", ".lollms_metadata", "egg-info",
+    "env", ".env", ".lollms/lollms_code", ".lollms_metadata", "egg-info",
     "dist-info", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     "htmlcov", "site-packages", "artefacts_metadata",
 }

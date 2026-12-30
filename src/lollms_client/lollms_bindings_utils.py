@@ -14,6 +14,7 @@ BINDING_TYPES = {
     "ttv": "ttv_bindings",
     "mcp": "tools_bindings",
     "rag": "rag_bindings",
+    "secrets": "secret_bindings",
 }
 
 def list_bindings(binding_type: str = "llm", custom_bindings_dir: Union[Path, str, None] = None) -> List[str]:

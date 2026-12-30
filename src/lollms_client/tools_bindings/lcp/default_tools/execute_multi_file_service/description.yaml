@@ -3,7 +3,7 @@ title: Multi-File Local Service Runner
 author: ParisNeo & Lollms
 version: 1.0.0
 description: Concurrently launches and manages a Python backend (FastAPI/Uvicorn) and a companion HTML/JS front-end, handling port allocation and cleanup.
-input_parameters:
+global_input_parameters:
   - name: backend_file
     type: str
     description: Filename of the Python backend (default "main.py").

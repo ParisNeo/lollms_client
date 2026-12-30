@@ -576,42 +576,6 @@ def run_sub_agent(
     """
     Runs one worker through the standard discussion.chat() engine.
 
-    The worker is a LEAF executor: it is constructed with the locked-down
-    ``_build_worker_capabilities()`` flags, so it cannot spawn further
-    sub-agents regardless of what the ``<agent>`` tag body asks for.
-
-    Streams to the user:
-      1. <processing type="agent_spawn"> block announcing the spawn.
-      2. The worker's live chunks (relayed verbatim through the callback).
-      3. A closing status block with the sealed report digest.
-
-    Returns the sealed run record:
-      {"agent_tag": str, "report_envelope": str, "files": [...], "success": bool}
-    """
-    from lollms_client.lollms_agentic.prompts import WORKER_SYSTEM_PROMPT
-    from lollms_client.lollms_personality.lollms_personality import LollmsPersonality
-) -> Dict[str, Any]:
-    """
-    Runs one worker through the standard discussion.chat() engine.
-
-    The worker is a LEAF executor: it is constructed with the locked-down
-    ``_build_worker_capabilities()`` flags, so it cannot spawn further
-    sub-agents regardless of what the ``<agent>`` tag body asks for.
-
-    Streams to the user:
-      1. <processing type="agent_spawn"> block announcing the spawn.
-      2. The worker's live chunks (relayed verbatim through the callback).
-      3. A closing status block with the sealed report digest.
-
-    Returns the sealed run record:
-      {"agent_tag": str, "report_envelope": str, "files": [...], "success": bool}
-    """
-    from lollms_client.lollms_agentic.prompts import WORKER_SYSTEM_PROMPT
-    from lollms_client.lollms_personality.lollms_personality import LollmsPersonality
-) -> Dict[str, Any]:
-    """
-    Runs one worker through the standard discussion.chat() engine.
-
     The worker is a LEAF executor: it receives the locked-down
     ``_build_worker_capabilities()`` flags, which disable sub-agent spawning
     entirely. A sub-agent therefore cannot recursively spawn more sub-agents,
@@ -744,12 +708,9 @@ def run_sub_agent(
             # personality's capabilities, this call-time flag keeps the
             # sub-agent's tool registry free of sub-agent spawning tools.
             enable_computer_use=False,
-            enable_forms=False,
-            orchestrator_mode=False,
             # Defence-in-depth: even if a future refactor loosens the worker
             # persona's capabilities, these call-time flags keep the
             # sub-agent's registry free of sub-agent spawning tools.
-            enable_computer_use=False,
             allow_computer_use=False,
             builtin_tools_activation_list=None,
             event_mode=event_mode,

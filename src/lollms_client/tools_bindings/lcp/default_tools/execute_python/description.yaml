@@ -46,7 +46,13 @@ description: >
             discussion-wide "always" grant already covers it), and in
             "full_access" it is unrestricted. Under "strict" this dict is
             IGNORED (strict refuses all risky code).
-  Recognized families: "network", "process", "filesystem", "env", "delete".
+  Recognized families: "network", "process", "filesystem", "env", "delete",
+  "install".
+  The "install" family governs the PIP-INSTALL surface: true auto-approves
+  package installation (no prompt), false hard-blocks it, omitted keeps the
+  existing operator-gated behaviour (see PIP_INSTALL_POLICY below).
+  In "full_access" mode no family check runs at all: the sandbox is off and
+  installs happen directly in the host Python environment, unpatched.
   The dict is consulted ONLY in "safe" mode. A discussion-wide grant (an
   earlier "always" answer) OVERRIDES an omitted (undeclared) family, but does
   NOT override an explicit `false`. Deletions always re-prompt unless the
@@ -71,7 +77,7 @@ description: >
   toolset's own dependency helpers (`install_missing_dependencies([...])` /
   pipmaster) where available; use a raw `pip install` only when that path is
   unavailable.
-input_parameters:
+global_input_parameters:
   - name: code
     type: str
     description: "The raw Python source code. For tool_create_and_execute_python_file: the COMPLETE program to write to disk and run (preferred for substantial code). For tool_execute_python_code: a SHORT, punctual, throwaway snippet only (nothing is written to disk)."

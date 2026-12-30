@@ -102,6 +102,16 @@ class MCPServerSpec:
         security:          Normalised security posture dict — always contains
                            every key in :data:`_DEFAULT_SECURITY`.
         timeout_seconds:   Per-request timeout hint for the transport layer.
+        auth:              Reference-based auth declaration (never a literal
+                           credential). Recognised keys: ``type`` (bearer /
+                           api_key / oauth_introspect / custom), ``secret_ref``
+                           (canonical pointer into the secret subsystem),
+                           ``profile`` (optional security-profile override) and
+                           ``header_name`` (optional header to inject into).
+        secret_refs:       Convenience list of every ref declared in ``auth`` or
+                           in a ``${secret:<key>}`` placeholder. Purely for
+                           introspection / diagnostics; the actual resolution is
+                           done at tool-call time by the secret subsystem.
     """
 
     server_id: str
@@ -117,6 +127,8 @@ class MCPServerSpec:
     headers: Dict[str, str] = field(default_factory=dict)
     security: Dict[str, Any] = field(default_factory=lambda: dict(_DEFAULT_SECURITY))
     timeout_seconds: int = 30
+    auth: Dict[str, Any] = field(default_factory=dict)
+    secret_refs: List[str] = field(default_factory=list)
 
     # ── Convenience projections ────────────────────────────────────────────
 
@@ -148,6 +160,8 @@ class MCPServerSpec:
             "headers": dict(self.headers),
             "security": dict(self.security),
             "timeout_seconds": self.timeout_seconds,
+            "auth": dict(self.auth),
+            "secret_refs": list(self.secret_refs),
         }
 
 
@@ -237,6 +251,116 @@ def _coerce_str_list(raw: Any, *, field_name: str) -> List[str]:
     return [str(v) for v in raw if v is not None]
 
 
+#: Header slots whose literal value is scrutinized for credential-looking
+#: content — the same names the MCP binding guards at runtime.
+_HEADER_SLOTS_WITH_CREDENTIAL_RISK = ("authorization", "x-api-key", "cookie", "proxy-authorization")
+
+#: Pattern for ``${...}`` placeholders. We DO NOT expand them here — that is
+#: the secret subsystem's job at resolve time. This only matches them so we
+#: can declare them as ``secret_refs`` for introspection.
+_PLACEHOLDER_RE = re.compile(r"\$\{([^{}]+)\}")
+
+
+def _normalise_auth_block(raw: Any) -> Dict[str, Any]:
+    """Deep-normalise the ``auth`` mapping (see :class:`MCPServerSpec`)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise MCPConfigError("'auth' must be a mapping")
+    normalised: Dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None:
+            continue
+        normalised[str(key)] = value
+    # ``type`` is the only required key when a block is present.
+    auth_type = normalised.get("type")
+    if auth_type is not None:
+        auth_type = str(auth_type).strip().lower()
+        if auth_type not in ("bearer", "api_key", "oauth_introspect", "custom"):
+            raise MCPConfigError(
+                f"auth.type must be one of bearer|api_key|oauth_introspect|custom, "
+                f"got {auth_type!r}"
+            )
+        normalised["type"] = auth_type
+    # Reference-based flags — the manifest MUST NOT carry a literal credential.
+    for key in ("token", "key", "api_key"):
+        if normalised.get(key):
+            raise MCPConfigError(
+                f"auth.{key} is a literal credential — forbidden in a handbag. "
+                f"Use auth.secret_ref instead."
+            )
+    return normalised
+
+
+def _reject_inline_credentials_in_headers(server_id: str, headers: Dict[str, str]) -> None:
+    """Refuse a handbag that carries a raw credential in a sensitive header."""
+    try:
+        from lollms_client.secret_bindings._redaction import is_secret_like_value
+    except Exception:
+        is_secret_like_value = None  # type: ignore[assignment]
+
+    for name, value in (headers or {}).items():
+        if name.lower() not in _HEADER_SLOTS_WITH_CREDENTIAL_RISK:
+            continue
+        if not value:
+            continue
+        # ``${...}`` placeholders are fine — they are references, not secrets.
+        if _PLACEHOLDER_RE.search(value):
+            continue
+        # A bare ``Bearer`` prefix in a value that IS the credential → reject.
+        if (is_secret_like_value and is_secret_like_value(value)) or _looks_like_credential(value):
+            raise MCPConfigError(
+                f"header '{name}' for server '{server_id}' carries a literal "
+                f"credential — forbidden in a handbag. Move the credential into "
+                f"the secret subsystem and use auth.secret_ref (or a "
+                f"${{secret:<key>}} placeholder)."
+            )
+
+
+def _looks_like_credential(value: str) -> bool:
+    """Lightweight heuristic for credentials that slip through the pattern list."""
+    if not value:
+        return False
+    v = value.strip()
+    lowered = v.lower()
+    if lowered.startswith(("bearer ", "basic ")):
+        return True
+    # A plain "XXXX" of suspicious length in an auth-looking header.
+    if len(v) >= 24 and all(ch.isalnum() or ch in "-_" for ch in v):
+        return True
+    return False
+
+
+def _collect_secret_refs(auth: Dict[str, Any], headers: Dict[str, str]) -> List[str]:
+    """Return every secret reference declared in *auth* or placeholder headers."""
+    refs: List[str] = []
+    seen: set[str] = set()
+
+    def _add(ref: Any) -> None:
+        if not ref:
+            return
+        s = str(ref).strip()
+        if not s or s in seen:
+            return
+        seen.add(s)
+        refs.append(s)
+
+    _add(auth.get("secret_ref"))
+    # ``header_name`` is not a ref; profile is not a secret key (it's a profile
+    # label) — only collect placeholder refs inside header values.
+    for value in (headers or {}).values():
+        if not isinstance(value, str):
+            continue
+        for match in _PLACEHOLDER_RE.finditer(value):
+            inner = match.group(1).strip()
+            # ``${secret:...}`` and ``${VAR}`` both count as references.
+            if inner.startswith("secret:"):
+                _add(inner[len("secret:"):])
+            elif inner.isupper() or ":" in inner:
+                _add(inner)
+    return refs
+
+
 def parse_mcp_manifest(path: Path) -> MCPServerSpec:
     """Parses exactly one MCP manifest file into a validated :class:`MCPServerSpec`.
 
@@ -296,6 +420,14 @@ def parse_mcp_manifest(path: Path) -> MCPServerSpec:
     title = str(data.get("title") or server_id)
     description = str(data.get("description") or "").strip()
 
+    # ── Reference-based auth (§4 of the secure-MCP plan) ────────────────
+    # The YAML carries SECRET REFERENCES (`secret_ref` / `profile`), never a
+    # credential value. The literal-value check below refuses the manifest if
+    # a caller tried to smuggle a real secret in the obvious header slots.
+    auth = _normalise_auth_block(data.get("auth"))
+    _reject_inline_credentials_in_headers(server_id, headers)
+    secret_refs = _collect_secret_refs(auth, headers)
+
     return MCPServerSpec(
         server_id=server_id,
         source_path=path,
@@ -310,6 +442,8 @@ def parse_mcp_manifest(path: Path) -> MCPServerSpec:
         headers=headers,
         security=security,
         timeout_seconds=timeout,
+        auth=auth,
+        secret_refs=secret_refs,
     )
 
 

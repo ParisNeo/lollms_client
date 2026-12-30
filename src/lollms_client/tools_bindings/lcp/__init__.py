@@ -2041,6 +2041,17 @@ sub-attributes must be feature-checked for None.
                 "name": ("tool_name", "program", "binary", "exe",
                          "executable", "target", "query", "cmd", "command"),
                 "path": ("file", "filepath", "file_path", "target", "filename"),
+                # Directory-scoped tools declare `directory` or `folder`, but
+                # the model habitually emits `path` / `dir` / `folder_name`.
+                "directory": ("path", "dir", "folder", "folder_name",
+                              "file", "filepath", "file_path", "target"),
+                "folder": ("path", "dir", "directory", "folder_name",
+                           "file", "filepath", "file_path", "target"),
+                # File-scoped tools declare `file_name`; models emit `file`,
+                # `path` or `filename`. Mapping these avoids relying on the
+                # greedy lone-payload fallback (which silently guesses).
+                "file_name": ("file", "path", "filepath", "file_path",
+                              "filename", "target"),
             }
             for _pname, _aliases in _PARAM_ALIASES.items():
                 if _pname in params:
@@ -2160,14 +2171,11 @@ sub-attributes must be feature-checked for None.
             if len(_missing_required) == 1:
                 _target = _missing_required[0]
                 _consumed = set(clean_params.keys()) | _HOST_INJECTED
-                _candidates = [
-                    (k, v) for k, v in params.items()
-                    if k not in _consumed
-                    and k not in sig.parameters
-                    and k not in ("env", "tool_context", "lollms_client_instance",
-                                  "user_interaction_handler", "discussion_instance")
-                    and isinstance(v, str) and v.strip()
-                ]
+                # A value that looks like markup (nested <tool ...> tags, XML
+                # fragments, or a multi-line blob) is NEVER a legitimate scalar
+                # argument — it is a model that stuffed several tool calls into
+                # one field. Binding it produces a nonsense filename like
+                # "<file='x'>
                 if len(_candidates) == 1:
                     _src_key, _src_val = _candidates[0]
                     clean_params[_target] = _src_val
@@ -2183,10 +2191,22 @@ sub-attributes must be feature-checked for None.
                     for n in _missing_required
                 )
                 _emitted = ", ".join(sorted(clean_params.keys())) or "<none>"
+                # An EMPTY string value under an alias key (e.g. {"file": ""}) is
+                # the classic small-model failure: it emits the key but no value.
+                # Name the empty keys too, so the model knows its payload was
+                # present-but-blank rather than absent.
+                _blank = [k for k, v in params.items()
+                          if k not in clean_params
+                          and isinstance(v, str) and not v.strip()]
+                _blank_note = (
+                    f" (empty value(s) supplied for: {', '.join(sorted(_blank))})"
+                    if _blank else ""
+                )
                 _msg = (
                     f"Tool '{tool_name}' was called without required parameter(s): "
-                    f"{_declared}. You supplied: {_emitted}. "
-                    f"Re-issue the call with ALL required parameters populated."
+                    f"{_declared}{_blank_note}. You supplied: {_emitted}. "
+                    f"Re-issue the call with ALL required parameters populated with a real value "
+                    f"(an empty string is not a valid value)."
                 )
                 ASCIIColors.warning(f"[LCP execute_tool] ⚠️ {_msg}")
                 return {

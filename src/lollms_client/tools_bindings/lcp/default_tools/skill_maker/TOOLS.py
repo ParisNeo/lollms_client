@@ -198,7 +198,7 @@ def _candidate_skill_roots(env: Any) -> List[Path]:
     if not roots:
         for candidate in (
             Path.home() / ".lollms_client" / "skills",
-            Path.cwd() / ".lollms_code" / "skills",
+            Path.cwd() / ".lollms/lollms_code" / "skills",
         ):
             if candidate.exists():
                 try:

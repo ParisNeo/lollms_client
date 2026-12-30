@@ -1996,6 +1996,7 @@ def create_shell_personality(
 
     ASCIIColors.rich_print("  [dim]🧠 Loading handbag & building personality...[/dim]", end="")
     personality = LollmsPersonality.from_handbag(config.handbag_path, lollms_client=client)
+    personality.drone_name = "lollms_shell"
     personality.lollms_client = client
     personality.capabilities = caps
     personality.max_tokens_per_turn = config.max_tokens_per_turn
@@ -2713,14 +2714,20 @@ def _stage_image_file(attached: _AttachedImages, raw_path: str) -> bool:
 
 
 def _model_supports_vision(client: LollmsClient) -> bool:
-    """Best-effort probe: can the active binding consume image blocks?"""
+    """Best-effort probe: can the active binding consume image blocks?
+
+    Prefers the authoritative ``has_vision_capability()`` accessor (which
+    honours the active model profile's declared vision flag); raw attribute
+    probes are OR-ed fallbacks only.
+    """
     try:
-        if hasattr(client, "llm") and hasattr(client.llm, "supports_vision"):
-            return bool(client.llm.supports_vision)
-        if hasattr(client, "supports_vision"):
-            return bool(client.supports_vision)
         if hasattr(client, "has_vision_capability"):
-            return bool(client.has_vision_capability())
+            if bool(client.has_vision_capability()):
+                return True
+        if hasattr(client, "llm") and getattr(client.llm, "supports_vision", False):
+            return bool(client.llm.supports_vision)
+        if getattr(client, "supports_vision", False):
+            return bool(client.supports_vision)
     except Exception:
         return False
     return False

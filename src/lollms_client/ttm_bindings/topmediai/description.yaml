@@ -7,7 +7,7 @@ description: |
   This service provides a simple and fast way to generate music from a text prompt.
   The API is synchronous, returning the result in a single request.
 
-input_parameters:
+global_input_parameters:
   - name: "api_key"
     type: "str"
     default: ""

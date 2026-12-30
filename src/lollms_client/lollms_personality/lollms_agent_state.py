@@ -76,7 +76,7 @@ _INTERNAL_ARTEFACT_NAMES = frozenset({
     "user.md",
     "turn_checkpoint.json",
 })
-_INTERNAL_ARTEFACT_DIR = ".lollms_code"
+_INTERNAL_ARTEFACT_DIR = ".lollms/lollms_code"
 
 
 def is_internal_artefact_title(title: Optional[str]) -> bool:
@@ -1210,7 +1210,9 @@ class _AgentStreamState:
                             "stream_complete": False
                         })
                     if self._event_mode in (EventMode.PROCESSING_TAG_MODE, EventMode.MIXED_MODE):
-                        self._cb(f'\n🔧 Detected SEARCH/REPLACE patch for {art_title}...\n', MSG_TYPE.MSG_TYPE_CHUNK, {
+                        # Signal patch mode via metadata only — never emit visible text
+                        # into the streamed block (would corrupt the rendered diff).
+                        self._cb("", MSG_TYPE.MSG_TYPE_CHUNK, {
                             "was_processed": True,
                             "event_type": "artifact_mode_switch",
                             "artifact_title": art_title,
@@ -1902,9 +1904,14 @@ class _AgentStreamState:
         attr_tool_name = None
         attr_params = {}
         if tool_tag_attrs:
-            name_m = re.search(r'name=["\']([^"\']+)["\']', tool_tag_attrs, re.IGNORECASE)
+            # Quote-safe extraction: the value may be a call expression with
+            # inner quotes (`tool_show_workspace_tree(folder='')`).
+            name_m = re.search(
+                r'\bname\s*=\s*(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')',
+                tool_tag_attrs, re.IGNORECASE,
+            )
             if name_m:
-                attr_tool_name = name_m.group(1).strip()
+                attr_tool_name = (name_m.group(1) or name_m.group(2) or "").strip()
             param_m = re.search(r'parameters=["\']([^"\']*)["\']', tool_tag_attrs, re.IGNORECASE)
             if param_m:
                 raw_param_attr = param_m.group(1).strip()
@@ -2478,9 +2485,28 @@ class _AgentStreamState:
             tag_open_m = re.search(r'<tool\b([^>]*)>', t_xml, re.IGNORECASE)
             t_name = ""
             if tag_open_m:
-                nm = re.search(r'name=["\']([^"\']+)["\']', tag_open_m.group(1), re.IGNORECASE)
+                _tag_attrs = tag_open_m.group(1) or ""
+                # Quote-safe extractor (see _try_complete_tool) — recovers a
+                # call-expression head like tool_x(folder='') intact.
+                nm = re.search(
+                    r'\bname\s*=\s*(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')',
+                    _tag_attrs, re.IGNORECASE,
+                )
                 if nm:
-                    t_name = nm.group(1).strip()
+                    t_name = (nm.group(1) or nm.group(2) or "").strip()
+                    # Normalise a call-expression head into name + params here
+                    # too (the sweep does not go through parse_tool_call).
+                    try:
+                        from lollms_client.lollms_tool_call_format import (
+                            _normalize_call_expression_head,
+                        )
+                        t_name, head_params = _normalize_call_expression_head(t_name)
+                    except Exception:
+                        head_params = {}
+                else:
+                    head_params = {}
+            else:
+                head_params = {}
             inner_json = self._extract_balanced_json(t_xml)
             if inner_json:
                 try:
@@ -2492,7 +2518,12 @@ class _AgentStreamState:
                 except Exception:
                     pass
             elif t_name:
-                self.completed_actions.append({"type": "tool", "json": json.dumps({"name": t_name, "parameters": {}})})
+                # No JSON body: emit the call with any params recovered from a
+                # call-expression head (e.g. tool_x(folder='')).
+                self.completed_actions.append({
+                    "type": "tool",
+                    "json": json.dumps({"name": t_name, "parameters": head_params or {}}),
+                })
                 self._action_dispatched = True
             content_unfenced = content_unfenced.replace(m.group(0), "")
 

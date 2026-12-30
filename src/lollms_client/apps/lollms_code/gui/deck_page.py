@@ -83,7 +83,7 @@ def _get_workspace_meta(path_str: str) -> Dict[str, Any]:
             return meta
 
         meta["exists"] = True
-        sandbox_dir = p / ".lollms_code"
+        sandbox_dir = p / ".lollms/lollms_code"
         meta["has_sandbox"] = sandbox_dir.exists() and sandbox_dir.is_dir()
 
         git_dir = p / ".git"

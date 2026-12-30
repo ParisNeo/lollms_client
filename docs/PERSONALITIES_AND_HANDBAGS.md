@@ -356,6 +356,42 @@ A `SKILL.md` may declare in its YAML frontmatter whether the file is safe to ove
 
 Newly **generated** skills are emitted with `modifiable: true` by `tool_create_skill` so they remain overwritable across round-trips. Skill `update_skill` rewrites the exact `skill.file_path` — whether it lives in the handbag, an `extra_skills_dirs` entry, or the app-supplied `skills_dir` — never a copy in `skills_output_path`.
 
+#### Skill reference sub-files (`references/`)
+
+A skill can ship **deep documentation** beside its `SKILL.md` — spec sheets, long guides, data tables — as
+plain files under a `references/` subfolder inside the skill's folder:
+
+```
+my_skill/
+  SKILL.md                # the compact, always-loaded skill body
+  references/
+    guide.md              # long-form docs — pulled in on demand
+    nested/table.md       # references may be nested
+```
+
+This is **progressive disclosure**: the `references/` files are **not** inlined into the system prompt
+(they would blow the context budget), and the model chooses what to pull in. Two tools expose the folder:
+
+| Tool | Uses | Description |
+| :--- | :--- | :--- |
+| `tool_list_skill_references` | `title` | Enumerate the reference files under `references/` (relative path + byte size). |
+| `tool_read_skill_reference` | `title`, `path` | Read one reference file's text (relative path from the list). Truncated at 60 000 chars with an explicit marker. |
+
+Both tools are **only offered to the model when at least one ACTIVE (visible) skill has a non-empty
+`references/` folder** — so they never advertise a no-op. After `tool_load_skill` promotes a skill to
+`visible`, they become available on the next round and the load receipt names the reference count.
+
+**Path confinement**: the read is strictly confined to `<skill folder>/references/`. Relative escapes
+(`../SKILL.md`), absolute paths, and symlinks pointing outside the folder are refused — the tool returns
+an error rather than reading arbitrary paths.
+
+```python
+# Programmatic access (same code the tool delegates to)
+refs = personality.skills_manager.list_skill_references("my_skill")     # [{"path": …, "size": …}]
+doc  = personality.skills_manager.read_skill_reference("my_skill", "guide.md")
+#   {"path": "guide.md", "content": "…", "truncated": False, "size": 1234}
+```
+
 ### Using the personality in a discussion
 
 ```python
