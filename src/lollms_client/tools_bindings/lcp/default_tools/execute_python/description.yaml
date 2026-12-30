@@ -63,6 +63,19 @@ description: >
   - autonomy_level controls the SANDBOX ("full_access" disables it entirely).
   - family_permissions controls PROMPTS per operation family (sandbox stays on).
 
+  AUTHORIZED FOLDERS (host_tool_configs["execute_python"]["authorized_folders"]):
+  An optional list of directory paths that widens the sandbox PATH SCOPE in
+  "safe" and "strict" modes. Directories in this list are treated exactly like
+  the workspace: the sandbox path guard permits reads and writes inside them,
+  and the risky-path detector does not flag absolute path literals that resolve
+  into them. Outside the workspace AND outside the authorized folders, the
+  path guard still blocks as before. In "full_access" the sandbox is off, so
+  the list is moot (everything is already open). This is a SCOPE control, not a
+  permission: a risky OPERATION family (network / process / delete / ...) inside
+  an authorized folder still follows the autonomy_level + family_permissions
+  ladder. Example:
+    host_tool_configs["execute_python"]["authorized_folders"] = ["C:/data/shared"]
+
   DEPRECATED: `auto_approve_python=true` is a legacy alias for "approve every
   family". The chat layers translate it into family_permissions={all families:
   true} — it does NOT disable the sandbox (that is autonomy_level="full_access")

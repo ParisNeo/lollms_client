@@ -59,7 +59,7 @@ types are callback-mode-only (`FULL_CALLBACK_MODE` / `MIXED_MODE`).
 | `live_tool_chunk: True` | A fragment of a raw tool-call tag being streamed (not for display). |
 | `tool_progress: True` | Intermediate output from a long-running tool (see section 4). |
 | `event_type: "..."` | Sub-classification of a processed chunk (`artifact_start`, `artifact_chunk`, `artifact_complete`, `symbol_detected`, `artifact_mode_switch`, `warmup`, ...). |
-| `warmup: True` | Mirrors a `MSG_TYPE_WARMUP` stage as a processed chunk (tag modes only). Accompanied by `stage`, `status`, `round_id`, `elapsed_s`. |
+| `warmup: True` | Mirrors a `MSG_TYPE_WARMUP` stage as a processed chunk (tag modes only). Accompanied by `stage`, `status`, `round_id`, `elapsed_s`. The chunk text is a self-contained `<warmup …>label</warmup>` tag (see §2.1.1). |
 
 ### 2.1.1 Warm-up narration (pre-first-token)
 
@@ -89,13 +89,60 @@ Routing by mode (handled by the single `_emit_warmup` gateway):
 | Mode | What the renderer receives |
 | :--- | :--- |
 | `FULL_CALLBACK_MODE` | `MSG_TYPE_WARMUP` event, `text` = human label, `meta` = stage dict |
-| `MIXED_MODE` | `MSG_TYPE_WARMUP` event **and** a processed chunk (`event_type="warmup"`) |
-| `PROCESSING_TAG_MODE` | only the processed chunk (`was_processed=True`, `event_type="warmup"`) |
+| `MIXED_MODE` | `MSG_TYPE_WARMUP` event **and** a processed chunk carrying the `<warmup>` tag (`event_type="warmup"`) |
+| `PROCESSING_TAG_MODE` | only the processed chunk carrying the `<warmup>` tag (`was_processed=True`, `event_type="warmup"`) |
 | `SILENT_MODE` | nothing |
 
-`MSG_TYPE_WARMUP` is telemetry: it never enters `ai_msg.content` (the optional
+`MSG_TYPE_WARMUP` is telemetry: it never enters the answer text (the optional
 chunk mirror is stripped by `format_user_view`) nor `virtual_history`. Renderers
 must tolerate unknown `stage` values.
+
+#### The inline `<warmup>` tag (tag modes)
+
+In `PROCESSING_TAG_MODE` the app only reads the text stream, so the narration
+line is wrapped in a **dedicated `<warmup>` tag** instead of being pushed as raw
+text. The tag is a self-contained line: attributes carry the structured fields,
+the body carries the human-readable label.
+
+```xml
+<warmup stage="rag" status="done" round_id="1" elapsed_s="1.204" detail="(3 source(s))">Searching your documents… (3 source(s))</warmup>
+```
+
+| Attribute | Meaning |
+| :--- | :--- |
+| `stage` | stage id (`memory`, `rag`, `web_search`, `context`, `tools`, `prompt`, `compression`, `model`, `first_token`, ...) |
+| `status` | `start` \| `done` \| `ready` |
+| `round_id` | agentic round the stage belongs to (omitted before the loop) |
+| `progress` | optional 0.0–1.0 hint (omitted when the emitter supplied none) |
+| `elapsed_s` | seconds since the turn started preparing (omitted when 0) |
+| `detail` | optional human-readable suffix (omitted when empty) |
+
+Tag contract:
+
+- The tag always occupies **its own line** (a trailing `\n` is emitted) so a line
+  parser can match it without splitting answer text.
+- Attribute values and the body are XML-escaped (`&amp;`, `&quot;`, `&lt;`…);
+  unescape them before display.
+- The body is the **already-composed human label** (stage message + detail), so
+  a renderer that shows only the body needs no stage mapping.
+- The chunk that carries the tag also has `meta["was_processed"]=True`,
+  `meta["event_type"]="warmup"` and `meta["warmup"]=True`; a tag parser and a
+  meta-driven renderer are both valid.
+- The tag never survives into the stored message: `format_user_view` strips
+  `<warmup …>…</warmup>` (and any orphan opener/closer) from `ai_msg.content`.
+- In `MIXED_MODE` the tag line accompanies the `MSG_TYPE_WARMUP` event — render
+  **one** of the two channels, never both.
+
+```python
+WARMUP_TAG_RE = re.compile(r"<warmup\b([^>]*)>(.*?)</warmup>", re.DOTALL | re.IGNORECASE)
+
+def on_chunk(text: str, msg_type, meta: dict) -> None:
+    if meta.get("event_type") == "warmup":
+        label = html.unescape(text.strip())          # tag line, machine-readable
+        bar.set_label(label)
+        return
+    answer_pane.append(text)
+```
 
 #### Full `meta` shape
 
@@ -191,7 +238,7 @@ Full `meta` shapes are documented inline in `lollms_types.py`. Summary:
 | `MSG_TYPE_ARTEFACT_CHUNK` / `_DONE` | raw artifact content on a separate stream | `title`, `content`/`chunk`, `art_type`, `is_patch` |
 | `MSG_TYPE_NOTE_CHUNK` / `_DONE`, `MSG_TYPE_SKILL_CHUNK` / `_DONE`, `MSG_TYPE_WIDGET_CHUNK` / `_DONE` | raw content of note / skill / widget blocks | see `lollms_types.py` |
 | `MSG_TYPE_INFO` | progress / tool output (callback mode) | `tool_progress: True` etc. |
-| `MSG_TYPE_WARMUP` | a pre-first-token preparation stage began / ended / the turn is waiting for the model | `stage` (`memory`/`rag`/`web_search`/`context`/`tools`/`prompt`/`compression`/`model`/`first_token`), `status` (`start`/`done`/`waiting`/`ready`), `detail`, `round_id`, `elapsed_s` |
+| `MSG_TYPE_WARMUP` | a pre-first-token preparation stage began / ended / the turn is waiting for the model | `stage` (`memory`/`rag`/`web_search`/`context`/`tools`/`prompt`/`compression`/`model`/`first_token`), `status` (`start`/`done`/`waiting`/`ready`), `detail`, `round_id`, `elapsed_s` — tag modes get the same data as an inline `<warmup>` tag (§2.1.1) |
 
 > **Callback events are telemetry**: they never enter the message content or the
 > virtual history, and are suppressed in `SILENT_MODE`.
@@ -225,17 +272,98 @@ canonical enum. Call it once at the edge of your app.
 
 ---
 
-## 4. Tool-progress channel
+## 4. Tool-progress channel (live tool output)
 
-A long-running tool calls `ToolContext.emit_progress(text, meta)`. The runtime
-routes the output by active mode:
+A long-running tool calls `ToolContext.emit_progress(text, meta)` — **once per
+output line** (plus a heartbeat line and a stdout replay on completion; see
+`tools_bindings/lcp/default_tools/execute_python/TOOLS.py`). The runtime routes
+each call by active mode:
 
 | EventMode | Emitted as | `meta` |
 | :--- | :--- | :--- |
-| `PROCESSING_TAG_MODE` | `MSG_TYPE_CHUNK` | `{"tool_progress": True, "was_processed": True, "stream": ...}` |
+| `PROCESSING_TAG_MODE` | `MSG_TYPE_CHUNK` | `{"tool_progress": True, "was_processed": True, "stream": "stdout"|"stderr"|"status"}` |
 | `FULL_CALLBACK_MODE` | `MSG_TYPE_INFO` | `{"tool_progress": True, "stream": ...}` |
 | `MIXED_MODE` | both of the above | as above |
 | `SILENT_MODE` | nothing | — |
+
+### 4.1 The tag-mode tool block only opens with ONE status line
+
+In `PROCESSING_TAG_MODE` the framework opens the tool panel as a `processing`
+tag block whose **entire initial body is a single line**:
+
+```xml
+<processing type="tool" title="Tool Execution: tool_execute_python_file"
+            params="{&quot;file_name&quot;: &quot;run.py&quot;}">
+### 🔧 Tool Call: `tool_execute_python_file`
+* ⏳ Executing 'tool_execute_python_file'...
+</processing>
+```
+
+The live output lines are **NOT** injected into that block by the framework —
+they arrive afterwards as separate `MSG_TYPE_CHUNK` events with
+`was_processed=True, tool_progress=True` (one chunk per line). The block is only
+closed by a later `</processing>` chunk when the tool finishes.
+
+**➡️ A tag-mode renderer MUST accumulate the `tool_progress` chunks into the
+open tool panel itself.** A renderer that treats every `was_processed` chunk as
+"internal — drop it" will display exactly the collapsed one-line panel (title +
+`⏳ Executing '…'...`), with the live output never appearing.
+
+Pitfall #1 — filtering order. Check `tool_progress` **before** the generic
+`was_processed` skip:
+
+```python
+if msg_type == MSG_TYPE.MSG_TYPE_CHUNK:
+    if meta.get("tool_progress"):
+        tools.append_line(text)        # ← MUST run before the was_processed skip
+        return
+    if meta.get("was_processed"):
+        return                         # other machinery text (tags, status lines)
+    answer_pane.append(text)
+```
+
+Pitfall #2 — panel identity. `tool_progress` chunks do not repeat the tool name;
+route them to the **currently open** tool panel (the one opened by the latest
+`MSG_TYPE_TOOL_START` in callback modes, or by the latest
+`<processing type="tool">` opener in tag mode).
+
+### 4.2 Renderer recipe (live multi-line tool panel)
+
+```python
+class ToolPanel:
+    def __init__(self):
+        self.lines: list[str] = []
+        self._last_paint = 0.0
+
+    def append_line(self, line: str) -> None:
+        self.lines.append(line)
+        now = time.time()
+        if now - self._last_paint >= 0.25:        # throttle: repaint ≤ 4×/s
+            self.repaint("\n".join(self.lines))
+            self._last_paint = now
+
+    def finish(self, output: str, success: bool) -> None:
+        self.repaint(output)                      # authoritative final body
+```
+
+- **Throttle the repaint** (≈0.25 s). Re-sending the whole accumulated buffer on
+  every line is O(n²) over the websocket and jams the UI on chatty tools.
+- **`MSG_TYPE_TOOL_END.meta["output"]` is authoritative** — on end, replace the
+  live buffer with it (it may include lines the live stream throttled away).
+- **Params are available at start**: `MSG_TYPE_TOOL_START.meta["parameters"]`
+  (callback modes) or the `params="…"` attribute of the `processing` opener (tag
+  modes). Show them in the panel header so it is informative before the first
+  output line arrives.
+- **`stream` tells you the channel**: `stdout` / `stderr` (live output),
+  `status` (progress/heartbeat, e.g. `⏳ 'train.py' still running… (300s
+  elapsed, no timeout)`). Both are progress lines; styling them differently is
+  optional.
+
+Reference implementation (library's own GUI): `apps/lollms_code/gui/chat_page.py`
+— see `drain_queue()`: `ev.kind == "info"` with `tool_progress` appends to
+`output_lines` → `update_code_box(code_box, "\n".join(output_lines))` throttled
+at 0.25 s, and `ev.kind == "tool_end"` replaces the buffer with the final
+`output`.
 
 **Cancellation**: if the streaming callback returns `False` during progress, the
 tool receives that signal and should abort cooperatively.
@@ -260,6 +388,11 @@ event_mode = normalize_event_mode(user_choice)   # enum, int, or str
 
 def renderer(text: str, msg_type: MSG_TYPE, meta: dict) -> None:
     if msg_type == MSG_TYPE.MSG_TYPE_CHUNK:
+        # tool_progress MUST be handled before the was_processed skip:
+        # in tag mode it is the ONLY carrier of live tool output (see §4).
+        if meta.get("tool_progress"):
+            tools.append_line(text)
+            return
         if meta.get("was_processed"):
             return                      # machinery text in a tag-mode stream
         if meta.get("live_artifact_chunk"):
@@ -271,6 +404,8 @@ def renderer(text: str, msg_type: MSG_TYPE, meta: dict) -> None:
     if event_mode.has_callbacks:
         if msg_type == MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK:
             think_pane.append(text)
+        elif msg_type == MSG_TYPE.MSG_TYPE_INFO and meta.get("tool_progress"):
+            tools.append_line(text)     # live tool output (callback mode, §4)
         elif msg_type == MSG_TYPE.MSG_TYPE_TOOL_START:
             tools.show_start(meta["tool_name"], meta.get("parameters", {}))
         elif msg_type == MSG_TYPE.MSG_TYPE_TOOL_END:
@@ -308,12 +443,15 @@ every mode — only the *channel* changes.
 2. **`MSG_TYPE_CHUNK` is the only event guaranteed in all modes.** Every other
    type is callback-mode-only (`FULL_CALLBACK_MODE` / `MIXED_MODE`).
 3. **`was_processed=True` marks non-answer chunks** in tag modes — it never
-   appears on answer text.
+   appears on answer text. **Exception**: when `tool_progress=True` is also set,
+   the chunk is the live tool output and must be rendered in the tool panel
+   (§4) — check `tool_progress` BEFORE skipping `was_processed`.
 4. **Tags and callbacks are exclusive in pure modes, both in `MIXED_MODE`.**
    Use `has_tags` / `has_callbacks` to know which channel(s) will be fed.
 5. **Callback events never enter the message content or virtual history**, and
    are suppressed entirely in `SILENT_MODE`. The warm-up channel follows the
-   same rule (its tag-mode chunk mirror is stripped by `format_user_view`).
+   same rule (its tag-mode `<warmup>` tag mirror is stripped by
+   `format_user_view`).
 6. **Never raise from the callback**; returning `False` requests cancellation.
 
 ---

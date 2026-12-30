@@ -38,6 +38,13 @@ from lollms_client.lollms_utilities import to_int, to_float, _convert_to_bool
 _OPTIONAL_IMPORT_ERRORS: Dict[str, str] = {}
 
 
+def _get_zoo_hub():
+    """Import the HF zoo hub lazily (keeps binding importable on bare installs)."""
+    from . import zoo_hub  # type: ignore
+
+    return zoo_hub
+
+
 def _ensure_optional_dependencies() -> None:
     """Best-effort install of optional runtime dependencies via pipmaster."""
     try:
@@ -3240,6 +3247,80 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
         """Instance-level accessor delegating to the module-level :func:`get_zoo`."""
         return get_zoo(force_reload=force_reload)
 
+    def list_zoo_families(self) -> List[Dict[str, Any]]:
+        """Trusted GGUF provider families scouted by :meth:`refresh_zoo`.
+
+        Each entry carries ``key``, ``label``, ``orgs``, ``repo_patterns`` and a
+        short ``description``. These are the maintainers the live refresh path
+        knows how to query on Hugging Face.
+        """
+        return _get_zoo_hub().list_trusted_families()
+
+    def get_zoo_tree(self) -> Dict[str, Any]:
+        """Structured ``maintainer → family → model → quants`` view of the zoo.
+
+        Built from the current catalogue (:func:`get_zoo`), so it reflects both
+        curated entries and anything discovered by :meth:`refresh_zoo`.
+        """
+        return _get_zoo_hub().build_zoo_tree(self.get_zoo())
+
+    def refresh_zoo(
+        self,
+        families: Optional[Union[List[str], str]] = None,
+        write: bool = True,
+        token: Optional[str] = None,
+        max_repos: int = 60,
+        progress_callback: Optional[Callable[[dict], None]] = None,
+    ) -> Dict[str, Any]:
+        """Refresh the zoo from Hugging Face by scouting trusted families.
+
+        Scans the licensed provider families (unsloth, bartowski, mistralai,
+        ggml-org …) for repositories that ship llama.cpp-compatible GGUF
+        quantizations, merges the discovered quants into the current catalogue
+        (curated entries and their notes are preserved) and — when ``write`` is
+        true — persists the result back to ``zoo.yaml``.
+
+        Args:
+            families: Family keys to scout (None → every trusted family).
+            write: Persist the merged catalogue to ``zoo.yaml``.
+            token: Optional Hugging Face token (for gated/private repos).
+            max_repos: Upper bound of repositories scanned per organisation.
+            progress_callback: Optional progress sink.
+
+        Returns:
+            ``{"status": bool, "message": str, "stats": {...}}``.
+        """
+        hub = _get_zoo_hub()
+        if isinstance(families, str):
+            families = [f.strip() for f in families.split(",") if f.strip()] or None
+        try:
+            merged, stats = hub.refresh_zoo(
+                self.get_zoo(),
+                family_keys=families,
+                token=token,
+                max_repos=max_repos,
+                progress=progress_callback,
+            )
+            if write:
+                hub.write_zoo_yaml(Path(__file__).with_name("zoo.yaml"), merged)
+
+            global _ZOO_CACHE
+            with _ZOO_LOCK:
+                _ZOO_CACHE = merged
+
+            message = (
+                f"Zoo refreshed from {len(stats.get('families') or [])} family(ies): "
+                f"{stats.get('added', 0)} added, {stats.get('updated', 0)} updated."
+            )
+            if progress_callback:
+                progress_callback({"status": "success", "message": message})
+            return {"status": True, "message": message, "stats": stats}
+        except Exception as exc:  # pragma: no cover - network / env dependent
+            trace_exception(exc)
+            if progress_callback:
+                progress_callback({"status": "error", "message": str(exc)})
+            return {"status": False, "message": str(exc), "stats": {}}
+
     def _build_flat_zoo_catalog(self) -> List[Dict[str, Any]]:
         """Flatten ``zoo.yaml`` into a deterministic list of installable rows.
 
@@ -3292,6 +3373,8 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                         "name": variant.get("file") or entry.get("name") or model_id,
                         "model_name": entry.get("name") or model_id,
                         "repo": repo,
+                        "maintainer": entry.get("maintainer"),
+                        "family": entry.get("family"),
                         "filename": variant.get("file"),
                         "quant": variant.get("quant"),
                         "size_gb": variant.get("size_gb"),

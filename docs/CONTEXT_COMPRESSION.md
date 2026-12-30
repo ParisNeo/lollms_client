@@ -209,7 +209,20 @@ model size.
   `compress_context_with` relies on `self.lollmsClient`; ensure it is set.
 * **Artefacts vs history.** Compression folds *branch history* and unloads
   *pinned files / images*. It does not rewrite the contents of a single huge
-  artefact message — unload it instead.
+  artefact message — unload it instead. Unloading is **enacted**, not merely
+  planned: each dropped FULL artefact is demoted to `metadata` via
+  `set_visibility`, so the next prompt no longer re-injects its bytes (the file
+  stays discoverable in the tree with its schema).
+* **File sizing.** A FULL artefact is measured from its real body (inline
+  content → `physical_path` size → `_read_content_from_disk`). Raw registry
+  entries carry an empty `content` for text artefacts, so sizing them off the
+  registry alone reports 0 and silently disables the unload lever.
+* **Silent rounds.** The per-round transcript fold is a **no-op** when
+  `len(virtual_history) <= keep_recent` (8) — it emits no warm-up narration and
+  does not rebuild the wire context, so "Compressing conversation history…" only
+  appears when a fold actually happens. The wire context is rebuilt only when
+  the transcript length really changed (never compared against the assembled
+  `messages_list`, which also carries the system prompt and tool scaffolding).
 * **Branch scoping.** Only the active branch (ending at the branch tip) is
   touched; sibling branches keep their own markers and are compressed
   independently.

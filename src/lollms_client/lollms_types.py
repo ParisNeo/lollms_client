@@ -275,12 +275,28 @@ class MSG_TYPE(Enum):
     # -----------------
     # - FULL_CALLBACK_MODE : one MSG_TYPE_WARMUP event per stage, text=human
     #   readable label, meta={"stage", "round_id", "status", "progress", ...}.
-    # - MIXED_MODE         : the structured event AND a processed chunk line
-    #   (MSG_TYPE_CHUNK with meta["was_processed"]=True, meta["event_type"]=
-    #   "warmup") in the text stream.
-    # - PROCESSING_TAG_MODE: only the processed chunk line (no structured
-    #   event) — keeps the single-channel contract.
+    # - MIXED_MODE         : the structured event AND a processed chunk carrying
+    #   the inline <warmup> tag (MSG_TYPE_CHUNK with meta["was_processed"]=True,
+    #   meta["event_type"]="warmup", meta["warmup"]=True) in the text stream.
+    # - PROCESSING_TAG_MODE: only the processed chunk carrying the <warmup> tag
+    #   (no structured event) — keeps the single-channel contract.
     # - SILENT_MODE        : nothing.
+    #
+    # INLINE <warmup> TAG (tag modes)
+    # -------------------------------
+    # The tag-mode mirror is NOT raw text: it is a self-contained, own-line tag
+    # whose attributes hold the structured fields and whose body holds the
+    # human-readable label (already composed as stage message + detail):
+    #
+    #   <warmup stage="rag" status="done" round_id="1" elapsed_s="1.204"
+    #           detail="(3 source(s))">Searching your documents… (3 source(s))</warmup>
+    #
+    # Attribute values AND the body are XML-escaped. The trailing "\n" places the
+    # tag on its own line so a line-oriented parser can detect it without
+    # splitting answer text. format_user_view() strips <warmup …>…</warmup> (and
+    # any orphan opener/closer), so the tag never lands in ai_msg.content.
+    # In MIXED_MODE the tag accompanies the structured event — render exactly
+    # one of the two channels, never both.
     #
     # STATUS values
     # -------------
@@ -304,10 +320,11 @@ class MSG_TYPE(Enum):
     #     "elapsed_s":   float,    # seconds since the turn started preparing
     #     "was_processed": True,   # mirrors the chunk flag for tag-mode renderers
     #     "event_type":  "warmup", # present on the processed-chunk mirror only
+    #     "warmup":      True,     # present on the processed-chunk mirror only
     #   }
     #
     # These events are callback-only telemetry: they never enter
-    # ai_msg.content (beyond the optional processed-chunk mirror, stripped by
+    # ai_msg.content (beyond the optional <warmup> tag mirror, stripped by
     # format_user_view) or virtual_history.
 
     MSG_TYPE_WARMUP                = 69 # pre-first-token preparation stage narration

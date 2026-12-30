@@ -2044,7 +2044,9 @@ def build_chat_page(
             return
         with ui.dialog() as dialog, ui.card().classes("w-[560px]"):
             ui.label("Edit message").classes("text-lg font-bold mb-2")
-            editor = ui.textarea(value=ref["text"]).classes("w-full").props("outlined autogrow")
+            # Sanitize the prefill so a session saved by an older build (which
+            # persisted warm-up / processing telemetry tags) opens clean.
+            editor = ui.textarea(value=_strip_processing_tags(ref.get("text", ""))).classes("w-full").props("outlined autogrow")
             with ui.row().classes("w-full justify-end gap-2 mt-2"):
                 ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2373,6 +2375,15 @@ def build_chat_page(
         # 3. Strip any stray closing tags or status comments
         cleaned = re.sub(r"</?processing[^>]*>", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"<!--\s*status:[^>]*-->", "", cleaned, flags=re.IGNORECASE)
+
+        # 3b. Strip pre-first-token WARM-UP narration tags. The backend streams
+        #     them as processed ``MSG_TYPE_CHUNK`` mirrors (``was_processed=True``)
+        #     for tag-mode renderers, but a tag can still land in a persisted
+        #     message (replay / saved session / model echo). They are telemetry
+        #     only — never answer prose — so they must never reach a bubble or
+        #     the edit dialog.
+        cleaned = re.sub(r"<warmup\b[^>]*>.*?(?:</warmup>|$)", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+        cleaned = re.sub(r"</?warmup\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
 
         # 4. Strip model tool call template tokens and leaked skill headers
         cleaned = re.sub(r'\[TOOL_CALLS\][^\n]*\n?', '', cleaned, flags=re.IGNORECASE)
@@ -6081,7 +6092,7 @@ def build_chat_page(
 
             elif kind == "agent":
                 msg_id = entry.get("id") or f"agent_{next_message_id()}"
-                text = entry.get("text", "")
+                text = _strip_processing_tags(entry.get("text", ""))
                 with transcript:
                     outer_row = ui.row().classes("w-full justify-start items-start gap-1")
                     with outer_row:

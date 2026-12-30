@@ -18,6 +18,13 @@ TOOL_LIBRARY_DESC = "Executes shell commands (bash, cmd, powershell) with adjust
 TOOL_LIBRARY_ICON = "⚙️"
 
 AUTONOMY_LEVEL: str = "safe"
+
+# Operator-declared AUTHORIZED FOLDERS: absolute, resolved directory paths that
+# widen the shell sandbox scope in ``safe`` and ``strict`` autonomy (the gate
+# still prompts for genuinely risk-bearing commands; in ``full_access`` the
+# gate is bypassed entirely so the list is moot). Declared via
+# ``host_tool_configs["system_shell"]["authorized_folders"]``.
+_AUTHORIZED_FOLDERS: frozenset = frozenset()
 _CONFIRM_HANDLER: Optional[Any] = None
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -425,6 +432,42 @@ def set_confirm_handler(handler: Optional[Any]) -> None:
                 pass
 
 
+def set_authorized_folders(folders: Optional[Any]) -> frozenset:
+    """Registers the operator-declared AUTHORIZED FOLDERS list for the shell.
+
+    Accepts an iterable of path-like strings (or a single string). Invalid
+    entries are ignored. Returns the normalized, resolved frozenset.
+    """
+    global _AUTHORIZED_FOLDERS
+    normalized: set = set()
+    if folders is None:
+        _AUTHORIZED_FOLDERS = frozenset()
+        return _AUTHORIZED_FOLDERS
+    if isinstance(folders, (str, Path)):
+        candidates = [folders]
+    elif isinstance(folders, (list, tuple, set, frozenset)):
+        candidates = list(folders)
+    else:
+        ASCIIColors.warning(
+            f"[System Shell] Ignoring invalid authorized_folders config "
+            f"(expected a list of paths, got {type(folders).__name__})."
+        )
+        _AUTHORIZED_FOLDERS = frozenset()
+        return _AUTHORIZED_FOLDERS
+    for entry in candidates:
+        if not isinstance(entry, (str, Path)):
+            continue
+        raw = str(entry).strip()
+        if not raw:
+            continue
+        try:
+            normalized.add(str(Path(raw).resolve()))
+        except Exception:
+            continue
+    _AUTHORIZED_FOLDERS = frozenset(normalized)
+    return _AUTHORIZED_FOLDERS
+
+
 def init_tools_library(config: dict|None = None) -> None:
     global AUTONOMY_LEVEL, _CONFIRM_HANDLER
     if config and isinstance(config, dict):
@@ -435,6 +478,8 @@ def init_tools_library(config: dict|None = None) -> None:
         else:
             ASCIIColors.warning(f"[System Shell] Invalid autonomy level '{autonomy}' received. Defaulting to 'safe'.")
             AUTONOMY_LEVEL = "safe"
+        if "authorized_folders" in config:
+            set_authorized_folders(config.get("authorized_folders"))
         if "confirm_handler" in config:
             set_confirm_handler(config.get("confirm_handler"))
     else:
@@ -453,6 +498,56 @@ _SYSTEM_DESTRUCTIVE_COMMANDS = {
     "reg", "regedit", "net", "netsh", "sc", "chmod", "chown", "useradd",
     "usermod", "iptables", "ufw"
 }
+
+def _path_is_authorized(path_like: str) -> bool:
+    """True iff ``path_like`` resolves inside an operator-authorized folder."""
+    if not _AUTHORIZED_FOLDERS:
+        return False
+    try:
+        resolved = os.path.normcase(os.path.abspath(str(Path(path_like))))
+    except (ValueError, OSError, TypeError):
+        return False
+    for root in _AUTHORIZED_FOLDERS:
+        try:
+            root_nc = os.path.normcase(os.path.abspath(root))
+            if os.path.commonpath([resolved, root_nc]) == root_nc:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _command_paths_are_authorized(command: str) -> bool:
+    """True iff every absolute path-like token in ``command`` is authorized.
+
+    Conservative: requires at least one absolute path token (a bare relative
+    command uses the workspace CWD, which needs no widening) and ALL of them
+    to resolve inside an ``authorized_folders`` root. Any unauthorized absolute
+    path keeps the command outside the widened scope (so the normal gate runs).
+    """
+    if not _AUTHORIZED_FOLDERS:
+        return False
+    try:
+        parts = shlex.split(command, posix=(platform.system() != "Windows"))
+    except ValueError:
+        parts = command.split()
+    absolute_paths = []
+    for token in parts:
+        cleaned = token.strip().strip('"\'')
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        if "://" in cleaned:
+            continue
+        try:
+            p = Path(cleaned)
+        except (ValueError, OSError):
+            continue
+        if p.is_absolute():
+            absolute_paths.append(cleaned)
+    if not absolute_paths:
+        return False
+    return all(_path_is_authorized(ap) for ap in absolute_paths)
+
 
 def _get_safe_commands() -> set:
     is_windows = platform.system() == "Windows"
@@ -597,6 +692,13 @@ def _classify_shell_command(command: str) -> tuple[bool, Optional[str]]:
         for net_tool in _NETWORK_DOWNLOAD_COMMANDS:
             if re.search(r'\b' + re.escape(net_tool) + r'\b', cmd_lower):
                 return False, f"Command references network tool '{net_tool}'"
+        return True, None
+
+    # 6. Authorized-folder scope widening (safe + strict): a command operating
+    #    entirely within operator-declared authorized folders is not treated as
+    #    an escape. Network/destructive/interpreter escapes were already
+    #    rejected above, so only benign commands reach this point.
+    if _command_paths_are_authorized(stripped):
         return True, None
 
     return False, f"Unwhitelisted shell binary '{base_cmd}'"

@@ -340,6 +340,11 @@ class CompressionMixin:
 
         applied = apply_plan(plan, pinned_files, images, note_text=note_text)
 
+        # Enact the file lever: a planned drop is meaningless until the
+        # artefacts actually leave the FULL visibility tier, otherwise the next
+        # prompt re-injects the very bytes we just accounted as freed.
+        self._unload_pinned_files(applied.dropped_file_names)
+
         marker = self._persist_compression_marker(
             tip=tip,
             branch=branch,
@@ -534,9 +539,64 @@ class CompressionMixin:
             if str(entry.get("visibility", "")).lower() != full_visibility:
                 continue
             name = entry.get("title") or entry.get("physical_path") or "artefact"
-            content = entry.get("content") or ""
-            files.append(PinnedFile(name=str(name), size_chars=len(content)))
+            size_chars = self._artefact_body_size_chars(entry)
+            if size_chars > 0:
+                files.append(PinnedFile(name=str(name), size_chars=size_chars))
         return files
+
+    def _artefact_body_size_chars(self, entry: Dict[str, Any]) -> int:
+        """Return the number of characters this artefact injects into the prompt.
+
+        `_get_all_raw()` carries an EMPTY ``content`` for text artefacts (the
+        body lives on disk / behind the content API), so sizing straight off
+        the raw record reports 0 for every file and the unload lever never
+        fires — the exact "files bloat the context and never get unloaded" gap.
+        Resolve the real body: inline content → disk read → ``get_content`` API.
+        """
+        content = entry.get("content") or ""
+        if isinstance(content, str) and content:
+            return len(content)
+
+        physical_path = entry.get("physical_path")
+        if physical_path:
+            try:
+                from pathlib import Path as _Path
+                p = _Path(str(physical_path))
+                if p.is_file():
+                    return p.stat().st_size
+            except Exception:
+                pass
+
+        manager = getattr(self, "artefacts", None)
+        reader = getattr(manager, "_read_content_from_disk", None)
+        if callable(reader):
+            try:
+                body = reader(entry) or ""
+                if isinstance(body, str):
+                    return len(body)
+            except Exception:
+                pass
+        return 0
+
+    def _unload_pinned_files(self, titles: Sequence[str]) -> None:
+        """Demote the named FULL artefacts out of the prompt (never delete them).
+
+        FULL is the only tier that injects the whole body every round; demoting
+        to METADATA keeps the file discoverable/editable (name + schema) while
+        reclaiming its bytes. Uses ``set_visibility`` so the exclusivity
+        invariant (only FULL sets ``active=True``) is preserved.
+        """
+        if not titles:
+            return
+        manager = getattr(self, "artefacts", None)
+        setter = getattr(manager, "set_visibility", None)
+        if not callable(setter):
+            return
+        for title in titles:
+            try:
+                setter(str(title), "metadata")
+            except Exception:
+                continue
 
     def _image_refs_snapshot(self, *, branch_tip_id: Optional[Any] = None) -> List[ImageRef]:
         refs: List[ImageRef] = []

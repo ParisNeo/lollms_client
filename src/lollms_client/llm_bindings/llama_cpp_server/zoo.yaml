@@ -4,9 +4,23 @@
 # Curated catalog of GGUF model families known to work with the llama_cpp_server
 # binding. Loaded lazily via lollms_client.llm_bindings.llama_cpp_server.get_zoo().
 #
+# The catalogue can be refreshed live from Hugging Face with
+# `LlamaCppServerBinding.refresh_zoo()` (or the `refresh_zoo` command): it scouts
+# a list of trusted provider families (unsloth, bartowski, mistralai, ggml-org),
+# keeps only repositories shipping llama.cpp-compatible GGUF quantizations and
+# merges them here while preserving the curated entries below.
+#
+# `LlamaCppServerBinding.get_zoo_tree()` exposes the same catalogue grouped as a
+# maintainer → family → models → quants tree, using the `maintainer`/`family`
+# fields on each entry (both are optional: they fall back to values derived from
+# the repository id).
+#
 # Schema per model entry:
 #   name             : canonical id used as reference key
 #   repo             : Hugging Face repository id (org/name)
+#   maintainer       : trusted provider family that publishes/serves the model
+#                      (unsloth | bartowski | mistralai | ggml-org | free-form org)
+#   family           : base-model lineage, used to group models in the zoo tree
 #   description      : short human-readable blurb
 #   context_size     : max context the model supports (tokens)
 #   params_b         : total parameters, in billions (optional, informational)

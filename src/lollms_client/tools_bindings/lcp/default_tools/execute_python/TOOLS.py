@@ -156,6 +156,13 @@ TOOL_LIBRARY_ICON = "🐍"
 # time. An explicit `init_tools_library()` call always wins over the env var.
 _VALID_AUTONOMY_LEVELS = ("strict", "safe", "full_access")
 
+# Operator-declared AUTHORIZED FOLDERS: absolute, resolved directory paths that
+# widen the sandbox path scope in ``safe`` and ``strict`` autonomy (the sandbox
+# is off in ``full_access``, so the list is moot there). Declared via
+# ``host_tool_configs["execute_python"]["authorized_folders"]`` and published
+# into the kernel path guard by ``_sync_approved_path_roots``.
+_AUTHORIZED_FOLDERS: frozenset = frozenset()
+
 
 def _resolve_initial_autonomy_level() -> str:
     """Returns the import-time autonomy level (env override, else 'safe')."""
@@ -166,8 +173,12 @@ def _resolve_initial_autonomy_level() -> str:
 
 
 AUTONOMY_LEVEL: str = _resolve_initial_autonomy_level()
-# Per-slice execution timeout override (seconds). 0/absent => env/default.
-_EXECUTION_TIMEOUT_SECONDS: float = 0.0
+# Per-slice execution timeout override (seconds), set by `init_tools_library`.
+# Tri-state:
+#   None  → NOT configured (fall back to env var, then the 300s default)
+#   0.0   → EXPLICITLY DISABLED (no timeout at all — long jobs / training)
+#   >0.0  → the operator's own wall-clock slice in seconds
+_EXECUTION_TIMEOUT_SECONDS: Optional[float] = None
 # Category-scoped pre-approval set (replaces the old binary `_AUTO_APPROVE_PYTHON`).
 # A category (e.g. "network") in this set means: for the rest of the session,
 # skip the prompt IF AND ONLY IF the snippet's risk categories are ALL in this
@@ -692,6 +703,10 @@ def _sync_approved_path_roots(workspace_root: Optional[Path]) -> None:
             roots.add(str(Path(workspace_root).resolve()))
         except Exception:
             pass
+    # Operator-declared AUTHORIZED FOLDERS (host config, safe + strict modes).
+    # In full_access the sandbox is off, so the guard never runs; publishing
+    # here is harmless and keeps the read/write consent set consistent.
+    roots.update(_AUTHORIZED_FOLDERS)
     _kernel_for_roots = _try_kernel()
     publish_extra_read_roots = getattr(_kernel_for_roots, "set_extra_read_roots", None)
     if callable(publish_extra_read_roots):
@@ -708,7 +723,12 @@ def _sync_approved_path_roots(workspace_root: Optional[Path]) -> None:
 
 
 def _clear_approved_path_roots() -> None:
-    """Revokes the extra roots (used when the operator resets the session)."""
+    """Revokes the extra roots (used when the operator resets the session).
+
+    Operator-declared ``authorized_folders`` are re-published on the next
+    ``_sync_approved_path_roots`` call, so this only clears the transient
+    consent surface.
+    """
     _kernel_for_roots = _try_kernel()
     for name in ("set_extra_read_roots", "set_extra_write_roots"):
         fn = getattr(_kernel_for_roots, name, None)
@@ -717,6 +737,48 @@ def _clear_approved_path_roots() -> None:
                 fn(frozenset())
             except Exception:
                 pass
+
+
+def set_authorized_folders(folders: Optional[Any]) -> frozenset:
+    """Registers the operator-declared AUTHORIZED FOLDERS list.
+
+    These directories are an explicit, host-authored allow-list: in ``safe``
+    and ``strict`` autonomy the sandbox path guard permits reads/writes inside
+    them exactly like the workspace itself, and the risky-path detector does
+    not flag them. In ``full_access`` the sandbox is off, so the list is moot
+    (everything is already open).
+
+    Accepts an iterable of path-like strings (or a single string). Invalid
+    entries are ignored. Returns the normalized, resolved frozenset.
+    """
+    global _AUTHORIZED_FOLDERS
+    normalized: set = set()
+    if folders is None:
+        _AUTHORIZED_FOLDERS = frozenset()
+        return _AUTHORIZED_FOLDERS
+    if isinstance(folders, (str, Path)):
+        candidates = [folders]
+    elif isinstance(folders, (list, tuple, set, frozenset)):
+        candidates = list(folders)
+    else:
+        ASCIIColors.warning(
+            f"[execute_python] Ignoring invalid authorized_folders config "
+            f"(expected a list of paths, got {type(folders).__name__})."
+        )
+        _AUTHORIZED_FOLDERS = frozenset()
+        return _AUTHORIZED_FOLDERS
+    for entry in candidates:
+        if not isinstance(entry, (str, Path)):
+            continue
+        raw = str(entry).strip()
+        if not raw:
+            continue
+        try:
+            normalized.add(str(Path(raw).resolve()))
+        except Exception:
+            continue
+    _AUTHORIZED_FOLDERS = frozenset(normalized)
+    return _AUTHORIZED_FOLDERS
 
 
 def _categories_for(source: str, workspace_root: Optional[Path] = None) -> frozenset:
@@ -1356,18 +1418,29 @@ def init_tools_library(config: dict = None) -> None:
             AUTONOMY_LEVEL = autonomy
         else:
             AUTONOMY_LEVEL = "safe"
-        # Per-slice execution timeout override (seconds). 0/absent keeps the
-        # env/default resolution in `_resolve_execution_timeout`.
-        if "execution_timeout_seconds" in config:
+        # Operator-declared AUTHORIZED FOLDERS (safe + strict scope widening;
+        # full_access ignores the guard entirely). Published into the sandbox
+        # path guard so reads/writes inside these directories are permitted
+        # and the risky-path detector does not flag them.
+        if "authorized_folders" in config:
+            set_authorized_folders(config.get("authorized_folders"))
             try:
-                _configured_timeout = float(config.get("execution_timeout_seconds") or 0)
-                _EXECUTION_TIMEOUT_SECONDS = _configured_timeout if _configured_timeout > 0 else 0.0
-            except (TypeError, ValueError):
+                _sync_approved_path_roots(_get_workspace_root())
+            except Exception:
+                pass
+        # Per-slice execution timeout override (seconds). Tri-state:
+        #   absent / None        → not configured (env/default applies)
+        #   0 / "none" / "off"   → explicitly DISABLED (no timeout at all)
+        #   > 0                  → the operator's own wall-clock slice
+        if "execution_timeout_seconds" in config:
+            _parsed_timeout = _parse_timeout_token(config.get("execution_timeout_seconds"))
+            if _parsed_timeout is None and config.get("execution_timeout_seconds") not in (None, ""):
                 ASCIIColors.warning(
                     f"[execute_python] Ignoring invalid execution_timeout_seconds "
                     f"{config.get('execution_timeout_seconds')!r}; using default."
                 )
-                _EXECUTION_TIMEOUT_SECONDS = 0.0
+            else:
+                _EXECUTION_TIMEOUT_SECONDS = _parsed_timeout
         # Package-install policy: "gated" (prompt the operator, default) or
         # "blocked" (hard-refuse, for environments that forbid installs).
         pip_policy = str(config.get("pip_install_policy", "gated")).lower().strip()
@@ -1869,25 +1942,70 @@ def _prompt_user_validation(source: str, script_label: str, argv: Optional[List[
 _DEFAULT_EXECUTION_TIMEOUT_SECONDS: float = 300.0
 
 
-def _resolve_execution_timeout(default: float = _DEFAULT_EXECUTION_TIMEOUT_SECONDS) -> float:
-    """Returns the effective per-slice wall-clock budget in seconds.
+# Absolute cap for a configured timeout slice. Deliberately generous: a model
+# training run can legitimately last days. There is no reason to "reject a
+# typo" at the expense of killing real work — an operator who wants no limit
+# at all sets the timeout to 0 (see `_resolve_execution_timeout`).
+_MAX_TIMEOUT_SECONDS: float = 7 * 24 * 3600.0  # 7 days
 
-    Precedence: the operator-configured module global (set by
-    `init_tools_library` from `execution_timeout_seconds`) > the
-    `LOLLMS_EXECUTE_PYTHON_TIMEOUT` environment variable > the supplied
-    default. Values are floored at 10s and capped at 6h to reject typos.
+
+def _parse_timeout_token(raw: Any) -> Optional[float]:
+    """Parses a timeout token into seconds, or None when "not configured".
+
+    Accepts a number or a string. Returns:
+      * None   → unset / empty / unparsable (caller falls through)
+      * 0.0    → explicitly DISABLED ("0", "none", "off", "unlimited", "no")
+      * >0.0   → a positive duration in seconds
     """
-    global _EXECUTION_TIMEOUT_SECONDS
-    configured = globals().get("_EXECUTION_TIMEOUT_SECONDS", None)
-    if isinstance(configured, (int, float)) and configured > 0:
-        candidate = float(configured)
-    else:
-        raw = os.environ.get("LOLLMS_EXECUTE_PYTHON_TIMEOUT", "").strip()
-        try:
-            candidate = float(raw) if raw else float(default)
-        except (TypeError, ValueError):
-            candidate = float(default)
-    return max(10.0, min(candidate, 21600.0))
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text in ("none", "off", "unlimited", "no", "disabled", "infinite", "inf"):
+        return 0.0
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_execution_timeout(
+    default: float = _DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+) -> Optional[float]:
+    """Returns the effective timeout slice in seconds, or None when DISABLED.
+
+    Precedence:
+      1. ``full_access``      → ``None`` — the timeout is deactivated
+                                 altogether (the operator opted out of the
+                                 sandbox; a training job must never be killed).
+      2. operator config       (`execution_timeout_seconds`, via
+                                 `init_tools_library`). A value of 0 or a
+                                 negative number means "no timeout".
+      3. env ``LOLLMS_EXECUTE_PYTHON_TIMEOUT`` (same 0/``none``/``off``
+                                 semantics as the config).
+      4. the supplied default (300s).
+
+    Positive values are floored at 10s (below that the slice is useless) and
+    capped at 7 days (a safety net against a unit mix-up, never against a
+    genuine long run — use 0 for an unlimited run).
+    """
+    if AUTONOMY_LEVEL == "full_access":
+        return None
+
+    configured = _parse_timeout_token(globals().get("_EXECUTION_TIMEOUT_SECONDS", None))
+    if configured is None:
+        configured = _parse_timeout_token(os.environ.get("LOLLMS_EXECUTE_PYTHON_TIMEOUT", ""))
+    if configured is None:
+        configured = float(default)
+
+    if configured <= 0:
+        return None  # explicitly disabled → unbounded wait
+    return max(10.0, min(float(configured), _MAX_TIMEOUT_SECONDS))
 
 _IMPORT_CACHE: Dict[str, Any] = {}
 
@@ -1920,14 +2038,51 @@ def _timeout_decision_prompt(script_label: str, elapsed_seconds: float) -> str:
         try:
             # Pass a structured payload so the handler can distinguish a
             # timeout decision from a normal authorize/reject prompt.
+            # The payload/legacy choice is made by SIGNATURE INSPECTION, never
+            # by catching TypeError: a dict-accepting handler that raises
+            # TypeError internally (wrong key type, bug) must NOT be silently
+            # retried with a bare string — that masked the host's real error
+            # and produced a bogus `res = handler(script_label)` failure.
+            _payload = {
+                "tool_name": "execute_python",
+                "action_type": "timeout",
+                "script_label": script_label,
+                "elapsed_seconds": elapsed_seconds,
+            }
+            # Arity discovery ONLY (the handler call itself stays outside the
+            # try so a TypeError raised INSIDE the handler is never mistaken
+            # for "wrong signature" and silently retried with a bare string).
+            _arity: Optional[int] = None
             try:
-                res = handler({
-                    "tool_name": "execute_python",
-                    "action_type": "timeout",
-                    "script_label": script_label,
-                    "elapsed_seconds": elapsed_seconds,
-                })
-            except TypeError:
+                import inspect as _inspect
+                _sig = _inspect.signature(handler)
+                _params = list(_sig.parameters.values())
+                _positional = [
+                    p for p in _params
+                    if p.kind in (
+                        _inspect.Parameter.POSITIONAL_ONLY,
+                        _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                ]
+                _has_varargs = any(
+                    p.kind == _inspect.Parameter.VAR_POSITIONAL for p in _params
+                )
+                if _has_varargs or len(_positional) >= 2:
+                    _arity = 2  # payload + elapsed_seconds
+                elif len(_positional) == 1:
+                    _arity = 1  # payload dict (our documented contract)
+                else:
+                    _arity = 0
+            except (TypeError, ValueError):
+                _arity = None  # signature unavailable → bare-label legacy call
+
+            if _arity == 1:
+                res = handler(_payload)
+            elif _arity == 2:
+                res = handler(_payload, elapsed_seconds)
+            elif _arity == 0:
+                res = handler()
+            else:
                 res = handler(script_label)
             if isinstance(res, tuple):
                 decision = str(res[0]).strip().lower()
@@ -1948,6 +2103,25 @@ def _timeout_decision_prompt(script_label: str, elapsed_seconds: float) -> str:
             )
             return "stop"
 
+    # ── Operator-configured slice → keep waiting, never kill ────────────────
+    # `execution_timeout_seconds` (or the env var) set to a POSITIVE value is
+    # the operator's own chosen wall-clock slice, i.e. how often they want to
+    # know the job is still alive. A slice elapsing is therefore NOT a kill
+    # order: it means "check in and keep waiting". Returning "continue" here is
+    # what lets a long workload (model training) survive a non-interactive
+    # host (GUI / IDE / CI) where no prompt can be shown at all — the previous
+    # "stop" here is exactly what murdered the 1500s training run.
+    _configured_slice = _parse_timeout_token(globals().get("_EXECUTION_TIMEOUT_SECONDS", None))
+    if _configured_slice is not None and _configured_slice > 0:
+        ASCIIColors.info(
+            f"[execute_python] ⏱️  '{script_label}' still running after "
+            f"{elapsed_seconds:.0f}s (operator-configured slice "
+            f"{_configured_slice:.0f}s) — keeping it alive."
+        )
+        return "continue"
+
+    # Un-configured (default slice) + no human to ask → fail safe: stop, and
+    # tell the model how to opt a long workload out of the timeout entirely.
     if _is_headless_environment():
         return "stop"
 
@@ -2230,7 +2404,21 @@ def _looks_like_absolute_host_path(literal: str, workspace_root: Optional[Path])
             candidate.resolve(strict=False).relative_to(Path(workspace_root).resolve())
             return False  # inside workspace → not a filesystem escape
         except (ValueError, OSError):
-            return True  # outside workspace → requires filesystem approval
+            pass  # not inside the workspace — fall through to the other checks
+    # Operator-declared authorized folders are not a "filesystem escape" either
+    # — they are the explicit, host-authored allow-list (safe/strict scope).
+    try:
+        resolved_candidate = Path(literal).resolve(strict=False)
+        for authorized_root in _AUTHORIZED_FOLDERS:
+            try:
+                resolved_candidate.relative_to(Path(authorized_root))
+                return False
+            except (ValueError, OSError):
+                continue
+    except Exception:
+        pass
+    if workspace_root is not None:
+        return True  # outside both workspace and authorized folders
     # Even without `workspace_root`, an absolute path that resolves under the
     # interpreter's own installation tree is NOT a "filesystem escape" — it is
     # ordinary interpreter introspection (`sys.executable`, `sys.prefix`,
@@ -2787,6 +2975,20 @@ def _run_python_source(
     def _on_exec_timeout(elapsed: float) -> str:
         return _timeout_decision_prompt(script_label, elapsed)
 
+    # Heartbeat: emitted while the child runs with NO timeout (long jobs such
+    # as training, and always full_access). The host gets a live signal that
+    # the tool is still working, without any kill pressure.
+    def _on_exec_heartbeat(elapsed: float) -> None:
+        if _progress_tc is None:
+            return
+        try:
+            _progress_tc.emit_progress(
+                f"⏳ '{script_label}' still running… ({elapsed:.0f}s elapsed, no timeout)",
+                {"stream": "status", "phase": "running", "elapsed_seconds": elapsed},
+            )
+        except Exception:
+            pass
+
     # ── Operator consent → child process ───────────────────────────────────
     # The child is a fresh process that re-imports `sandbox_kernel` from
     # disk; the parent's process-wide sys mirror does NOT reach it
@@ -2817,6 +3019,23 @@ def _run_python_source(
             "output": "",
             "stderr": "sandbox_kernel_unavailable",
         }
+    # `_resolve_execution_timeout()` returns None when the timeout is disabled:
+    #   * full_access → ALWAYS None (the sandbox, timeout included, is off)
+    #   * operator config / env set to 0 / "none" / "off" → None
+    # None is passed straight through to `run_in_sandboxed_child`, whose
+    # unbounded wait path never kills the child — this is what allows a model
+    # training run to complete instead of being terminated mid-epoch.
+    _effective_timeout = _resolve_execution_timeout()
+    if _effective_timeout is None and _progress_tc is not None:
+        try:
+            _progress_tc.emit_progress(
+                f"⏳ Executing Python ({script_label}) with NO timeout "
+                f"(autonomy: {AUTONOMY_LEVEL})…",
+                {"stream": "status", "phase": "unbounded"},
+            )
+        except Exception:
+            pass
+
     envelope = _run_in_sandboxed_child(
         source=source,
         workspace_root=workspace_root,
@@ -2825,9 +3044,10 @@ def _run_python_source(
         argv=child_argv,
         seed_locals=child_seed,
         persist_df_name=None,
-        hard_timeout=_resolve_execution_timeout(),
+        hard_timeout=_effective_timeout,
         timeout_decision_cb=_on_exec_timeout,
         approved_categories=frozenset(granted_categories),
+        progress_cb=_on_exec_heartbeat,
     )
 
     progress_tc = tool_ctx if (tool_ctx is not None and hasattr(tool_ctx, "emit_progress")) else None

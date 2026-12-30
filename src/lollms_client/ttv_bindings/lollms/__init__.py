@@ -32,6 +32,44 @@ BindingName = "LollmsTTVBinding"
 _TERMINAL_STATES = frozenset({"completed", "failed"})
 _POLL_INTERVAL_SECONDS = 2.0
 
+# Sentinel distinguishing "argument omitted" (→ env/default) from an EXPLICIT
+# ``None`` (→ no timeout, unbounded). Without it, the constructor default
+# `timeout=None` would be indistinguishable from an operator asking for no
+# timeout at all — and the 900s default would silence the request.
+_UNSET = object()
+
+# Default render deadline in seconds. A render is a LONG-RUNNING job (diffusion
+# over many frames), so the timeout is tri-state and operator-controlled:
+#   None / "none" / "off" / 0 → NO timeout (unbounded wait)
+#   > 0                       → that many seconds
+_DEFAULT_TIMEOUT_SECONDS = 900
+_NO_TIMEOUT_TOKENS = frozenset({"none", "off", "unlimited", "no", "disabled", "infinite", "inf"})
+
+
+def _parse_timeout(raw: Any) -> Optional[float]:
+    """Parses a timeout token into seconds, or None when DISABLED.
+
+    Accepts a number or a string. Returns:
+      * None   → DISABLED (unbounded wait)
+      * >0.0   → a duration in seconds
+
+    Empty/unparsable strings fall back to the caller-supplied default.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return None if float(raw) <= 0 else float(raw)
+    text = str(raw).strip().lower()
+    if not text or text in _NO_TIMEOUT_TOKENS:
+        return None
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return None if value <= 0 else value
+
 
 def _guess_extension(data: bytes, default: str) -> str:
     """Best-effort file extension inference from magic bytes for multipart uploads."""
@@ -71,7 +109,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         num_inference_steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
         mode: str = "sync",
-        timeout: int = 900,
+        timeout: Any = _UNSET,
         poll_interval: float = _POLL_INTERVAL_SECONDS,
         debug: bool = False,
         **kwargs,
@@ -108,13 +146,44 @@ class LollmsTTVBinding(LollmsTTVBinding):
         if self.mode not in ("sync", "async"):
             raise ValueError(f"Invalid mode '{mode}'. Expected 'sync' or 'async'.")
 
-        self.timeout = int(timeout)
+        # Tri-state timeout: None = no timeout (unbounded). An explicit 0 /
+        # "none" / "off" also disables it; an omitted value falls back to the
+        # env override, then the 900s default. A render is never killed just
+        # because it outlived a nominal budget unless the operator asked for it.
+        self.timeout: Optional[float] = self._resolve_timeout(timeout)
         self.poll_interval = float(poll_interval)
 
         self._session = requests.Session()
         if self.service_key:
             self._session.headers["Authorization"] = f"Bearer {self.service_key}"
         self._session.headers["Accept"] = "application/json"
+
+    # ── Timeout policy ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _resolve_timeout(requested: Any = _UNSET) -> Optional[float]:
+        """Resolves the effective timeout: explicit arg > env > default.
+
+        ``requested`` uses the ``_UNSET`` sentinel so an OMITTED arg falls
+        through to the env/default while an EXPLICIT ``None`` means "no
+        timeout" (unbounded). ``full_access`` (via
+        ``LOLLMS_TTV_AUTONOMY_LEVEL=full_access``) disables the timeout
+        altogether: the operator opted out of gating, so nothing is killed.
+        """
+        if os.getenv("LOLLMS_TTV_AUTONOMY_LEVEL", "").strip().lower() == "full_access":
+            return None
+        if requested is not _UNSET:
+            return _parse_timeout(requested)
+        env_raw = os.getenv("LOLLMS_TTV_TIMEOUT", "")
+        if env_raw.strip():
+            return _parse_timeout(env_raw)
+        return float(_DEFAULT_TIMEOUT_SECONDS)
+
+    def _effective_timeout(self, per_request: Any = _UNSET) -> Optional[float]:
+        """Per-request override, else the instance timeout (None = unbounded)."""
+        if per_request is not _UNSET:
+            return _parse_timeout(per_request)
+        return self.timeout
 
     # ── SSL configuration ────────────────────────────────────────────────────
 
@@ -295,14 +364,18 @@ class LollmsTTVBinding(LollmsTTVBinding):
     # ── Transport (sync vs async) ────────────────────────────────────────────
 
     def _submit_sync(
-        self, fields: Dict[str, Any], files: Optional[List[tuple]] = None
+        self,
+        fields: Dict[str, Any],
+        files: Optional[List[tuple]] = None,
+        timeout: Optional[float] = None,
     ) -> bytes:
         """Use the blocking ``/videos/sync`` endpoint and return raw MP4 bytes."""
         resp = self._session.post(
             self._url("/videos/sync"),
             data=fields,
             files=files,
-            timeout=self.timeout,
+            # None → requests waits indefinitely (long render, never killed).
+            timeout=timeout,
             verify=self.verify,
             headers=self._headers(),
         )
@@ -313,12 +386,14 @@ class LollmsTTVBinding(LollmsTTVBinding):
             )
         return resp.content
 
-    def _submit_async_and_wait(self, fields: Dict[str, Any]) -> bytes:
+    def _submit_async_and_wait(
+        self, fields: Dict[str, Any], timeout: Optional[float] = None
+    ) -> bytes:
         """Submit an async job, poll it to completion, then download the MP4."""
         submit = self._session.post(
             self._url("/videos"),
             json=fields,
-            timeout=self.timeout,
+            timeout=timeout,
             verify=self.verify,
             headers=self._headers(json_body=True),
         )
@@ -335,13 +410,15 @@ class LollmsTTVBinding(LollmsTTVBinding):
                 f"[LollmsTTVBinding] Server did not return a video job id: {job}"
             )
 
-        deadline = time.monotonic() + self.timeout
+        # `None` timeout → NO job deadline: poll until the render finishes.
+        deadline = (time.monotonic() + timeout) if timeout else None
         status = job.get("status", "queued")
         while status not in _TERMINAL_STATES:
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"[LollmsTTVBinding] Job {video_id} did not finish within "
-                    f"{self.timeout}s (last status: {status})."
+                    f"{timeout:.0f}s (last status: {status}). "
+                    "Pass timeout=None (or timeout=0) to disable the deadline."
                 )
             time.sleep(self.poll_interval)
             poll = self._session.get(
@@ -365,7 +442,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
 
         content = self._session.get(
             self._url(f"/videos/{video_id}/content"),
-            timeout=self.timeout,
+            timeout=timeout,
             verify=self.verify,
             headers=self._headers(),
         )
@@ -377,7 +454,10 @@ class LollmsTTVBinding(LollmsTTVBinding):
         return content.content
 
     def _run(
-        self, fields: Dict[str, Any], files: Optional[List[tuple]] = None
+        self,
+        fields: Dict[str, Any],
+        files: Optional[List[tuple]] = None,
+        timeout: Any = _UNSET,
     ) -> bytes:
         """
         Dispatch a request according to the configured mode.
@@ -386,13 +466,16 @@ class LollmsTTVBinding(LollmsTTVBinding):
         job endpoints for reference-free requests; for multipart requests (where
         the async endpoint requires files we can't upload to ``/videos/sync`` in
         one shot), it still uses ``/videos`` then polls.
+
+        ``timeout`` is the per-request override (seconds). ``None``/0/"none"
+        disables the timeout entirely — a render is never killed on a nominal
+        budget unless the operator asked for one.
         """
+        effective_timeout = self._effective_timeout(timeout)
         if self.mode == "sync" and files is None:
-            return self._submit_sync(fields)
-        if files is not None:
-            # The async endpoint accepts multipart, submitting then polling.
-            return self._submit_async_and_wait(fields)
-        return self._submit_async_and_wait(fields)
+            return self._submit_sync(fields, timeout=effective_timeout)
+        # The async endpoint accepts multipart, submitting then polling.
+        return self._submit_async_and_wait(fields, timeout=effective_timeout)
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -408,9 +491,15 @@ class LollmsTTVBinding(LollmsTTVBinding):
         guidance_scale: Optional[float] = None,
         seed: Optional[int] = None,
         duration: Optional[float] = None,
+        timeout: Any = _UNSET,
         **kwargs,
     ) -> bytes:
-        """Text-to-video generation (recipe A, §6)."""
+        """Text-to-video generation (recipe A, §6).
+
+        ``timeout``: per-request render deadline in seconds. Omitting it uses
+        the binding timeout; an explicit ``None`` / 0 / "none" / "off"
+        disables the deadline for this render.
+        """
         fields = self._common_generation_fields(
             prompt,
             negative_prompt,
@@ -423,7 +512,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
             seed,
             duration=duration,
         )
-        return self._run(fields)
+        return self._run(fields, timeout=timeout)
 
     def generate_video_from_image(
         self,
@@ -437,6 +526,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         num_inference_steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
         seed: Optional[int] = None,
+        timeout: Any = _UNSET,
         **kwargs,
     ) -> bytes:
         """Image-to-video generation using ``image_reference`` as the first frame (recipe B, §6)."""
@@ -452,7 +542,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
             seed,
         )
         files = [self._multipart_file("image_reference", image, "png", "image/png")]
-        return self._run(fields, files)
+        return self._run(fields, files, timeout=timeout)
 
     def supports_first_last_frame(self) -> bool:
         return True
@@ -470,6 +560,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         num_inference_steps: Optional[int] = None,
         guidance_scale: Optional[float] = None,
         seed: Optional[int] = None,
+        timeout: Any = _UNSET,
         **kwargs,
     ) -> bytes:
         """
@@ -495,7 +586,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
             self._multipart_file("image_reference", start_image, "png", "image/png"),
             self._multipart_file("video_reference", end_image, "png", "image/png"),
         ]
-        return self._run(fields, files)
+        return self._run(fields, files, timeout=timeout)
 
     def supports_lipsync(self) -> bool:
         return True
@@ -505,6 +596,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
         image: MediaInput,
         audio: MediaInput,
         prompt: str = "",
+        timeout: Any = _UNSET,
         **kwargs,
     ) -> bytes:
         """
@@ -529,7 +621,7 @@ class LollmsTTVBinding(LollmsTTVBinding):
             self._multipart_file("image_reference", image, "png", "image/png"),
             self._multipart_file("audio_reference", audio, "wav", "audio/wav"),
         ]
-        return self._run(fields, files)
+        return self._run(fields, files, timeout=timeout)
 
     # ── Discovery / capabilities ─────────────────────────────────────────────
 

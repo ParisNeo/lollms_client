@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-30 17:59]
+
+- feat: add streaming progress events and improve tool calling docs
+
 ## [2026-12-30 01:25]
 
 - feat(ttv): update vllm_omni binding and TTV tools integration

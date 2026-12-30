@@ -393,10 +393,27 @@ Long-running tools can stream intermediate output via `ToolContext.emit_progress
 
 | EventMode | Progress event | Meta |
 | :--- | :--- | :--- |
-| `PROCESSING_TAG_MODE` | `MSG_TYPE_CHUNK` | `{"tool_progress": True, "stream": "stdout"\|"stderr"}` |
+| `PROCESSING_TAG_MODE` | `MSG_TYPE_CHUNK` | `{"tool_progress": True, "was_processed": True, "stream": "stdout"\|"stderr"\|"status"}` |
 | `FULL_CALLBACK_MODE` | `MSG_TYPE_INFO` | `{"tool_progress": True, "stream": ...}` |
 | `MIXED_MODE` | Both | as above |
 | `SILENT_MODE` | Nothing | — |
+
+Each call to `emit_progress` is **one output line** (plus a heartbeat line and a
+stdout replay on completion).
+
+> ⚠️ **Renderer requirement — accumulate the lines into the open tool panel.**
+> In `PROCESSING_TAG_MODE` the `<processing type="tool" …>` block opens with a
+> **single** status line (`* ⏳ Executing '<tool>'...`); the live output arrives
+> separately as `tool_progress` chunks. A renderer that blanket-skips
+> `was_processed` chunks (ignoring `tool_progress`) collapses the panel to that
+> one line. Check `tool_progress` **before** the `was_processed` skip, append
+> `text` to a per-panel line buffer, and repaint `"\n".join(lines)` throttled
+> (~0.25 s); on `MSG_TYPE_TOOL_END` replace the buffer with `meta["output"]`.
+> The library's own GUI does exactly this in
+> `apps/lollms_code/gui/chat_page.py` (`drain_queue`).
+>
+> Full recipe, pitfalls and a reference `ToolPanel`: see
+> [`docs/STREAMING_MODES.md` §4](STREAMING_MODES.md#4-tool-progress-channel-live-tool-output).
 
 **Cancellation**: if the streaming callback returns `False` during progress, the tool receives that signal and should abort cooperatively.
 

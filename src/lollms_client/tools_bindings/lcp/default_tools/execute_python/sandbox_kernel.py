@@ -1743,10 +1743,12 @@ def run_in_sandboxed_child(
     argv: Optional[List[Any]] = None,
     seed_locals: Optional[Dict[str, Any]] = None,
     persist_df_name: Optional[str] = None,
-    hard_timeout: float = _CHILD_HARD_TIMEOUT_DEFAULT,
+    hard_timeout: Optional[float] = _CHILD_HARD_TIMEOUT_DEFAULT,
     seed_imports: Optional[Dict[str, str]] = None,
     timeout_decision_cb: Optional[Callable[[float], str]] = None,
     approved_categories: Optional[Iterable[str]] = None,
+    progress_cb: Optional[Callable[[float], None]] = None,
+    heartbeat_seconds: float = 30.0,
 ) -> Dict[str, Any]:
     """Executes `source` in a sandboxed child process. Returns the envelope.
 
@@ -1784,8 +1786,15 @@ def run_in_sandboxed_child(
       - df_pickle (bytes|None)
       - scalars (dict[str, JSON-safe])
 
-    LONG-RUNNING CONTROL (`timeout_decision_cb`):
-        When the child exceeds `hard_timeout`, `timeout_decision_cb(elapsed)`
+    LONG-RUNNING CONTROL (`hard_timeout` = None → UNBOUNDED):
+        `hard_timeout=None` (or any non-positive value) DISABLES the timeout
+        entirely: the child is waited on with a plain unbounded `proc.wait()`
+        and is never killed. This is the mode used by training/long jobs (and
+        always under `full_access`). An optional `progress_cb(elapsed)` is
+        then invoked every `heartbeat_seconds` so the host can keep the UI
+        alive without ever terminating the process.
+
+        When `hard_timeout` is a positive number, `timeout_decision_cb(elapsed)`
         is invoked with the elapsed seconds. Its return value decides:
           - "continue" (or any truthy "wait"/"allow"/"always"): keep waiting.
             The wait window extends by another `hard_timeout` slice, and the
@@ -2020,8 +2029,36 @@ def run_in_sandboxed_child(
     import time as _time
     wall_clock_start = _time.monotonic()
     timed_out = False
+    # Unbounded mode: None / 0 / negative disables the timeout altogether
+    # (long-running workloads such as model training, and ALWAYS full_access).
+    _timeout_disabled = hard_timeout is None or not isinstance(hard_timeout, (int, float)) or hard_timeout <= 0
     try:
         while True:
+            if _timeout_disabled:
+                # Unbounded wait. `proc.wait()` with no timeout blocks until the
+                # child exits; the optional heartbeat keeps the host informed
+                # without ever killing the process.
+                if progress_cb is not None:
+                    # Poll in slices so a heartbeat can be emitted; a poll that
+                    # returns None means the child is still alive.
+                    while True:
+                        try:
+                            if proc.poll() is not None:
+                                break
+                        except Exception:
+                            break
+                        try:
+                            progress_cb(_time.monotonic() - wall_clock_start)
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=max(1.0, float(heartbeat_seconds)))
+                            break
+                        except _sp.TimeoutExpired:
+                            continue
+                else:
+                    proc.wait()
+                break
             try:
                 proc.wait(timeout=hard_timeout)
                 break  # child exited cleanly (whatever its exit code)
@@ -2109,7 +2146,9 @@ def run_in_sandboxed_child(
             "success": False, "stdout": "", "stderr": "",
             "traceback": (
                 f"Sandboxed child exceeded the {hard_timeout:.0f}s hard timeout "
-                f"(total {total_elapsed:.0f}s) and was terminated."
+                f"(total {total_elapsed:.0f}s) and was terminated. "
+                "Long-running workloads (e.g. training) should disable the "
+                "timeout: set execution_timeout_seconds=0 or use full_access."
             ),
             "error_type": "TimeoutError",
             "sandbox_violation": False,

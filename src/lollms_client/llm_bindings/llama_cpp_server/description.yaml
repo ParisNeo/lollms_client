@@ -48,6 +48,16 @@ description: |
   adapted launch config for a single entry so the wizard/UI can pre-fill a
   profile for this exact machine.
 
+  **Live Zoo Refresh (Hugging Face):**
+  The catalogue can be refreshed from Hugging Face with ``refresh_zoo()`` (or the
+  ``refresh_zoo`` command). It scouts a list of trusted GGUF provider families
+  (unsloth, bartowski, mistralai, ggml-org), keeps only repositories that ship
+  llama.cpp-compatible quantizations (UD-/IQ/Q/F16…, split shards collapsed,
+  vision projectors detected) and merges them into ``zoo.yaml`` while
+  preserving curated entries. ``list_zoo_families()`` lists the trusted families
+  and ``get_zoo_tree()`` returns the ``maintainer → family → models → quants``
+  tree view.
+
 global_input_parameters:
   - name: host
     type: str
@@ -327,6 +337,30 @@ commands:
           repo_id: unsloth/Qwen4-35B-A3B-GGUF
           filename: UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
           mmproj_filename: mmproj-BF16.gguf
+
+  - name: refresh_zoo
+    title: Refresh Model Zoo from Hugging Face
+    description: "Scouts trusted GGUF provider families (unsloth, bartowski, mistralai, ggml-org) on Hugging Face, keeps only llama.cpp-compatible quantizations, and merges them into the zoo (maintainer → family → models → quants). Curated entries and notes are preserved."
+    parameters:
+      - name: families
+        type: str
+        description: "Comma-separated family keys to scout (leave blank for all trusted families)."
+        mandatory: false
+      - name: write
+        type: bool
+        description: "Persist the refreshed catalogue back to zoo.yaml."
+        mandatory: false
+        default: true
+    output:
+      - name: status
+        type: bool
+      - name: message
+        type: str
+    callback:
+      - name: status
+        type: str
+      - name: message
+        type: str
 
   - name: bind_multimodal_model
     title: Bind Vision Projector

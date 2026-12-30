@@ -312,3 +312,44 @@ def test_generate_image_tag_without_name_registers_one_artefact(tmp_path: Path):
     )
     disk_twins = [p for p in Path(disc.workspace_data_path).rglob("*.png") if p.is_file()]
     assert len(disk_twins) == 1, f"expected exactly one .png disk twin, got {disk_twins}"
+
+
+# ---------------------------------------------------------------------------
+# Regression: <unlock_file> on a generated image resolves despite the
+# bare-name title vs path-with-extension mismatch
+# ---------------------------------------------------------------------------
+
+def test_generate_image_then_unlock_by_path_resolves(tmp_path: Path):
+    """A generated image registered under a bare title must still resolve when
+    the model unlocks it by the workspace path advertised in the meta card
+    (``<unlock_file>lantern.png</unlock_file>``).
+
+    Repro: ``<generate_image name="lantern">`` registers the artefact with the
+    exact raw name ``lantern`` (contract locked by the tests above), while the
+    meta card instructs the model to emit ``<unlock_file>lantern.png</unlock_file>``.
+    ``artefacts.get()`` is an exact title match, so the unlock used to fail with
+    ``❌ Not found``.
+    """
+    from lollms_client.lollms_discussion._mixin_chat import _resolve_artefact_for_visibility
+
+    disc = _make_discussion(tmp_path)
+    state, _ = _build_state(disc)
+
+    state.feed('<generate_image name="lantern">a glowing lantern</generate_image>')
+    state.flush_remaining_buffer()
+
+    assert disc.artefacts.get("lantern") is not None
+    # The exact-match get() misses the path form...
+    assert disc.artefacts.get("lantern.png") is None
+    # ...but the tolerant visibility resolver finds the record.
+    resolved = _resolve_artefact_for_visibility(disc, "lantern.png")
+    assert resolved is not None, "unlock path must resolve the bare-title artefact"
+    assert resolved.get("title") == "lantern"
+
+    # Normalization variants: "./" prefix, case, extension-less target.
+    assert _resolve_artefact_for_visibility(disc, "./lantern.png") is not None
+    assert _resolve_artefact_for_visibility(disc, "LANTERN.PNG") is not None
+    assert _resolve_artefact_for_visibility(disc, "lantern") is not None
+
+    # A genuinely missing file still reports not-found.
+    assert _resolve_artefact_for_visibility(disc, "nope.png") is None

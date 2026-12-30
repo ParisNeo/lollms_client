@@ -1809,8 +1809,11 @@ def format_user_view(text: str, event_mode: Any = None) -> str:
     cleaned = re.sub(r'<think\b[^>]*>.*?(?:</think>|$)', '', text, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r'<thought\b[^>]*>.*?(?:</thought>|$)', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r'<(?:plan|delegate|verify)\b[^>]*>.*?</(?:plan|delegate|verify)>', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
-    cleaned = re.sub(r'<processing[^>]*>.*?(?:</processing>|$)', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<processing[^>]*>.*?(?:</processing>|$)', '', text, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r'</?processing[^>]*>', '', cleaned, flags=re.IGNORECASE)
+    # Warm-up narration tags (pre-first-token) are telemetry, never answer text.
+    cleaned = re.sub(r'<warmup\b[^>]*>.*?(?:</warmup>|$)', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'</?warmup\b[^>]*>', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'<!--\s*status:[^>]*-->', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'</*\s*(?:done|end)\s*/?\s*>', '', cleaned, flags=re.IGNORECASE)
     # Strip any residual artefact wrappers or orphan closing tags that

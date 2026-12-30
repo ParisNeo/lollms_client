@@ -470,6 +470,30 @@ def _cb(callback: Optional[Callable], text: str, msg_type: MSG_TYPE, meta: Optio
     return True
 
 
+def _format_warmup_tag(message: str, meta: Dict[str, Any]) -> str:
+    """Renders a WARM-UP narration line as a standalone ``<warmup>`` tag.
+
+    Tag-mode renderers receive the whole text stream as a string, so the warm-up
+    narration must be *machine-identifiable* without out-of-band metadata. The
+    line is emitted as a self-contained tag on its own line:
+
+        <warmup stage="rag" status="done" round_id="1" elapsed_s="1.204"
+                progress="0.25" detail="(3 source(s))">Searching your documents…</warmup>
+
+    Attributes carry the structured fields (so a tag parser does not need to
+    parse the label), the body carries the human-readable label. Both are
+    attribute/text escaped; ``detail`` is already appended to the label by the
+    caller and is mirrored as an attribute only when non-empty.
+    """
+    attrs = [f'stage="{html.escape(str(meta.get("stage", "")), quote=True)}"']
+    for key in ("status", "round_id", "progress", "elapsed_s", "detail"):
+        value = meta.get(key)
+        if value is None or value == "":
+            continue
+        attrs.append(f'{key}="{html.escape(str(value), quote=True)}"')
+    return f"<warmup {' '.join(attrs)}>{html.escape(message)}</warmup>\n"
+
+
 def _emit_warmup(
     callback: Optional[Callable],
     event_mode: Any,
@@ -489,9 +513,11 @@ def _emit_warmup(
 
     - CALLBACK MODES (FULL_CALLBACK_MODE / MIXED_MODE): a structured
       ``MSG_TYPE_WARMUP`` event with the full stage meta.
-    - TAG MODES (PROCESSING_TAG_MODE / MIXED_MODE): a processed
-      ``MSG_TYPE_CHUNK`` line flagged ``was_processed`` + ``event_type="warmup"``
-      for single-channel renderers that only read the text stream.
+    - TAG MODES (PROCESSING_TAG_MODE / MIXED_MODE): the narration wrapped in a
+      dedicated ``<warmup …>label</warmup>`` tag, streamed as a processed
+      ``MSG_TYPE_CHUNK`` (``was_processed=True``, ``event_type="warmup"``).
+      The tag makes the line identifiable inside the plain text stream so a
+      tag-mode renderer can style/preview it without parsing the label.
     - SILENT_MODE: nothing at all.
 
     Returns the callback's keep-going decision (``False`` requests cancellation).
@@ -528,11 +554,123 @@ def _emit_warmup(
     if keep_going and getattr(mode, "has_tags", False):
         chunk_meta = dict(meta)
         chunk_meta["event_type"] = "warmup"
-        keep_going = _cb(callback, message + "\n", MSG_TYPE.MSG_TYPE_CHUNK, chunk_meta)
+        chunk_meta["warmup"] = True
+        keep_going = _cb(
+            callback,
+            _format_warmup_tag(message, meta),
+            MSG_TYPE.MSG_TYPE_CHUNK,
+            chunk_meta,
+        )
     return keep_going
 
 
 _BASE64_RE = re.compile(r'^[A-Za-z0-9+/=\s]{500,}$')
+
+
+def _resolve_artefact_for_visibility(discussion, target: str) -> Optional[Dict[str, Any]]:
+    """Resolves a context-visibility tag target to a registered artefact.
+
+    ``artefacts.get()`` is an EXACT title match, so a model that writes
+    ``<unlock_file>./image.png</unlock_file>`` (or omits/adds the extension, or
+    uses different casing) against a record titled ``image.png`` used to fail
+    with "Not found". This resolver walks a tolerant chain:
+
+    1. exact title            → ``artefacts.get(target)``
+    2. normalized title       → same, slash-normalized + case-insensitive scan
+    3. physical_path match    → ``artefacts.get(physical_path=...)`` variants
+    4. extension variant      → add / strip an allowed image extension
+    5. workspace disk twin    → import the file on demand
+    """
+    if not target:
+        return None
+    artefacts = getattr(discussion, "artefacts", None)
+    if artefacts is None:
+        return None
+
+    clean = target.replace("\\", "/").strip()
+    # Only strip a LEADING "./" — ``lstrip("./")`` would also eat the dot of a
+    # hidden file (".env" → "env") and break legitimate lookups.
+    while clean.startswith("./"):
+        clean = clean[2:]
+    if clean.lower() == ".":
+        clean = ""
+    for prefix in ("workspace/", "data_workspace/"):
+        if clean.lower().startswith(prefix):
+            clean = clean[len(prefix):]
+
+    def _key(value: Any) -> str:
+        normalized = str(value or "").replace("\\", "/").strip()
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        return normalized.lower()
+
+    if not clean:
+        return None
+
+    try:
+        art = artefacts.get(clean)
+        if art:
+            return art
+    except Exception:
+        pass
+
+    raw: List[Dict[str, Any]] = []
+    try:
+        raw = list(artefacts._get_all_raw())
+    except Exception:
+        # Minimal artefact managers / test stubs may expose only ``get``.
+        records = getattr(artefacts, "records", None)
+        if isinstance(records, list):
+            raw = list(records)
+        elif hasattr(artefacts, "__iter__"):
+            try:
+                raw = [a for a in artefacts if isinstance(a, dict)]
+            except Exception:
+                raw = []
+
+    wanted = _key(clean)
+    candidates = [wanted]
+    if Path(clean).suffix.lower() not in _IMAGE_ALLOWED_EXTS:
+        candidates.extend(f"{wanted}{ext}" for ext in sorted(_IMAGE_ALLOWED_EXTS))
+    elif Path(clean).suffix:
+        candidates.append(wanted[: -len(Path(clean).suffix)])
+
+    for art_item in raw:
+        if _key(art_item.get("title")) in candidates:
+            return art_item
+    for art_item in raw:
+        if _key(art_item.get("physical_path")) in candidates:
+            return art_item
+
+    for name in candidates:
+        try:
+            art = artefacts.get(physical_path=name)
+            if art:
+                return art
+        except Exception:
+            pass
+
+    try:
+        ws_root = _resolve_tool_workspace_root(discussion)
+    except Exception:
+        return None
+    for name in candidates:
+        try:
+            disk_path = ws_root / name
+            if disk_path.is_file():
+                imported = artefacts.import_file(file_path=disk_path, title=name, active=False)
+                if imported:
+                    # ``import_file`` may return the artefact dict, a truthy
+                    # status or a record with a different title; always prefer
+                    # the canonical dict when one is available.
+                    if isinstance(imported, dict):
+                        return imported
+                    resolved = artefacts.get(name)
+                    if resolved:
+                        return resolved
+        except Exception:
+            continue
+    return None
 
 
 def _resolve_tool_workspace_root(discussion) -> Path:
@@ -4982,7 +5120,7 @@ class _StreamState:
             empty_files = []
 
             for t_file in targets:
-                art = self.discussion.artefacts.get(t_file)
+                art = _resolve_artefact_for_visibility(self.discussion, t_file)
                 if not art:
                     not_found.append(t_file)
                 elif tag_name == "unlock_file" and (
@@ -5854,6 +5992,12 @@ class _StreamState:
             # name (e.g. "apple") so `artefacts.get("apple")` resolves (test
             # contract + LLM mental model). Nested paths or names that already
             # carry an image extension use the normalized workspace path.
+            #
+            # NOTE: the meta card advertises `<unlock_file>{img_rel_path}</unlock_file>`,
+            # which differs from this bare title by the extension. That is fine:
+            # `<unlock_file>` resolution goes through the tolerant
+            # `_resolve_artefact_for_visibility` (extension / `./` / case
+            # variants), never through the exact-match `artefacts.get()`.
             artefact_title = img_rel_path
             if (
                 name
@@ -7538,6 +7682,7 @@ def _maybe_fold_virtual_history_in_place(
     summarize_fn=None,
     *,
     keep_recent: int = 8,
+    force: bool = False,
 ):
     """
     Prune the transient ``virtual_history`` list used inside ``chat()`` in
@@ -7551,17 +7696,52 @@ def _maybe_fold_virtual_history_in_place(
 
     This helper closes the gap by trimming ``virtual_history`` to at most
     ``keep_recent`` trailing messages, replacing the dropped prefix with a
-    single synthetic ``system`` marker. It ALWAYS prunes (independent of the
-    backend summariser) so the payload is guaranteed to fit.
+    single synthetic ``system`` marker. It is a NO-OP when the transcript
+    already fits (``len <= keep_recent``) unless ``force=True``.
 
-    ``summarize_fn`` is accepted for signature symmetry with the persisted
-    compressor but is currently unused here; the marker is a lightweight
-    reference, not an LLM synopsis. Returns the number of messages removed.
+    ``summarize_fn`` (``fn(text, index, total) -> str``) is used when supplied:
+    the dropped prefix is folded through it so the marker carries a real
+    synopsis instead of a bare count. Any summarizer failure falls back to the
+    lightweight count marker. Returns the number of messages removed.
     """
-    return _prune_virtual_history_in_place(virtual_history, keep_recent=keep_recent)
+    if virtual_history is None or not isinstance(virtual_history, list):
+        return 0
+    if len(virtual_history) <= keep_recent and not force:
+        return 0
+    note = None
+    if callable(summarize_fn):
+        dropped_text = _collect_virtual_history_text(
+            virtual_history, keep_recent=keep_recent,
+        )
+        if dropped_text:
+            try:
+                note = summarize_fn(dropped_text, 0, 1) or None
+            except Exception:
+                note = None
+    return _prune_virtual_history_in_place(
+        virtual_history, keep_recent=keep_recent, folded_note=note,
+    )
 
 
-def _prune_virtual_history_in_place(virtual_history, *, keep_recent: int = 8) -> int:
+def _collect_virtual_history_text(virtual_history, *, keep_recent: int) -> str:
+    """Concatenate the ``content`` of the prefix that pruning would drop."""
+    total = len(virtual_history)
+    keep = max(0, min(keep_recent, total))
+    prefix = virtual_history[: total - keep] if keep else virtual_history
+    parts = []
+    for entry in prefix:
+        if isinstance(entry, dict):
+            content = entry.get("content", "")
+        else:
+            content = getattr(entry, "content", "")
+        if isinstance(content, str) and content.strip():
+            parts.append(content)
+    return "\n".join(parts)
+
+
+def _prune_virtual_history_in_place(
+    virtual_history, *, keep_recent: int = 8, folded_note: Optional[str] = None,
+) -> int:
     """
     Trim ``virtual_history`` in place to at most ``keep_recent`` trailing
     messages, folding the dropped prefix into one compact ``system`` marker.
@@ -7592,13 +7772,18 @@ def _prune_virtual_history_in_place(virtual_history, *, keep_recent: int = 8) ->
     # homogeneous with every other virtual_history entry, all of which expose
     # ``sender_type`` / ``content``. A raw dict here crashed downstream
     # consumers such as _split_rounds (vh.sender_type -> AttributeError).
-    marker = SimpleNamespace(
-        sender_type="system",
-        content=(
+    if folded_note:
+        content = (
+            f"[context-compressed] {dropped} earlier message(s) folded into "
+            f"this synopsis; {keep_recent} most recent turns retained:\n\n"
+            f"{folded_note}"
+        )
+    else:
+        content = (
             f"[context-compressed] {dropped} earlier message(s) were pruned "
             f"to fit the model window; {keep_recent} most recent turns retained."
-        ),
-    )
+        )
+    marker = SimpleNamespace(sender_type="system", content=content)
     if head_offset:
         new_list = virtual_history[:1] + [marker] + kept_tail
     else:
@@ -13651,7 +13836,9 @@ class ChatMixin:
                                 )
                                 # The folded history must be reflected in the live
                                 # virtual_history so the NEXT round's prompt (and the
-                                # pre-generation check below) uses it.
+                                # pre-generation check below) uses it. Pass the
+                                # summarizer through so the fold carries a real
+                                # synopsis, and drive it via the accepted kwargs.
                                 _maybe_fold_virtual_history_in_place(
                                     virtual_history,
                                     _summ_cb_if_available(self.lollmsClient),
@@ -13774,17 +13961,22 @@ class ChatMixin:
             # the round's live `messages_list` beyond the fold the helper does.
             try:
                 if messages_list and len(messages_list) > 2:
-                    _pre_messages_before = len(messages_list)
-                    # The helper ALWAYS prunes (no threshold/force kwargs); it
-                    # folds the oldest half of the branch history and returns an
-                    # int (new message count). It is a no-op when <= keep_recent.
-                    _warmup("compression", "start")
-                    _maybe_fold_virtual_history_in_place(
+                    # Reflect the CONTEXT STRUCTURE, not a raw list length:
+                    # messages_list carries the system prompt + artefact/tool
+                    # scaffolding, while virtual_history is the live transcript.
+                    # Compare the transcript against itself so a no-op fold is
+                    # never mistaken for a real compression (that stale
+                    # comparison rebuilt the wire context every round and
+                    # re-narrated compression with nothing to compress).
+                    _pre_vh_before = len(virtual_history)
+                    _will_fold = _pre_vh_before > 8
+                    if _will_fold:
+                        _warmup("compression", "start")
+                    _folded = _maybe_fold_virtual_history_in_place(
                         virtual_history,
                         _summ_cb_if_available(self.lollmsClient),
                     )
-                    _warmup("compression", "done")
-                    if len(virtual_history) < _pre_messages_before:
+                    if _folded:
                         # Rebuild the wire context from the now-folded virtual
                         # history so the generation call actually SEES the
                         # compressed messages (the stale list was the crash cause).
@@ -13797,10 +13989,14 @@ class ChatMixin:
                             debug=debug_enabled,
                             system_prompt_override=current_system_prompt,
                         )
+                        _warmup(
+                            "compression", "done",
+                            detail=f"({_folded} msg folded)",
+                        )
                         _dbg(
                             f"[Context] Pre-generation fold: "
-                            f"{_pre_messages_before} -> {len(virtual_history)} "
-                            f"messages (wire context rebuilt)."
+                            f"{_pre_vh_before} -> {len(virtual_history)} "
+                            f"transcript message(s) (wire context rebuilt)."
                         )
             except Exception as _pre_ctx_err:
                 _dbg(f"[Context] Pre-generation compression check failed: {_pre_ctx_err}")
@@ -17402,6 +17598,13 @@ class ChatMixin:
         # Strip round tags and mimicked markers from final saved message content
         ai_msg.content = re.sub(r'<round\s+id=["\'][^"\']*["\']\s*/?>\n?', '', ai_msg.content, flags=re.IGNORECASE)
         ai_msg.content = re.sub(r'\[🔒[^\]]*\]', '', ai_msg.content).strip()
+
+        # Strip pre-first-token WARM-UP narration tags from the persisted
+        # message. They are telemetry (streamed as processed chunk mirrors for
+        # tag-mode renderers, never answer prose) — a persisted copy would
+        # surface raw XML in bubbles and in the "Edit Message" dialog.
+        ai_msg.content = re.sub(r'<warmup\b[^>]*>.*?(?:</warmup>|$)', '', ai_msg.content, flags=re.DOTALL | re.IGNORECASE)
+        ai_msg.content = re.sub(r'</?warmup\b[^>]*>', '', ai_msg.content, flags=re.IGNORECASE)
 
         # ── 🛡️ DOCTRINE: NO POST-GENERATION ARTIFACT TAG SWEEP ──
         # The Dual-Stream Buffer is the SOLE owner of artifact tag lifecycle:

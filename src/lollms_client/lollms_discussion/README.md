@@ -1314,9 +1314,20 @@ A slow model load or a long prompt prefill leaves the app waiting after the user
 | EventMode | What the renderer receives |
 | :--- | :--- |
 | `FULL_CALLBACK_MODE` | a `MSG_TYPE_WARMUP` event (`text` = human label, `meta` = stage dict) |
-| `MIXED_MODE` | the `MSG_TYPE_WARMUP` event **and** a processed `MSG_TYPE_CHUNK` (`was_processed=True`, `event_type="warmup"`) |
-| `PROCESSING_TAG_MODE` | only the processed `MSG_TYPE_CHUNK` (`was_processed=True`, `event_type="warmup"`) |
+| `MIXED_MODE` | the `MSG_TYPE_WARMUP` event **and** a processed `MSG_TYPE_CHUNK` carrying the inline `<warmup>` tag (`was_processed=True`, `event_type="warmup"`) |
+| `PROCESSING_TAG_MODE` | only the processed `MSG_TYPE_CHUNK` carrying the inline `<warmup>` tag (`was_processed=True`, `event_type="warmup"`) |
 | `SILENT_MODE` | nothing |
+
+**The inline `<warmup>` tag (tag modes):** in `PROCESSING_TAG_MODE` the app only reads the text stream, so the narration line is wrapped in a dedicated tag on its own line instead of being sent as raw text. Attributes carry the structured fields; the body carries the human-readable label:
+
+```xml
+<warmup stage="rag" status="done" round_id="1" elapsed_s="1.204" detail="(3 source(s))">Searching your documents… (3 source(s))</warmup>
+```
+
+*   Attributes: `stage`, `status`, `round_id`, `progress`, `elapsed_s`, `detail` — all optional except `stage` and `status`, all XML-escaped.
+*   The chunk also carries `meta["was_processed"]=True`, `meta["event_type"]="warmup"` and `meta["warmup"]=True`, so a tag parser and a meta-driven renderer are both valid.
+*   `format_user_view` strips `<warmup …>…</warmup>` (and orphan openers/closers), so the tag never lands in `ai_msg.content`.
+*   In `MIXED_MODE` the tag accompanies the `MSG_TYPE_WARMUP` event — render one channel only, never both.
 
 **Guarantees:**
 

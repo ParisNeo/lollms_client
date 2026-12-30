@@ -30,7 +30,49 @@ TOOL_LIBRARY_ICON = "JS"
 
 _VALID_AUTONOMY_LEVELS = ("strict", "safe", "full_access")
 AUTONOMY_LEVEL: str = "safe"
-_EXECUTION_TIMEOUT_SECONDS: float = 120.0
+# Tri-state per-slice timeout override:
+#   None → not configured (env var / 120s default applies)
+#   0.0  → EXPLICITLY DISABLED (no timeout at all — long node jobs)
+#   >0.0 → the operator's wall-clock slice in seconds
+_EXECUTION_TIMEOUT_SECONDS: Optional[float] = None
+_DEFAULT_EXECUTION_TIMEOUT_SECONDS: float = 120.0
+_MAX_TIMEOUT_SECONDS: float = 7 * 24 * 3600.0  # 7 days
+
+
+def _parse_timeout_token(raw: Any) -> Optional[float]:
+    """Parses a timeout token: None=unset, 0.0=disabled, >0=seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text in ("none", "off", "unlimited", "no", "disabled", "infinite", "inf"):
+        return 0.0
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_node_timeout() -> Optional[float]:
+    """Effective node timeout in seconds, or None when DISABLED entirely.
+
+    full_access deactivates the timeout (the operator opted out of the
+    sandbox); a configured/env value of 0/"none"/"off" disables it in safe
+    mode too. Positive values are floored at 10s and capped at 7 days.
+    """
+    if AUTONOMY_LEVEL == "full_access":
+        return None
+    configured = _parse_timeout_token(globals().get("_EXECUTION_TIMEOUT_SECONDS", None))
+    if configured is None:
+        configured = _parse_timeout_token(os.environ.get("LOLLMS_NODE_TIMEOUT", ""))
+    if configured is None:
+        configured = _DEFAULT_EXECUTION_TIMEOUT_SECONDS
+    if configured <= 0:
+        return None
+    return max(10.0, min(float(configured), _MAX_TIMEOUT_SECONDS))
 
 
 def _resolve_initial_autonomy_level() -> str:
@@ -59,12 +101,15 @@ def init_tools_library(config: Optional[dict] = None) -> None:
             ASCIIColors.warning(
                 f"[execute_node] Invalid autonomy_level {autonomy!r}; keeping {AUTONOMY_LEVEL!r}."
             )
-        try:
-            t = float(config.get("execution_timeout_seconds") or 0)
-            if t > 0:
-                _EXECUTION_TIMEOUT_SECONDS = t
-        except Exception:
-            pass
+        if "execution_timeout_seconds" in config:
+            parsed = _parse_timeout_token(config.get("execution_timeout_seconds"))
+            if parsed is None and config.get("execution_timeout_seconds") not in (None, ""):
+                ASCIIColors.warning(
+                    f"[execute_node] Ignoring invalid execution_timeout_seconds "
+                    f"{config.get('execution_timeout_seconds')!r}; using default."
+                )
+            else:
+                _EXECUTION_TIMEOUT_SECONDS = parsed
 
 
 def _node_executable() -> Optional[str]:
@@ -95,6 +140,7 @@ def _run_node(script_path: Path, args: Optional[List[str]] = None, *, cwd: Optio
             "stderr": "",
         }
     cmd = [node, str(script_path), *[str(a) for a in (args or [])]]
+    effective_timeout = _resolve_node_timeout()
     try:
         proc = subprocess.run(
             cmd,
@@ -103,7 +149,8 @@ def _run_node(script_path: Path, args: Optional[List[str]] = None, *, cwd: Optio
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=_EXECUTION_TIMEOUT_SECONDS if _EXECUTION_TIMEOUT_SECONDS > 0 else None,
+            # None → wait forever (long job, or full_access).
+            timeout=effective_timeout,
         )
         out = proc.stdout or ""
         err = proc.stderr or ""
@@ -118,7 +165,11 @@ def _run_node(script_path: Path, args: Optional[List[str]] = None, *, cwd: Optio
     except subprocess.TimeoutExpired:
         return {
             "success": False,
-            "error": f"Node.js execution timed out after {_EXECUTION_TIMEOUT_SECONDS}s.",
+            "error": (
+                f"Node.js execution timed out after {effective_timeout:.0f}s. "
+                "For a long-running job set execution_timeout_seconds=0 "
+                "(no timeout) or use full_access autonomy."
+            ),
             "output": "",
             "stderr": "",
         }

@@ -8334,6 +8334,8 @@ JSON:"""
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
         python_family_permissions: Optional[Dict[str, bool]] = None,
+        python_authorized_folders: Optional[List] = None,
+        shell_authorized_folders: Optional[List] = None,
         confirm_handler: Optional[Callable] = None,
         *args, **kwargs
     ) -> Dict[str, Dict[str, Any]]:
@@ -8437,6 +8439,11 @@ JSON:"""
                 # `python_autonomy_level="full_access"` (the two axes are orthogonal).
                 if python_family_permissions is not None:
                     py_cfg["family_permissions"] = dict(python_family_permissions)
+
+            if python_authorized_folders is not None:
+                lcp_binding.host_tool_configs.setdefault("execute_python", {})["authorized_folders"] = list(python_authorized_folders)
+            if shell_authorized_folders is not None:
+                lcp_binding.host_tool_configs.setdefault("system_shell", {})["authorized_folders"] = list(shell_authorized_folders)
 
             _libraries_to_mount: List[str] = []
 
@@ -10719,6 +10726,8 @@ JSON:"""
         shell_autonomy_level: Optional[str] = "safe",
         python_autonomy_level: Optional[str] = "safe",
         python_family_permissions: Optional[Dict[str, bool]] = None,
+        python_authorized_folders: Optional[List] = None,
+        shell_authorized_folders: Optional[List] = None,
         confirm_handler: Optional[Callable] = None,
         dynamic_effort: bool = False,
         builtin_tools_activation_list: Optional[List[str]] = None,
@@ -10788,6 +10797,25 @@ JSON:"""
         To disable the sandbox itself (trusted host, run anything)::
 
             python_autonomy_level="full_access"
+
+        To widen the sandbox PATH SCOPE (authorized folders list)
+        ---------------------------------------------------------
+        ``python_authorized_folders`` / ``shell_authorized_folders`` accept a list
+        of directory paths that are treated exactly like the workspace in
+        ``safe`` and ``strict`` modes: the sandbox path guard permits reads and
+        writes inside them and the risky-path detector does not flag them.
+        Outside the workspace AND outside the authorized folders the guard still
+        blocks. This is a SCOPE control, not a permission — a risky operation
+        family (network/process/delete/...) inside an authorized folder still
+        follows ``python_autonomy_level`` + ``python_family_permissions``. In
+        ``full_access`` the sandbox is off, so the list is moot.
+
+            personality.chat(
+                prompt="Process the shared dataset.",
+                enable_python_exec=True,
+                python_autonomy_level="safe",
+                python_authorized_folders=["C:/data/shared", "D:/incoming"],
+            )
 
         .. note::
             The former ``auto_approve_python`` boolean has been REMOVED — it was only
@@ -10982,6 +11010,8 @@ JSON:"""
             shell_autonomy_level=shell_autonomy_level,
             python_autonomy_level=python_autonomy_level,
             python_family_permissions=python_family_permissions,
+            python_authorized_folders=python_authorized_folders,
+            shell_authorized_folders=shell_authorized_folders,
             confirm_handler=confirm_handler
         )
 
