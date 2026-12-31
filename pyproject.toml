@@ -67,6 +67,7 @@ lollms-bot = "lollms_client.apps.lollms_bot.cli:main"
 lollms-code = "lollms_client.apps.lollms_code.cli:main"
 lollms-shell = "lollms_client.apps.lollms_shell.cli:main"
 lollms-forge = "lollms_client.apps.lollms_forge.cli:main"
+lollms-app-builder = "lollms_client.apps.lollms_app_builder.cli:main"
 lollms-config = "lollms_client.apps.lollms_config.cli:main"
 lollms-config-wizard = "lollms_client.lollms_config_cli_env:run_wizard_and_save"
 

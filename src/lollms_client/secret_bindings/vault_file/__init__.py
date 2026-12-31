@@ -71,6 +71,13 @@ class VaultFileSecretBinding(LollmsSecretBinding):
         # Register profiles from constructor config.
         self._register_profiles_from_config(kwargs.get("profiles"))
 
+        # Optional auto-unlock: when a passphrase is supplied in the binding
+        # config (``passphrase`` / ``vault_passphrase``) the vault opens on
+        # load so callers do not need an explicit ``unlock_vault`` step.
+        passphrase = kwargs.get("passphrase") or kwargs.get("vault_passphrase")
+        if passphrase:
+            self.unlock(passphrase=str(passphrase))
+
     # ── lifecycle ────────────────────────────────────────────────────────
 
     def unlock(self, **kwargs: Any) -> bool:

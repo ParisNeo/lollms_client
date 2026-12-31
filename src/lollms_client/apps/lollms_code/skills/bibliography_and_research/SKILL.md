@@ -1,10 +1,12 @@
 ---
-name: bibliography_and_research
-title: Bibliography, Academic Literature & Research Synthesis
-category: research
+name: Bibliography and Research
+category: domain/research
 tags: [bibliography, zotero, arxiv, citations, research, literature_review]
 description: Methodology for searching academic papers, extracting citations, structuring bibliographies, and synthesizing research findings.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # Bibliography and Research Skill

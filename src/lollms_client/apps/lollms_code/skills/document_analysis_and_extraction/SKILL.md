@@ -1,10 +1,12 @@
 ---
-name: document_analysis_and_extraction
-title: Document Analysis, Extraction and Annotation
-category: document_processing
+name: Document Analysis and Extraction
+category: domain/documents
 tags: [documents, pdf, docx, xlsx, pptx, extraction, proofreading, annotations]
 description: In-depth workflow for extracting text, tables, schemas, and applying corrections or comments to PDF, Word, Excel, and PowerPoint documents.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # Document Analysis and Extraction Skill

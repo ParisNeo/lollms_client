@@ -1040,6 +1040,70 @@ _CODEBASE_DOC_CLAIM_RE = re.compile(
     r"dependency|dependencies|directory\s+structure|file\s+structure|codebase)\b",
     re.IGNORECASE,
 )
+# The claim regex above matches ordinary English prose ("architecture",
+# "module", "component"...). A human-facing document (a letter, a response to
+# a colleague, a programme roadmap) trips it even though it says nothing about
+# THIS repository. To block only genuine *codebase* fiction, the guard also
+# requires CONCRETE code-shaped evidence in the body: source-file references
+# ending in a code extension, backticked identifiers, or code constructs
+# (`def`/`class`/`import` lines). A prose doc that merely mentions the word
+# "architecture" contains none of these and is allowed through.
+_CODEBASE_CODE_EVIDENCE_RE = re.compile(
+    r"(?:"
+    # source file paths / names with a code extension (abc.py, src/x.ts, ...)
+    r"\b[\w./\\-]+\.(?:py|js|ts|tsx|jsx|mjs|cjs|java|kt|go|rs|rb|php|cs|cpp|cc|"
+    r"cxx|hpp|hh|c|h|swift|scala|sh|ps1|mjs)\b"
+    # explicit code constructs at line start (possibly indented)
+    r"|^\s*(?:async\s+)?def\s+\w+\s*\("
+    r"|^\s*class\s+[A-Z]\w*\s*[\(:]"
+    r"|^\s*(?:from\s+[\w.]+\s+)?import\s+[\w.]+"
+    # backticked identifiers/paths, e.g. `LCPManager`, `src/foo.py`, `my_func`
+    r"|`[A-Za-z_][\w./\\:-]*`"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Phrases that explicitly bind a document to THIS repository rather than to
+# generic prose. Used to keep the fabricated-doc guard scoped to genuine
+# codebase deliverable even in a session where no file tool has run yet.
+_CODEBASE_TARGET_CLAIM_RE = re.compile(
+    r"\b(?:this\s+(?:codebase|repository|repo|project(?:'s)?\s+code)|"
+    r"the\s+(?:codebase|repository|repo)\s+(?:of|for)\s+this|"
+    r"within\s+this\s+(?:repo|repository|codebase))\b",
+    re.IGNORECASE,
+)
+
+
+def _session_looks_like_code_context(
+    discussion: Any,
+    param_types_by_tool: Optional[Mapping[str, Any]],
+    title: str,
+    body: str,
+) -> bool:
+    """Return True only when this session is genuinely working on a codebase.
+
+    LollmsDiscussion is a general-purpose conversation engine (emails, letters,
+    essays, roadmaps ...). The fabricated-documentation guard must never fire in
+    a plain writing session. We therefore require an affirmative code signal:
+
+    1. an inspection tool is mounted for this round, or
+    2. a read/evidence tool already ran in this discussion, or
+    3. the document explicitly targets this repository ("this codebase",
+       "this repo", a repo-relative source path).
+
+    Anything else is treated as ordinary prose and left untouched.
+    """
+    if param_types_by_tool:
+        for _name in param_types_by_tool:
+            if _READ_EVIDENCE_TOOL_RE.search(str(_name or "")):
+                return True
+    if getattr(discussion, "_session_read_evidence", None):
+        return True
+    _probe = f"{title or ''}\n{(body or '')[:4000]}"
+    if _CODEBASE_TARGET_CLAIM_RE.search(_probe):
+        return True
+    return False
+
+
 _DOC_ARTEFACT_TYPES = {"md", "markdown", "txt", "text", "rst"}
 
 
@@ -4387,11 +4451,25 @@ class _StreamState:
                     )
                     _evidence = getattr(self.discussion, "_session_read_evidence", None)
                     _has_evidence = bool(_evidence)
+                    _body = body or ""
+                    # LollmsDiscussion is general-purpose (emails, letters,
+                    # roadmaps ...), NOT code-only. The guard may only fire in a
+                    # genuine code session (inspection tools mounted / evidence /
+                    # explicit "this repo" claim) AND when the body both claims
+                    # codebase knowledge and shows concrete code-shaped evidence.
+                    # A plain prose deliverable is never blocked.
+                    _code_context = _session_looks_like_code_context(
+                        self.discussion,
+                        getattr(self, "_param_types_by_tool", None),
+                        title,
+                        _body,
+                    )
                     if (
                         _looks_doc
                         and not _has_evidence
-                        and _CODEBASE_DOC_CLAIM_RE.search(body or "")
-                        and _CODEBASE_DOC_CLAIM_RE.search(str(title or "") + "\n" + (body or "")[:4000])
+                        and _code_context
+                        and _CODEBASE_DOC_CLAIM_RE.search(_body)
+                        and _CODEBASE_CODE_EVIDENCE_RE.search(_body)
                     ):
                         self._record_dispatch_error(
                             f"fabricated_documentation: artifact '{title}' claims codebase "
@@ -11945,6 +12023,20 @@ class ChatMixin:
                         t_name for t_name, _t_spec in lcp_tools.items()
                         if t_name in _admission
                     ]
+                # VLM CAPABILITY GATE: `tool_view_slides` returns transient slide
+                # IMAGES as vision content. A non-vision model can never consume
+                # those images, so exposing the tool would only waste a round on a
+                # render that lands on a blind model. Admit the rest of the
+                # PowerPoint family unconditionally (text-only build/edit/read);
+                # drop `tool_view_slides` unless the active model has vision.
+                if "tool_view_slides" in mounted_lib_tools and not self._active_llm_has_vision():
+                    mounted_lib_tools = [
+                        t_name for t_name in mounted_lib_tools if t_name != "tool_view_slides"
+                    ]
+                    ASCIIColors.info(
+                        "[ChatMixin] Active model has no vision capability - "
+                        "'tool_view_slides' withheld from the toolset."
+                    )
                 for t_name in mounted_lib_tools:
                     active_tools[t_name] = lcp_tools[t_name]
                 _office_mount_outcomes[_lib_name] = mounted_lib_tools
@@ -13099,6 +13191,12 @@ class ChatMixin:
                 # Mutated by the soft failure-signature guard below so the round
                 # loop's shake/perturbation machinery engages on the next round.
                 nonlocal noncompliance_streak
+                # NATIVE-PATH VISION PARITY: tool-result images (e.g. the
+                # transient slide renders from `tool_view_slides`) must reach
+                # the VLM in native tool-calling mode exactly as the XML `<tool>`
+                # path does. `round_images` is the chat()-scope vision buffer
+                # consumed by the next LLM call.
+                nonlocal round_images
 
                 tool_res: Any = None
                 tool_success = False
@@ -13650,7 +13748,43 @@ class ChatMixin:
                         "error": tool_res.get("error") if isinstance(tool_res, dict) else None,
                     })
 
-                # ── Return tool_results for the binding's internal loop ──
+                # �� NATIVE-PATH VISION INJECTION (parity with XML path) ��
+                # A tool may return base64 images (e.g. `tool_view_slides`
+                # attaches rendered slide PNGs). On the XML `<tool>` path those
+                # are collected into `round_images` and shown to the VLM next
+                # round. The native tool-calling channel is a separate loop that
+                # never touched `round_images`, so a VLM calling the tool
+                # natively got only the JSON text and never SAW the images.
+                # Mirror the XML injection here (no-op when the model has no
+                # vision or the tool returned no image).
+                if tool_success and isinstance(tool_res, dict):
+                    try:
+                        _native_vlm_blocks = _inject_tool_images_for_vlm(
+                            tool_res, self.lollmsClient
+                        )
+                    except Exception as _vlm_ex:
+                        trace_exception(_vlm_ex)
+                        _native_vlm_blocks = []
+                    if _native_vlm_blocks:
+                        _existing_round_images = round_images if round_images is not None else []
+                        _seen_b64 = {
+                            blk.get("image_url", {}).get("url", "")
+                            for blk in _existing_round_images if isinstance(blk, dict)
+                        }
+                        for _blk in _native_vlm_blocks:
+                            _b64_url = _blk.get("image_url", {}).get("url", "")
+                            if _b64_url and _b64_url not in _seen_b64:
+                                _existing_round_images.append(_blk)
+                                _seen_b64.add(_b64_url)
+                        if round_images is None:
+                            round_images = _existing_round_images
+                        ASCIIColors.success(
+                            f"[ChatMixin][native] Injected {len(_native_vlm_blocks)} "
+                            f"tool-generated image(s) into vision context for round "
+                            f"{round_count + 1}."
+                        )
+
+                # �� Return tool_results for the binding's internal loop ��
                 return {"tool_results": [{
                     "tool_call_id": tool_call_id,
                     "content": clean_result_str,

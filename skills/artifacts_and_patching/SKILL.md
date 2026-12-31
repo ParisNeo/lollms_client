@@ -3,7 +3,7 @@ name: Lollms Artifacts and Surgical Patching
 description: Teaches the model how to formulate strategic <coding_plan> blocks, apply indentation-agnostic Aider search/replace patches, manage Git-like version logs, and control in-message status reporting.
 author: ParisNeo
 version: 1.0.0
-category: lollms_client/artifacts
+category: domain/content
 created: 2026-05-24
 visibility: loadable
 modifiable: false

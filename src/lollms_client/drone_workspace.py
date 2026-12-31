@@ -1,8 +1,8 @@
 
 """Per-drone workspace layout — one `.lollms/` root for every drone.
 
-Every LoLLMs drone app (lollms-code, lollms-shell, lollms-bot, lollms-forge)
-stores its project-local state under a **single** hidden folder:
+Every LoLLMs drone app (lollms-code, lollms-shell, lollms-bot, lollms-forge,
+lollms-app-builder) stores its project-local state under a **single** hidden folder:
 
     <workspace>/.lollms/<drone>/
 
@@ -16,8 +16,8 @@ skills — that is **not** always visible to the model: files start unloaded and
 are pulled into context on demand (progressive disclosure).
 
 Legacy folders (``.lollms_code``, ``.lollms-bot``, ``.lollms-shell``,
-``.lollms_forge``) are recognised and migrated in place by
-:func:`migrate_legacy_drone_dirs` so no existing project loses state.
+``.lollms_forge``, ``.lollms_app_builder``) are recognised and migrated in
+place by :func:`migrate_legacy_drone_dirs` so no existing project loses state.
 """
 
 from __future__ import annotations
@@ -37,10 +37,17 @@ LEGACY_DRONE_DIRS: Dict[str, str] = {
     ".lollms-bot": "lollms_bot",
     ".lollms-shell": "lollms_shell",
     ".lollms_forge": "lollms_forge",
+    ".lollms_app_builder": "lollms_app_builder",
 }
 
 #: Drone ids that own a per-project workspace.
-DRONE_IDS = ("lollms_code", "lollms_shell", "lollms_bot", "lollms_forge")
+DRONE_IDS = (
+    "lollms_code",
+    "lollms_shell",
+    "lollms_bot",
+    "lollms_forge",
+    "lollms_app_builder",
+)
 
 
 def drone_root(workspace_path: Union[str, Path]) -> Path:

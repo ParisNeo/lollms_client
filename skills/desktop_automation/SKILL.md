@@ -1,7 +1,7 @@
 ---
-name: desktop_automation
+name: Desktop Automation
 title: Desktop UI Automation and Computer Use
-category: desktop_automation
+category: domain/automation
 tags: [computer_use, automation, screenshot, gui, mouse, keyboard]
 required_tools: [tool_computer_screenshot, tool_computer_click]
 description: Vision-driven desktop automation loop for inspecting screens, locating UI elements, typing, and clicking.

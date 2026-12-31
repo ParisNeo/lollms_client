@@ -1,11 +1,13 @@
 ---
-name: git_workflow_mastery
-title: Git Version Control and Safe Branching
-category: version_control
+name: Git Workflow Mastery
+category: domain/engineering
 tags: [git, branching, commits, stash, safety, workflow]
 required_tools: [tool_git_status, tool_git_diff, tool_git_commit, tool_git_checkout]
 description: Safe, professional Git workflow guidelines, branch isolation, and uncommitted change protection.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # Git Workflow Mastery Skill

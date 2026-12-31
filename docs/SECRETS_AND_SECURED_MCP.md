@@ -166,8 +166,10 @@ two-tier pattern exactly (no new architecture — one more row):
 - constructor params: `secret_binding_name`, `secret_binding_config`,
   `secret_binding_profiles`, `secret_model_profiles`,
   `secret_bindings_dir = Path(__file__).parent / "secret_bindings"`;
-- `self.secrets`, `self.secretss`, `_active_secret_alias`,
-  `secret_binding_profiles_registry`, `secret_model_profiles_registry`;
+- `self.secrets`, `self.secretss` (dict of aliases), `_active_secret_alias`,
+  `self.secrets_binding_profiles_registry`, `self.secrets_model_profiles_registry`
+  — note the **plural** `secrets_` prefix on the two registries; they are not
+  named `secret_binding_profiles_registry`;
 - manages `LollmsSecretBindingManager` (same `_load_binding_class` / `BindingName` pattern as `LollmsTOOLBindingManager`);
 - `switch_secrets`, `mount_secrets`, `ensure_secrets`, `update_secret_binding`;
 - participation in the post-init modality check + `_maybe_eager` + `save_config` (values never written — refs only);

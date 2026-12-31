@@ -1,11 +1,13 @@
 ---
-name: file_organization
-title: File and Directory Organization
-category: workspace_management
+name: Autonomous File Organization
+category: domain/automation
 tags: [file_organization, classes, mapping, directory_structure, sub_agents, cleanup, migration, file_and_folder_organization]
 required_tools: [tool_organize_files_from_plan]
 description: Four-phase autonomous methodology for scanning directories, building classes.md and mapping.yaml, inspecting ambiguous files, requesting user confirmation, and executing automated migrations.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # File and Directory Organization Skill

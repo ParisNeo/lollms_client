@@ -1,7 +1,7 @@
 ---
-title: "PPTX Presentation Design, Template Cloning, and python-pptx Mastery"
+name: "PPTX Presentation Design, Template Cloning, and python-pptx Mastery"
 description: "Comprehensive guide to designing, creating, cloning, and updating professional 16:9 presentation slide decks (.pptx) in Python using python-pptx."
-category: "presentation_engineering"
+category: domain/documents
 tags: [pptx, python-pptx, powerpoint, presentation, slides, charts, template_cloning]
 visibility: loadable
 modifiable: true

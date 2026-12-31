@@ -3,7 +3,7 @@ name: Proactive Partner Bridge Server
 description: Architecture and usage guide for the Couples Counselor Bridge Server — multi-platform messaging that routes Discord/Slack/Telegram/WhatsApp channels to the couple's vault tenants.
 author: LoLLMS
 version: 1.0.0
-category: lollms_client/connections
+category: domain/agentic
 visibility: loadable
 modifiable: false
 ---

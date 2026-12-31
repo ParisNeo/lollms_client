@@ -45,12 +45,11 @@ against `_mixin_chat.py`'s signature).
 | `list_available_models` † | `False` | [list_available_models.md](list_available_models.md) |
 | `enforce_end_tag` | `False` | [enforce_end_tag.md](enforce_end_tag.md) |
 | `dynamic_effort` | `False` | [dynamic_effort.md](dynamic_effort.md) |
-| `clean_reasoning_at_save` † | `True` | [clean_reasoning_at_save.md](clean_reasoning_at_save.md) |
 | `remove_thinking_blocks` | `True` | (in master table — strips `<think>` on save) |
 | `verbose` | `False` | (in master table) |
 
 > **† kwarg-only**: declared flags forwarded via `**kwargs`, not present in the
-> `chat()` signature (`stream`, `list_available_models`, `clean_reasoning_at_save`).
+> `chat()` signature (`stream`, `list_available_models`).
 > See the master table's footnote in `../CHAT_BOOLEAN_FLAGS.md`.
 
 ### Artifacts (Workspace Files)

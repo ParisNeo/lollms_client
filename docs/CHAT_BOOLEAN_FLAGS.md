@@ -68,7 +68,6 @@ the table below.
 | `list_available_models` † | `False` | Core loop | model picker tool |
 | `enforce_end_tag` | `False` | Core loop | strict `<done/>` protocol |
 | `dynamic_effort` | `False` | Core loop | `<effort>` interception |
-| `clean_reasoning_at_save` † | `True` | Core loop | scrub `midthink` before saving |
 | `remove_thinking_blocks` | `True` | Core loop | strip the think-tag blocks from the saved message |
 | `enable_artefacts` | `True` | Artifacts | **master switch** |
 | `auto_activate_artefacts` | `True` | Artifacts | active-context loading |
@@ -124,7 +123,7 @@ the table below.
 > **† Kwarg-only (absorbed by `**kwargs`).** Rows marked `†` are documented flags
 > that are **not declared parameters** of `ChatMixin.chat()` — they are forwarded
 > through `**kwargs` to the binding / downstream resolver (`stream`,
-> `clean_reasoning_at_save`, `list_available_models`, `enable_generate_video`,
+> `list_available_models`, `enable_generate_video`,
 > `enable_edit_video`, `enable_generate_music`, `enable_edit_music`,
 > `enable_synthesize_speech`, and the RSI flags `enable_toolsmith` /
 > `enable_skillmaker`). They still work when passed as keyword arguments, but they
@@ -160,17 +159,6 @@ enumerate the client's loaded models/child bindings on demand.
 **What to expect**: with `False`, the model has no way to discover other models
 and will not propose switching. With `True`, the tool appears in the per-turn tool
 registry.
-
-### `clean_reasoning_at_save: bool = True`
-
-**What it does**: Strips `midthink` / `<|thinking|>` / `<reasoning>` / `<output>`
-reasoning blocks from the final saved assistant message.
-
-**What to expect**:
-- `True`: the persisted `ai_message.content` contains only the conversational
-  answer; reasoning traces are dropped at save time (they remain visible in
-  `ai_message.thoughts` during streaming).
-- `False`: raw reasoning markup stays in the saved content.
 
 ### `dynamic_effort: bool = False`
 
@@ -212,8 +200,8 @@ saved `ai_message.content` (applied post-turn via
 - `False`: raw reasoning markup is kept in the saved content. Useful when a host
   UI wants to render the thoughts itself, or for debugging a reasoning model.
 
-> Distinct from `clean_reasoning_at_save` (kwarg-only, `True`), which strips the
-> broader set of reasoning tag styles (`midthink` / `<|thinking|>` / etc.).
+> Note: there is no separate `clean_reasoning_at_save` flag in the codebase —
+> `remove_thinking_blocks` is the only reasoning-strip control.
 
 ### `enable_artefacts: bool = True` — MASTER SWITCH
 

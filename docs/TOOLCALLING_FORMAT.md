@@ -498,7 +498,7 @@ If the model attempts to call a filtered-out tool, the runtime intercepts it **b
 | `enable_vlm_query` | `False` | Mounts `tool_vlm_query` for blind models to route image questions. |
 | `shell_autonomy_level` | `"safe"` | Whitelist checks for shell commands. |
 | `python_autonomy_level` | `"safe"` | Prohibits subprocess escapes in Python. |
-| `auto_approve_python` | `False` | Bypasses human-in-the-loop confirmation. |
+| `python_family_permissions` | `None` | Per-family allow/deny (`network`/`process`/`filesystem`/`env`/`delete`). `auto_approve_python` was **removed** — pass an all-`True` dict or `python_autonomy_level="full_access"`. |
 
 ---
 

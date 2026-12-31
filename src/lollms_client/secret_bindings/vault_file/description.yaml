@@ -36,6 +36,12 @@ global_input_parameters:
     default: 4
     description: "Argon2id parallelism (lanes)."
     mandatory: false
+  - name: passphrase
+    type: str
+    is_secret: true
+    default: ""
+    description: "Vault passphrase. When set here the vault unlocks automatically at load time (no interactive unlock needed). Leave blank to keep the vault locked until unlock_vault is called."
+    mandatory: false
 
 model_input_parameters:
   - name: profiles

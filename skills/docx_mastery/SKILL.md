@@ -1,7 +1,7 @@
 ---
-title: "DOCX Document Creation, Styling, and Annotation Mastery"
+name: "DOCX Document Creation, Styling, and Annotation Mastery"
 description: "Comprehensive guide to creating, styling, editing, and annotating professional Microsoft Word (.docx) documents in Python using python-docx."
-category: "document_engineering"
+category: domain/documents
 tags: [docx, python-docx, report, document_design, annotation, comments, word]
 visibility: loadable
 modifiable: true

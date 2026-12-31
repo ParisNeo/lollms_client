@@ -333,7 +333,9 @@ into the chat.
   `--workspace` sessions follows the reload rules in `BRANCHING.md` §8.
 - **`CHAT_BOOLEAN_FLAGS.md`** — most `--shell-autonomy` / `--auto-approve-python`
   / `--no-memory`-style CLI flags map to per-turn `chat()` booleans documented
-  there (`enable_code_execution`, `auto_approve_python`, `enable_memory`, ...).
+  there (`enable_code_execution`, `python_family_permissions`,
+  `python_autonomy_level`, `enable_memory`, ...). Note `auto_approve_python`
+  was **removed** — see `docs/flags/auto_approve_python.md`.
   See its Quick Reference Table for the exact flag names and defaults.
 - **`docs/lcp_tool_resource_access.md`** — how tools (including `instances_tools`
   and shell execution) receive the live client via the injected `lc` parameter
@@ -342,9 +344,10 @@ into the chat.
 - **`docs/lcp/00_OVERVIEW.md`** — canonical definition of the `env` contract
   (§6) and the chat-system portability rule (§7).
 - **`docs/execute_python_timeout_policy.md`** — how the sandboxed Python tools
-  govern long-running execution: the 1-hour default budget, the operator-prompted
-  "keep waiting or stop?" decision, `confirm_handler` dispatch, and the
-  retry-loop implementation contract. Applies to `execute_python` and
+  govern long-running execution: the tri-state timeout (300 s default slice,
+  `0`/`off`/env opt-out, 7-day cap), the operator-prompted "keep waiting or
+  stop?" decision, `confirm_handler` dispatch, the unbounded-wait heartbeat,
+  and the retry-loop implementation contract. Applies to `execute_python` and
   `execute_python_data_query`.
 
 ---

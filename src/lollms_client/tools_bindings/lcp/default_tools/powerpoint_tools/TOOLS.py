@@ -1142,22 +1142,28 @@ def tool_view_slides(
     discussion_instance=None,
     lollms_client_instance=None,
 ) -> Dict[str, Any]:
-    """Renders up to 4 slides of a deck to images attached to THIS ROUND ONLY.
+    """Visually SEE up to 4 slides of a deck as images attached to THIS ROUND ONLY.
+
+    USE THIS TO COMPREHEND image-heavy slides. A text read (`tool_read_powerpoint`)
+    only returns text-box content, so it MISSES everything baked into pictures,
+    charts, SmartArt, diagrams and free-floating shapes. When a slide's content
+    lives in images (or you need the actual visual layout), render the slide(s)
+    with this tool and look at the returned images.
 
     TRANSIENT VISION: the rendered slide images are attached to the current
     generation round as vision content and are NEVER stored in the workspace.
-    A maximum of 4 slides per call is enforced (extra slides are truncated with
-    a note). Rendering requires LibreOffice (soffice) and pypdfium2; when either
-    is unavailable, a structural text inventory of the requested slides is
-    returned instead.
+    Requires a vision-capable model. A maximum of 4 slides per call is enforced
+    (extra slides are truncated with a note). Rendering requires LibreOffice
+    (soffice) and pypdfium2; when either is unavailable, a structural text
+    inventory of the requested slides is returned instead.
 
     Args:
         file (str): Deck file name (.pptx or .pptm).
-        slides (str): Slide selection — '1-4' (range), '2,5,7' (list) or '3' (single).
+        slides (str): Slide selection  '1-4' (range), '2,5,7' (list) or '3' (single).
 
     Returns:
         dict: {"success", "output", "images" (b64 PNG list), "image_media_types",
-        "prompt_injection"} — images flow to the current round only.
+        "prompt_injection"}  images flow to the current round only.
     """
     suffix_check = _require_suffix(file, _PPTX_SUFFIXES, "tool_view_slides")
     if suffix_check:
@@ -1189,27 +1195,9 @@ def tool_view_slides(
         }
 
     truncated_note = ""
-    all_requested = [
-        n for n in _parse_slides_spec_unlimited(requested_raw, deck_size)
-    ] if False else []
-    # Compute the full requested list only to report truncation.
-    full_requested: List[int] = []
-    seen: set = set()
-    for chunk in requested_raw.split(","):
-        chunk = chunk.strip()
-        range_match = re.match(r"^(\d+)\s*-\s*(\d+)$", chunk)
-        if range_match:
-            start = max(1, int(range_match.group(1)))
-            end = min(deck_size, int(range_match.group(2)))
-            for n in range(start, end + 1):
-                if n not in seen:
-                    seen.add(n)
-                    full_requested.append(n)
-        elif chunk.isdigit():
-            n = int(chunk)
-            if 1 <= n <= deck_size and n not in seen:
-                seen.add(n)
-                full_requested.append(n)
+    # The full (uncapped) request is computed ONLY to report truncation; the
+    # actual render uses the capped `slide_numbers` list above.
+    full_requested = _parse_slides_spec_unlimited(requested_raw, deck_size)
     if len(full_requested) > _MAX_VIEW_SLIDES:
         truncated_note = (
             f" (requested {len(full_requested)} slides; only the first "
@@ -1337,15 +1325,20 @@ def get_tools() -> List[Dict[str, Any]]:
         {
             "name": "tool_view_slides",
             "description": (
-                "Visually verify a deck: renders up to 4 slides per call as images attached "
-                "to the CURRENT ROUND ONLY (never stored in the workspace). Requires "
-                "LibreOffice + pypdfium2; falls back to a structural text inventory."
+                "SEE a deck's slides as images (up to 4 slides per call), attached to the "
+                "CURRENT ROUND ONLY (never stored in the workspace). Use this to comprehend "
+                "IMAGE-HEAVY slides: `tool_read_powerpoint` only returns text-box content and "
+                "MISSES pictures, charts, diagrams, SmartArt and free-floating shapes, so when "
+                "a slide's real content is visual you MUST render it here and look at the "
+                "images. Also useful to verify layout/overlap. Requires a VISION-capable model; "
+                "rendering needs LibreOffice + pypdfium2 (falls back to a structural text "
+                "inventory when unavailable)."
             ),
             "parameters": [
                 {"name": "file", "type": "string", "description": "Deck file name (.pptx or .pptm)."},
                 {"name": "slides", "type": "string", "description": "Slide selection: '1-4', '2,5,7' or '3'."},
             ],
-            "output": "JSON result with success, output, images (transient).",
+            "output": "JSON result with success, output, images (transient vision content).",
             "callable": tool_view_slides,
             "_source": "powerpoint_tools",
             "_source_file": __file__,

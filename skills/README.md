@@ -1,4 +1,3 @@
-
 # lollms_client — Agent Skill Library
 
 A documentation-derived skill library that teaches an LLM or coding agent how to
@@ -21,7 +20,7 @@ name: Human Readable Title
 description: One action-oriented sentence, under 200 characters.
 author: ParisNeo
 version: 1.0.0
-category: lollms_client/…
+category: lollms_client/…      # API skills  |  domain/…  # non-API skills
 tags: [lollms_client, …]
 visibility: loadable      # visible | loadable | searchable
 modifiable: true          # absent ⇒ treated as read-only
@@ -37,43 +36,72 @@ modifiable: true          # absent ⇒ treated as read-only
 Only `lollms_client_docs_index` is `visible`; everything else is `loadable` to
 keep the prompt small.
 
-## Skills
+> **Layout note.** Skills are stored in a **flat** `skills/<slug>/SKILL.md`
+> layout — the loader (`SkillsManager._scan_directory`) reads only direct
+> children of the skills root, so do **not** nest skills into category folders.
+> The `category` frontmatter field carries the grouping (`lollms_client/*` for
+> API-doc skills, `domain/*` for general domain skills).
 
-| Slug | Covers |
-|---|---|
-| `lollms_client_docs_index` | routing table — **start here** |
-| `lollms_quickstart` | install, two-tier client, first generate, first chat, app skeleton |
-| `lollms_architecture` | module map, import cheat-sheet, where to add code |
-| `lollms_bindings_catalog` | every binding per modality + how to read `description.yaml` |
-| `lollms_binding_commands` | `description.yaml` tiers, command contract, wizard/GUI runners |
-| `lollms_models_and_servers` | GGUF install, shards, quant subfolders, mmproj, local servers |
-| `lollms_discussion` | message tree, branching, `chat()` result dict, workspaces, persistence |
-| `lollms_chat_flags` | every `chat()` boolean flag and its real default |
-| `lollms_context_and_tokens` | token counting, compaction/compression gates, budget hygiene |
-| `lollms_artefacts_and_workspace` | artefact tags, visibility tiers, patching, workspace modes |
-| `lollms_memory` | memory tiers, `mem_*` tags, episodic policy, dream cycles |
-| `lollms_personality_and_handbags` | `LollmsPersonality`, `Handbag`, `SOUL.md`, persona RAG |
-| `lollms_skills` | authoring and loading `SKILL.md`, visibility, skill tools |
-| `lollms_tool_calling` | XML tool grammar, two tiers, anti-loop guards, `<done/>` |
-| `lollms_lcp` | LCP binding, mounting vs admission, session flags, toolset families |
-| `lollms_toolsets` | `TOOLS.py` conventions, staging editor, `tool_maker` |
-| `lollms_mcp` | MCP servers as a tool binding, security, hooks |
-| `lollms_sandbox_and_resources` | sandbox allowlist, timeouts, autonomy levels, VRAM |
-| `lollms_agentic` | round loop, sub-agents, orchestrator persona, workflows |
-| `lollms_media_and_speech` | TTI/TTS/STT/TTM/TTV calls and their gating flags |
-| `lollms_apps_and_mesh` | `lollms-code`, `lollms-shell`, `lollms-bot`, mesh runtime |
-| `lollms_phenix_daemon` | shared daemon, port registry, IPC, music services |
+The library has two namespaces:
 
-## Unchanged domain skills
+- **`lollms_client/*`** — API documentation for the `lollms_client` framework.
+- **`domain/*`** — general-purpose domain skills (documents, engineering,
+  research, automation, agentic, memory, content).
 
-These predate this library and are not lollms_client API documentation; they are
-kept as-is: `artifacts_and_patching`, `assumption_fixing_and_rapid_execution`,
-`async_multi_agent_coordination`, `bibliography_and_research`,
-`cognitive_memory`, `deep_websearch_and_extraction`, `desktop_automation`,
-`document_analysis_and_extraction`, `docx_mastery`, `file_organization`,
-`fullstack_development`, `git_workflow_mastery`, `latex_mastery`,
-`multimodal_parsing`, `pptx_mastery`, `proactive_partner_bridge`,
-`skill_rsi_toolsmith`, `text_generation`, `xlsx_mastery`.
+## lollms_client API skills
+
+| Slug | Skill | Covers |
+|---|---|---|
+| `lollms_apps_and_mesh` | Lollms Apps and Mesh | Use the shipped applications (lollms-code, lollms-shell, lollms-bot) and the mesh runtime... |
+| `lollms_memory` | Lollms Memory System | Wire working, deep and archived memory into a turn — memory manager, mem_* tags, episodic... |
+| `lollms_artefacts_and_workspace` | Lollms Artefacts and Workspace | Create and manage workspace files through artefact tags — types, visibility levels,... |
+| `lollms_chat_flags` | Lollms Chat Turn Flags | Reference for every chat() boolean flag and its default — artefact, memory, media, office,... |
+| `lollms_context_and_tokens` | Lollms Context and Token Budget | Measure tokens, size images, export wire-format context, and tune the compaction and... |
+| `lollms_discussion` | Lollms Discussion and Chat | Drive stateful conversations with LollmsDiscussion — message tree, branching, chat() result... |
+| `lollms_streaming_modes` | Lollms Streaming Modes (EventMode) | The four EventMode streaming contracts — how to pick one and build a renderer that branches... |
+| `lollms_architecture` | Lollms Client Architecture Map | Module-by-module map of lollms_client so you import from the right subpackage and extend... |
+| `lollms_binding_commands` | Lollms Binding Commands & description.yaml | Read a binding's description.yaml to discover global params, per-model params, and runnable... |
+| `lollms_bindings_catalog` | Lollms Client Bindings Catalog | Pick and configure any LLM, image, speech, music, video, RAG, tools, or connection binding... |
+| `lollms_client_docs_index` | Lollms Client Documentation Index | Entry point for the lollms_client skill library — routes any task to the right skill slug... |
+| `lollms_client_skill` | Lollms Client (Master Skill) | One self-contained skill for building on lollms_client — a master SKILL.md routing over 16 topic references (17 files) under references/... |
+| `lollms_models_and_servers` | Lollms Model Installation and Local Servers | Install GGUF models from Hugging Face or the zoo, handle quant subfolders and split shards,... |
+| `lollms_profile_commands` | Lollms Profile Commands & Rich Command Schema | Use the cross-binding profile-commands system — profile-scoped commands, dynamic... |
+| `lollms_quickstart` | Lollms Client Quickstart | Install lollms_client, build a client with binding and model profiles, then run a first... |
+| `lollms_phenix_daemon` | Phenix Shared Daemon | Drive the Phenix shared modality daemon — port registry, IPC contract, API surface, and... |
+| `lollms_media_and_speech` | Lollms Media and Speech | Generate images, video, music and speech, transcribe audio, and query a VLM — with the... |
+| `mozart_ai_ttm` | Mozart AI Text-to-Music | Generate complete songs, inpaint passages, and create stem loops with the Mozart AI TTM... |
+| `lollms_agentic` | Lollms Agentic Execution | Run multi-round agents — round budget, done semantics, sub-agent delegation, orchestration,... |
+| `lollms_personality_and_handbags` | Lollms Personalities and Handbags | Build a persona with LollmsPersonality and a handbag folder — SOUL.md, tools, skills, RAG... |
+| `lollms_skills` | Lollms Skills System | Author and load SKILL.md skills — frontmatter contract, visibility tiers, references... |
+| `lollms_sandbox_and_resources` | Lollms Sandbox and Resources | Configure code execution safely — sandbox module allowlist, timeouts, autonomy levels,... |
+| `lollms_lcp` | Lollms LCP Tool Bindings | Use the LCP tool protocol — create the binding, mount toolsets, gate by session flags,... |
+| `lollms_mcp` | Lollms MCP Integration | Connect Model Context Protocol servers as a tool binding — server manifests, security... |
+| `lollms_tool_calling` | Lollms Tool Calling | The exact tool-call wire format, the two calling tiers, the tool_result envelope, and every... |
+| `lollms_toolsets` | Authoring LCP Toolsets | Write and edit an LCP toolset — TOOLS.py conventions, description.yaml, sandbox rules,... |
+
+## Domain skills
+
+| Slug | Skill | Covers |
+|---|---|---|
+| `assumption_fixing_and_rapid_execution` | Assumption Fixing and Rapid Execution | This skill codifies a self-correction protocol to eliminate redundant assumptions, reduce... |
+| `async_multi_agent_coordination` | Asynchronous Multi-Instance Spawning and Coordination | Patterns and Python implementations for spawning multiple asynchronous worker instances,... |
+| `proactive_partner_bridge` | Proactive Partner Bridge Server | Architecture and usage guide for the Couples Counselor Bridge Server — multi-platform... |
+| `skill_rsi_toolsmith` | Skill RSI & Toolsmith Self-Improvement | Self-improvement workflow for SKILL.md files: read → modify → test → (test agent) → commit |
+| `desktop_automation` | Desktop Automation | Vision-driven desktop automation loop for inspecting screens, locating UI elements, typing,... |
+| `file_organization` | Autonomous File Organization | Four-phase autonomous methodology for scanning directories, building classes.md and... |
+| `artifacts_and_patching` | Lollms Artifacts and Surgical Patching | Teaches the model how to formulate strategic <coding_plan> blocks, apply... |
+| `text_generation` | Lollms Text Generation | Guides the model on performing basic text generation, counting tokens, detokenizing lists,... |
+| `document_analysis_and_extraction` | Document Analysis and Extraction | In-depth workflow for extracting text, tables, schemas, and applying corrections or... |
+| `docx_mastery` | DOCX Document Creation, Styling, and Annotation Mastery | Comprehensive guide to creating, styling, editing, and annotating professional Microsoft... |
+| `latex_mastery` | LaTeX Document Writing, Scientific Typesetting, and Autonomous Compilation Mastery | Comprehensive guide to writing publication-grade LaTeX (.tex) documents, equations, TikZ... |
+| `multimodal_parsing` | Lollms Multimodal Document and Image Parsing | Teaches how to import, parse, and process PDF, DOCX, PPTX, and image files using... |
+| `pptx_mastery` | PPTX Presentation Design, Template Cloning, and python-pptx Mastery | Comprehensive guide to designing, creating, cloning, and updating professional 16:9... |
+| `xlsx_mastery` | XLSX Spreadsheet Modeling, Financial Dashboards, and openpyxl Mastery | Comprehensive guide to designing, creating, calculating, formatting, and charting... |
+| `fullstack_development` | Full-Stack Development | Architecture, conventions, and implementation workflows for full-stack systems, backend... |
+| `git_workflow_mastery` | Git Workflow Mastery | Safe, professional Git workflow guidelines, branch isolation, and uncommitted change... |
+| `cognitive_memory` | Lollms Cognitive Persistent Memory | Teaches the model about the persistent tiered memory system (Level 1 Working, Level 2 Deep,... |
+| `bibliography_and_research` | Bibliography and Research | Methodology for searching academic papers, extracting citations, structuring... |
+| `deep_websearch_and_extraction` | Deep Web Search and Extraction | Protocol for multi-source web searches, page content scraping, evidence corroboration, and... |
 
 ## Using the library
 

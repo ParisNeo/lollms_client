@@ -1,6 +1,10 @@
 ---
 name: Assumption Fixing and Rapid Execution
 description: "This skill codifies a self-correction protocol to eliminate redundant assumptions, reduce over-verification, and accelerate task completion by trusting verified context and acting"
+category: domain/agentic
+author: ParisNeo
+version: 1.0.0
+tags: [self_correction, assumption_fixing, rapid_execution, autonomy]
 visibility: loadable
 modifiable: false
 ---

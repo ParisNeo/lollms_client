@@ -105,8 +105,10 @@ result = discussion.chat(
   `allow_dynamic_tools` has nothing to register.
 - `enable_code_execution` — the parent code-execution capability. In production
   deployments, always pair the two.
-- `auto_approve_python` — controls whether the resulting executions skip the
-  confirmation modal entirely. Leave `False` unless fully sandboxed.
+- `python_family_permissions` — per-family authorization controlling whether
+  the resulting executions run silently, prompt, or hard-block. (The old
+  `auto_approve_python` boolean was **removed**; use an all-`True` dict or
+  `python_autonomy_level="full_access"`.)
 - `enable_toolsmith` — the RSI-assisted counterpart for editing already-
   registered toolsets (independent flag; no cascade).
 

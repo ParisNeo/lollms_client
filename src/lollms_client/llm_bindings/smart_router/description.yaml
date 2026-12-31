@@ -23,3 +23,50 @@ global_input_parameters:
       a routing_profile dictionary (description, cost_per_1k_tokens, avg_latency_ms, complexity_tier).
     mandatory: true
     default: {}
+
+model_input_parameters:
+  - name: model_name
+    type: str
+    description: "Routing profile name this model profile resolves to."
+    mandatory: false
+    default: ""
+  - name: temperature
+    type: float
+    mandatory: false
+    default: null
+    description: "Sampling temperature for this model (null = binding default)."
+  - name: top_p
+    type: float
+    mandatory: false
+    default: null
+    description: "Nucleus sampling top_p for this model (null = binding default)."
+  - name: top_k
+    type: int
+    mandatory: false
+    default: null
+    description: "Top-k sampling cutoff for this model (null = binding default)."
+  - name: repeat_penalty
+    type: float
+    mandatory: false
+    default: null
+    description: "Repetition penalty for this model (null = binding default)."
+  - name: max_tokens
+    type: int
+    mandatory: false
+    default: null
+    description: "Maximum tokens generated per reply for this model (null = binding default)."
+  - name: seed
+    type: int
+    mandatory: false
+    default: null
+    description: "Random seed for deterministic generation (-1 = random)."
+  - name: timeout
+    type: float
+    mandatory: false
+    default: null
+    description: "Per-request timeout in seconds for this model (null = binding default)."
+  - name: max_retries
+    type: int
+    mandatory: false
+    default: null
+    description: "HTTP retry budget for this model's provider calls (null = binding default)."

@@ -3,7 +3,7 @@ name: Lollms Multimodal Document and Image Parsing
 description: Teaches how to import, parse, and process PDF, DOCX, PPTX, and image files using anchor-mapped and OCR import modes in LollmsDiscussion.
 author: ParisNeo
 version: 1.0.0
-category: lollms_client/parsing
+category: domain/documents
 created: 2026-05-24
 visibility: loadable
 modifiable: false

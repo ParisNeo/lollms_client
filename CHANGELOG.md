@@ -291,6 +291,10 @@ All notable changes to this project will be documented in this file.
 - refactor(vibevoice): remove deprecated VibeVoice TTS binding and cleanup
 
 
+## [2026-12-31 16:37]
+
+- docs: update documentation and skill definitions alongside config refinements
+
 ## [2026-12-30 17:59]
 
 - feat: add streaming progress events and improve tool calling docs

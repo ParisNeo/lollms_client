@@ -1,7 +1,7 @@
 ---
-title: "LaTeX Document Writing, Scientific Typesetting, and Autonomous Compilation Mastery"
+name: "LaTeX Document Writing, Scientific Typesetting, and Autonomous Compilation Mastery"
 description: "Comprehensive guide to writing publication-grade LaTeX (.tex) documents, equations, TikZ diagrams, bibliographies, and autonomous compilation workflows."
-category: "typesetting_engineering"
+category: domain/documents
 tags: [latex, pdflatex, biblatex, tikz, academic_writing, typesetting, pdf]
 visibility: loadable
 modifiable: true

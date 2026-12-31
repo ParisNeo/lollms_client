@@ -3876,6 +3876,81 @@ class LollmsPersonality:
             pass
         return None
 
+    def configure_toolset_from_secret_profile(
+        self,
+        tool_schemas: Dict[str, Any],
+        plain_values: Optional[Dict[str, Dict[str, Any]]] = None,
+        profile_name: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Bind this personality's LCP toolsets to a secret profile.
+
+        Builds validated per-toolset configs from the active (or named) secret
+        profile — credential-bearing fields are resolved through the profile's
+        ``mcp_matrix`` while non-credential values come from *plain_values* —
+        and injects them into the mounted LCP binding as ``host_tool_configs``,
+        so a personality's tools can consume credentials without ever storing
+        them in the handbag.
+
+        Args:
+            tool_schemas: ``{library_name: config schema/pydantic model/dict}``.
+            plain_values: Optional ``{library_name: {field: value}}``.
+            profile_name: Name of the secret profile; defaults to the
+                personality's active ``security_profile``.
+
+        Returns:
+            The ``{library: config}`` dict that was applied (credentials included
+            — never log it).
+
+        Raises:
+            KeyError: when no secret binding/profile is available or a referenced
+                credential is missing (fail-closed).
+        """
+        from lollms_client.tools_bindings.lcp.tool_config import (
+            build_configs_from_secret_profile,
+        )
+
+        secret_binding = self._resolve_secret_binding()
+        if secret_binding is None:
+            raise KeyError(
+                f"[{self.name}] configure_toolset_from_secret_profile: no secret "
+                "binding available (configure one on the client or pass "
+                "secret_binding=...)."
+            )
+        effective_profile = profile_name or self._security_profile
+        if not effective_profile:
+            raise KeyError(
+                f"[{self.name}] configure_toolset_from_secret_profile: no secret "
+                "profile active; pass profile_name=... or call "
+                "set_security_profile() first."
+            )
+
+        configs = build_configs_from_secret_profile(
+            secret_binding, effective_profile, tool_schemas, plain_values
+        )
+
+        # Inject into the mounted LCP binding's host_tool_configs so the next
+        # init/execution of each toolset uses these configs. The personality
+        # stores its binding at `self._tool_binding` (a _NullToolBinding when
+        # none is mounted), with the client's `tools` as a fallback.
+        try:
+            binding = getattr(self, "_tool_binding", None)
+            if binding is None or not hasattr(binding, "host_tool_configs"):
+                binding = getattr(getattr(self, "lollms_client", None), "tools", None)
+            if binding is not None and hasattr(binding, "host_tool_configs"):
+                for lib, cfg in configs.items():
+                    binding.host_tool_configs[lib] = cfg
+            else:
+                ASCIIColors.warning(
+                    f"[{self.name}] configure_toolset_from_secret_profile: no "
+                    "mounted LCP binding with host_tool_configs to receive the "
+                    "configs (store the returned dict and pass it to LCPBinding)."
+                )
+        except Exception as ex:
+            ASCIIColors.warning(
+                f"[{self.name}] could not attach tool configs to the LCP binding: {ex}"
+            )
+        return configs
+
     def set_security_profile(self, profile: Optional[str]) -> bool:
         """Switch the instance's security profile WITHOUT resetting state.
 

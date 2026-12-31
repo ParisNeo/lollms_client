@@ -1,4 +1,3 @@
-
 ---
 name: Lollms Profile Commands & Rich Command Schema
 description: Use the cross-binding profile-commands system — profile-scoped commands, dynamic profile-aware parameter hooks, rich parameter/output types, and how lollms-code voice mode applies the selected voice.

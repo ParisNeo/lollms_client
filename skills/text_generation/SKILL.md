@@ -3,7 +3,7 @@ name: Lollms Text Generation
 description: Guides the model on performing basic text generation, counting tokens, detokenizing lists, and generating structurally validated JSON outputs with LollmsClient.
 author: ParisNeo
 version: 1.0.0
-category: lollms_client/base
+category: domain/content
 created: 2026-05-24
 visibility: loadable
 modifiable: false

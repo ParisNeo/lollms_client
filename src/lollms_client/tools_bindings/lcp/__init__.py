@@ -1677,6 +1677,49 @@ sub-attributes must be feature-checked for None.
                 del sys.modules[module_name]
             return None
 
+    def _validate_tool_config(
+        self,
+        library_name: str,
+        tool_module: types.ModuleType,
+        host_config: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate *host_config* against the toolset's declared CONFIG schema.
+
+        The schema is optional: a toolset that declares ``CONFIG_SCHEMA`` /
+        ``CONFIG_MODEL`` / ``get_config_schema()`` gets its host config checked;
+        one that declares nothing is returned unchanged (full backward compat).
+
+        Host-injected handler keys (``confirm_handler`` /
+        ``user_interaction_handler``) are stripped before validation so a schema
+        never has to declare them. On a validation error we WARN and pass the
+        original dict through — a config typo must never break discovery.
+
+        Returns the (possibly default-populated / coerced) config dict.
+        """
+        try:
+            from .tool_config import schema_from_module
+            schema = schema_from_module(library_name, tool_module)
+        except Exception:
+            schema = None
+        if schema is None:
+            return host_config
+
+        _handlers = ("confirm_handler", "user_interaction_handler")
+        _candidate = {k: v for k, v in host_config.items() if k not in _handlers}
+        try:
+            validated = schema.validate(_candidate)
+        except Exception as val_ex:
+            ASCIIColors.warning(
+                f"[LCP] Config for '{library_name}' failed schema validation: "
+                f"{val_ex}. Passing the raw host config through unchanged."
+            )
+            return host_config
+        # Re-attach handlers so init_tools_library still receives them.
+        for _hk in _handlers:
+            if _hk in host_config:
+                validated[_hk] = host_config[_hk]
+        return validated
+
     def _apply_host_config_to_module(self, tool_module: types.ModuleType, python_file_path: Path) -> None:
         """Injects the host's per-toolset configuration into a loaded tool module.
 
@@ -1698,8 +1741,28 @@ sub-attributes must be feature-checked for None.
         """
         library_name = self._library_identity(python_file_path)
         host_config = self.host_tool_configs.get(library_name, {})
+        # A host may hand us a `ToolConfigBuilder` (or any object exposing
+        # `.build()`) instead of a plain dict — build it here so construction
+        # via the builder is a first-class path.
         if not isinstance(host_config, dict):
-            host_config = {}
+            _build_fn = getattr(host_config, "build", None)
+            if callable(_build_fn):
+                try:
+                    host_config = _build_fn()
+                except Exception as _bc_ex:
+                    ASCIIColors.warning(
+                        f"[LCP] building ToolConfigBuilder for '{library_name}' "
+                        f"failed: {_bc_ex}. Falling back to empty config."
+                    )
+                    host_config = {}
+            if not isinstance(host_config, dict):
+                host_config = {}
+
+        # Decorative/pydantic config declared by the toolset: validate the raw
+        # host config against it so misconfiguration surfaces as a clear warning
+        # (soft — never blocks init). Toolset without a schema keeps behaving
+        # exactly as before.
+        host_config = self._validate_tool_config(library_name, tool_module, host_config)
 
         # Confirm / interaction handlers: auto-inject only when the host config
         # did not already supply an explicit one (explicit wins).
@@ -2079,6 +2142,8 @@ sub-attributes must be feature-checked for None.
                 clean_params["env"] = env
 
             host_tool_context = getattr(env, "tool_context", None) if env is not None else None
+            if host_tool_context is None:
+                host_tool_context = kwargs.get("tool_context")
             clean_params.pop("tool_context", None)
             if host_tool_context is not None and ("tool_context" in sig.parameters or has_var_kw):
                 clean_params["tool_context"] = host_tool_context

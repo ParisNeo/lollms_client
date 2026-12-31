@@ -1,8 +1,8 @@
 ---
-name: skill_rsi_toolsmith
+name: Skill RSI & Toolsmith Self-Improvement
 title: "Skills RSI Toolsmith Workflow"
 description: "Self-improvement workflow for SKILL.md files: read → modify → test → (test agent) → commit. Use this whenever the operator asks you to add, refine, or repair a skill in the current session."
-category: self_improvement
+category: domain/agentic
 tags:
   - rsi
   - skill_authoring

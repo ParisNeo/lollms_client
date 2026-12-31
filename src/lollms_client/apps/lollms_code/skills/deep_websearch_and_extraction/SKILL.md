@@ -1,10 +1,12 @@
 ---
-name: deep_websearch_and_extraction
-title: Deep Web Searching and Information Verification
-category: web_intelligence
+name: Deep Web Search and Extraction
+category: domain/research
 tags: [websearch, duckduckgo, scraping, verification, research]
 description: Protocol for multi-source web searches, page content scraping, evidence corroboration, and factual synthesis.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # Deep Web Searching and Extraction Skill

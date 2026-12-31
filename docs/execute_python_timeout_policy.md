@@ -1,101 +1,148 @@
+
 # Sandboxed Execution Timeout Policy
 
 How the LCP `execute_python` and `execute_python_data_query` tools govern the
 wall-clock runtime of the child process that executes user code, and how the
 operator stays in control of long-running executions.
 
-> **Applies to**: `execute_python/sandbox_kernel.py ≥ current`,
-> `execute_python/execute_python.py`, `execute_python_data_query/execute_python_data_query.py`.
+> **Applies to**: `execute_python/sandbox_kernel.py` (`run_in_sandboxed_child`),
+> `execute_python/TOOLS.py`, `execute_python_data_query/TOOLS.py`,
+> `execute_node/TOOLS.py`, `ttv_bindings/lollms`.
 >
 > **Companion doc**: [`SANDBOX_MODULE_ALLOWLIST.md`](SANDBOX_MODULE_ALLOWLIST.md)
 > — which modules user code may import and how the `data_query` / `standard` /
 > `authorized` profiles enforce it.
+> **Flag reference**: [`flags/long_running_execution_timeouts.md`](../flags/long_running_execution_timeouts.md)
+> — the concise `chat()`-flag view of this same policy.
 
 ---
 
 ## 1. The problem this solves
 
 The sandboxed Python tools run the user's code inside an isolated **child
-process** (see `sandbox_kernel.run_in_sandboxed_child`). Historically the
-parent killed that child unconditionally at a fixed wall-clock deadline:
+process** (see `sandbox_kernel.run_in_sandboxed_child`). The parent waits on
+that child and, if it outlives its budget, must decide whether to keep waiting
+or kill it.
 
-| Tool | Old hard timeout | Failure mode |
+Two failure modes drove the current design:
+
+| Old behaviour | Failure mode |
+|---|---|
+| A **fixed 180 s / 3600 s hard deadline**, always a kill | Legitimate long-running work (model fitting, batch rendering, training) was discarded with a generic `TimeoutError` and no recourse. |
+| A **1-hour silent wait** with no feedback | A genuinely *hung* child looked like an infinite freeze in GUI hosts that register no timeout handler. |
+
+The policy below resolves both: a **short default slice** so a hung child
+surfaces quickly, plus an **explicit opt-out** so genuine long jobs are never
+killed.
+
+---
+
+## 2. The policy in one sentence
+
+> The child runs up to a **300-second default slice**. When that slice elapses
+> the **operator is asked** *"keep waiting or stop?"* — and an **explicitly
+> configured positive slice** (or `full_access` / `0` / an env opt-out) never
+> kills at all: the child is kept alive and the host receives a heartbeat.
+
+---
+
+## 3. Defaults and constants
+
+| Constant | Value | Meaning |
 |---|---|---|
-| `execute_python` (all three tools) | **180 s** | Child killed, generic `TimeoutError` envelope |
-| `execute_python_data_query` | **120 s** | Child killed, generic `TimeoutError` envelope |
+| `_DEFAULT_EXECUTION_TIMEOUT_SECONDS` | **300.0** | Default wait slice for `execute_python` (and the sibling tools). |
+| `_MAX_TIMEOUT_SECONDS` | **7 × 24 × 3600** (7 days) | Absolute cap on a configured positive slice. |
+| floor | **10 s** | A positive slice below 10 s is bumped to 10 s. |
+| `LOLLMS_EXECUTE_PYTHON_TIMEOUT` | env | Overrides the default when `execution_timeout_seconds` is unset. |
+| `LOLLMS_NODE_TIMEOUT` | env | Same policy for `execute_node` (120 s default). |
 
-Legitimate long-running work — model fitting, large-file processing, batch
-plot rendering — routinely exceeded these budgets. The child was discarded with
-no recourse, and the operator had no way to say *"keep going — this is expected."*
-
----
-
-## 2. The new policy in one sentence
-
-> The child runs up to a **1-hour default budget**. When that budget elapses,
-> the **operator is asked** *"keep waiting or stop?"* instead of the child being
-> silently killed. *"Continue"* extends the wait by another full budget slice
-> (repeatable). *"Stop"* terminates the child and returns a `TimeoutError`.
+The budget is a **slice**, not a total cap: on each expiry the decision
+callback runs; a *"continue"* answer extends the wait by another full slice
+(repeatable).
 
 ---
 
-## 3. Defaults
+## 4. Tri-state configuration
 
-| Tool | Default budget | Constant |
+`init_tools_library(config)` accepts `execution_timeout_seconds` in three states
+(parsed by `_parse_timeout_token`):
+
+| Value | Parsed as | Effective behaviour |
 |---|---|---|
-| `execute_python` | **3600 s** (1 h) | `_DEFAULT_EXECUTION_TIMEOUT_SECONDS` |
-| `execute_python_data_query` | **3600 s** (1 h) | `_DEFAULT_DATA_QUERY_TIMEOUT_SECONDS` |
+| **absent / `None` / `""`** | unset | Fall back to the env var, then the 300 s default. |
+| **`0`**, or a string in `{"none", "off", "unlimited", "no", "disabled", "infinite", "inf"}` | `0.0` | **Explicitly disabled** → `_resolve_execution_timeout()` returns `None` → **unbounded wait** (heartbeat only). |
+| **`> 0`** | seconds | The operator's own wall-clock slice. **Elapsing keeps the child alive** — see §5. |
+| unparsable string | `None` + warning | Default applies (invalid config never silently loosens). |
 
-The budget is a **slice**, not a total cap: every time the operator answers
-*"continue"*, the child gets another full slice. An operator who keeps
-answering *"continue"* — or a handler that always returns *"continue"* — can
-let a child run arbitrarily long; termination remains in the operator's hands.
-
----
-
-## 4. Decision flow
-
-```text
-                  ┌──────────────────────────────┐
-                  │   Child started              │
-                  │   budget = 3600 s (slice)    │
-                  └──────────────┬───────────────┘
-                                 │
-                      wait(slice)
-                                 │
-             ┌───────────────────┴───────────────────┐
-             │ child exits in time?                  │
-             └───────┬───────────────────────┬───────┘
-                    yes                      no
-                     │                        │
-              return envelope           timeout_decision_cb(elapsed)
-                                              │
-                          ┌───────────────────┼───────────────────┐
-                          │                   │                   │
-                       "continue"          "stop"           (any other)
-                          │                   │                   │
-                     extend slice       kill child           kill child
-                     wait again         return                return
-                                       TimeoutError         TimeoutError
+```python
+init_tools_library({
+    "autonomy_level": "safe",
+    "execution_timeout_seconds": 0,      # no timeout — let training finish
+})
 ```
 
-The elapsed time passed to the callback is the **real wall-clock wait**
-(`time.monotonic()` delta), so a slow prompt for consent does not inflate the
-reported value.
+### 4.1 `_resolve_execution_timeout()` precedence
+
+1. **`full_access`** → `None` (the sandbox, timeout included, is off — a
+   training run must never be killed).
+2. **operator config** (`execution_timeout_seconds`, via `init_tools_library`).
+3. **env** `LOLLMS_EXECUTE_PYTHON_TIMEOUT` (same `0`/`none`/`off` semantics).
+4. **the supplied default** (300 s).
+
+A resolved value `<= 0` returns `None` (disabled). A positive value is
+`max(10.0, min(value, _MAX_TIMEOUT_SECONDS))`.
 
 ---
 
-## 5. How the operator is asked
+## 5. Decision flow
 
-The operator-prompting logic lives in the **parent** tool module (never inside
-the sandboxed child) and follows the same priority ladder used for the
-existing authorization prompt:
+```text
+                   ┌──────────────────────────────┐
+                   │  child started               │
+                   │  slice = _resolve_…()        │
+                   └──────────────┬───────────────┘
+                                  │
+                          slice is None? ──yes──► unbounded wait + heartbeat
+                                  │                  (never killed)
+                                  no
+                                  │
+                        wait(slice)
+                                  │
+             ┌────────────────────┴───────────────────┐
+             │ child exits in time?                   │
+             └───────┬───────────────────────┬────────┘
+                    yes                      no
+                     │                        │
+              return envelope          _timeout_decision_prompt(label, elapsed)
+                                              │
+                        ┌─────────────────────┼─────────────────────┐
+                        │                     │                     │
+             configured positive slice   registered handler    TTY prompt /
+                        │                     │              no channel
+                        │                     │                     │
+                   "continue"        handler's decision      "continue" | "stop"
+                   (keep alive)      (continue/stop)         (fail-safe: "stop")
+```
 
-### 5.1 `execute_python` — `_timeout_decision_prompt(script_label, elapsed)`
+The elapsed value passed to the callback is the **real wall-clock wait**
+(`time.monotonic()` delta), so a slow prompt for consent does not inflate it.
 
-1. **Registered `_CONFIRM_HANDLER`** — the host-provided callback (NiceGUI,
-   WebUI, VS Code extension, a test harness, …). It receives a structured
-   dict:
+---
+
+## 6. How the operator is asked
+
+The prompting logic lives in the **parent** tool module (never inside the
+sandboxed child) in `_timeout_decision_prompt(script_label, elapsed)`. Its
+**priority order** is:
+
+1. **Configured positive slice → `"continue"`.** If the operator explicitly
+   configured `execution_timeout_seconds > 0` (or the env var), the slice
+   elapsing is a *liveness check*, not a kill order — the child is kept alive
+   and a status line is emitted. This is what lets a long workload survive a
+   non-interactive host (GUI / IDE / CI) that can show no prompt.
+2. **Registered `_CONFIRM_HANDLER`** — the host-provided callback (NiceGUI,
+   WebUI, VS Code extension, a test harness, …). It is called with a
+   structured payload:
 
    ```python
    {
@@ -107,82 +154,71 @@ existing authorization prompt:
    ```
 
    The handler may return:
-   - `"continue"` / `"wait"` / `"allow"` / `"always"` / `True` → **keep waiting**
+   - `"continue"` / `"wait"` / `"allow"` / `"always"` / `"y"` / `"yes"` / `True` → **keep waiting**
    - `"stop"` / `"kill"` / `"reject"` / `False` / anything else → **terminate**
 
    Legacy handlers that already implement the authorization prompts
    (`"allow"`/`"always"`/`"reject"`/`True`/`False`) work unchanged — the
    decision strings are mapped onto the timeout protocol.
-
-2. **Headless (pytest / CI)** → returns `"stop"`. A blocking prompt in a
-   headless suite would hang the entire run; the sandbox is the control and no
-   human is present to consent to a longer wait anyway.
-
-3. **Interactive TTY** → prompts the operator directly:
+3. **Headless (pytest / CI)** → `"stop"`. A blocking prompt in a headless suite
+   would hang the entire run.
+4. **Interactive TTY** → prompts the operator directly:
 
    ```text
-   ⏱️  'train_model.py' has been running for 3600s.
+   ⏱️  'train_model.py' has been running for 300s.
    Keep waiting? [c]ontinue / [s]top (default: continue):
    ```
 
-4. **No interactive channel and no handler** → returns `"stop"` (fail-safe:
-   never extend silently).
+5. **No interactive channel and no handler** → `"stop"` (fail-safe: never
+   extend silently).
 
 A broken handler is treated as `"stop"` — a hang is never the correct
 consequence of a callback error.
 
-### 5.2 `execute_python_data_query` — `_on_dq_timeout(elapsed)`
+### 6.1 Handler arity is resolved by signature inspection
 
-The data-query tool uses the **existing operator channel** it already requires
-for execution authorization:
-
-- If a confirm handler is present (`_has_registered_confirm_handler(env)`),
-  the operator is prompted via `_confirm_data_query_execution` and `"allow"`/
-  `"always"` → `"continue"`, anything else → `"stop"`.
-- Otherwise (headless / no handler) → `"stop"`.
-
-Because a null handler already causes the data-query tool to **refuse to run
-at all** in headless mode (the strict static + runtime sandbox has no
-operator-free authorization path), in practice this means: **a data-query
-that starts will always prompt on timeout**.
+`_timeout_decision_prompt` inspects the handler's signature (`inspect.signature`)
+to decide how to call it — arity 0 → no args, arity 1 → the payload dict,
+arity ≥ 2 (or `*args`) → `(payload, elapsed_seconds)`. It **does not** catch a
+`TypeError` to guess at the signature: a `TypeError` raised *inside* a
+dict-accepting handler is a real host bug and must not be silently retried with
+a bare label.
 
 ---
 
-## 6. Implementation notes (why this is correct)
+## 7. Heartbeat while unbounded
 
-The timeout retry loop is **not** implemented with `Popen.communicate()`.
-Calling `communicate()` a second time on a process that has already raised
-`TimeoutExpired` is undefined — the pipe is half-consumed and stdin may be
-re-closed. The correct portable pattern is used instead:
+While the child runs in an unbounded (or `full_access`) wait,
+`run_in_sandboxed_child` invokes `progress_cb(elapsed)` every
+`heartbeat_seconds` (default 30 s). The tool turns this into
+`emit_progress(..., {"stream": "status", "phase": "running", "elapsed_seconds": N})`
+so the host UI can show the job is alive without ever terminating it.
+
+---
+
+## 8. Implementation notes (why this is correct)
+
+The retry loop is **not** implemented with `Popen.communicate()`. Calling
+`communicate()` a second time on a process that has already raised
+`TimeoutExpired` is undefined. The correct portable pattern is used instead:
 
 1. **stdout / stderr are redirected to temp FILES, not pipes.** A child that
    writes more than the OS pipe buffer (64 KiB on many systems) to a pipe the
    parent is not draining blocks forever. A child writing to a file never
-   blocks. This is what makes the retried wait loop safe on every platform.
+   blocks.
 2. **`proc.wait(timeout=slice)` in a loop.** `wait()` is well-defined and
-   repeatable on a live process on both POSIX and Windows; on timeout, the
-   decision callback runs, then either the loop breaks (stop) or repeats
-   (continue).
-3. **Output files are drained after exit** and cleaned up unconditionally —
-   no temp file is ever left behind.
-
-This design guarantees: no deadlock, no half-consumed stream, clean
-termination on kill, and identical behavior on Windows and POSIX.
+   repeatable on a live process on both POSIX and Windows.
+3. **Output files are drained after exit** and cleaned up unconditionally.
 
 ---
 
-## 7. Writing a timeout-aware confirm handler
-
-A handler that serves both normal authorization **and** timeout prompts just
-inspects `action_type`:
+## 9. Writing a timeout-aware confirm handler
 
 ```python
 def my_confirm_handler(request):
     if isinstance(request, dict) and request.get("action_type") == "timeout":
-        # Fine-grained policy: auto-continue the first three slices,
-        # then ask the human.
-        slices = request.get("elapsed_seconds", 0) // 3600
-        if slices < 3:
+        # Auto-continue for long jobs; ask the human only past a ceiling.
+        if request.get("elapsed_seconds", 0) < 7200:
             return "continue"
         return ask_human_ui(request["script_label"], request["elapsed_seconds"])
 
@@ -204,32 +240,36 @@ client.discussion.chat(
 ```
 
 Handlers that only implement the authorization path need **no changes** — the
-timeout protocol maps their returns (`allow`/`always` → continue,
-`reject` → stop) and the safe default (`"stop"`) applies when no decision can
-be made.
+timeout protocol maps their returns and the safe default (`"stop"`) applies
+when no decision can be made.
 
 ---
 
-## 8. Troubleshooting
+## 10. Media render timeouts (TTV)
+
+`ttv_bindings/lollms` applies the same tri-state policy to its render deadline
+(omitted → env `LOLLMS_TTV_TIMEOUT`, else 900 s; explicit `None`/`0`/`"off"` →
+no deadline; `LOLLMS_TTV_AUTONOMY_LEVEL=full_access` → no deadline; a
+per-request `timeout=` on any `generate_*` entry point overrides the binding
+value). See [`flags/long_running_execution_timeouts.md`](../flags/long_running_execution_timeouts.md#media-render-timeouts-ttv).
+
+---
+
+## 11. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Child still killed at ~exactly 1 h | No confirm handler, headless env — expected fail-safe | Register a `confirm_handler`, or run interactively |
+| Child killed at ~300 s | No confirm handler, headless — expected fail-safe | Register a `confirm_handler`, or set `execution_timeout_seconds` positive / `0` |
+| Child survives past its slice | Configured positive slice → `"continue"` by design | Set `execution_timeout_seconds=0` if you truly want no timeout, or enforce a ceiling in your handler |
 | Prompt never appears in a GUI app | `sys.stdin.isatty()` is `False` inside GUI hosts | Register a `confirm_handler` — the interactive prompt requires a TTY |
-| `TimeoutError: … exceeded the 3600s hard timeout (total Ns)` | Operator (or handler) answered *"stop"* | Increase `hard_timeout` at the call site, or make the handler auto-continue |
-| Handler always auto-continues, child never stops | Handler returns `"continue"` unconditionally | Enforce a maximum slice count in the handler (see §7) |
+| `TimeoutError: … exceeded the 300s hard timeout (total Ns)` | Operator (or handler) answered *"stop"* | Raise `execution_timeout_seconds` (≤ 7 days) or set `0` |
+| No heartbeat in the UI | `tool_ctx.emit_progress` absent or host ignores `phase: "running"` | Ensure the tool is called with a `ToolContext` attached |
 
 ---
 
-## 9. Cross-references
+## 12. Cross-references
 
-- [`LOLLMS_CODE_SHELL_USAGE.md`](LOLLMS_CODE_SHELL_USAGE.md) §8 — general
-  cross-reference index, including flag ↔ `chat()` boolean mapping and the
-  `env` (tool runtime context) contract.
-- [`lcp_tool_resource_access.md`](lcp_tool_resource_access.md) — how tool
-  code reaches LLM / TTI / TTS / discussion resources through the injected
-  client. The confirm-handler registry (`_CONFIRM_HANDLER` /
-  `set_confirm_handler`) is the same seam used by the timeout policy.
-- [`lcp/00_OVERVIEW.md`](lcp/00_OVERVIEW.md) §6 — the canonical `env`
-  contract; `env.confirm_handler` and `env.tool_context` are read by both
-  the authorization and timeout prompts.
+- [`flags/long_running_execution_timeouts.md`](../flags/long_running_execution_timeouts.md) — flag-level summary of the same policy incl. TTV.
+- [`LOLLMS_CODE_SHELL_USAGE.md`](LOLLMS_CODE_SHELL_USAGE.md) §8 — flag ↔ `chat()` boolean mapping and the `env` (tool runtime context) contract.
+- [`lcp_tool_resource_access.md`](lcp_tool_resource_access.md) — how tool code reaches LLM / TTI / TTS / discussion resources through the injected client. The confirm-handler registry (`_CONFIRM_HANDLER` / `set_confirm_handler`) is the same seam used by the timeout policy.
+- [`lcp/00_OVERVIEW.md`](lcp/00_OVERVIEW.md) §6 — the canonical `env` contract; `env.confirm_handler` and `env.tool_context` are read by both the authorization and timeout prompts.

@@ -1,4 +1,3 @@
-
 ---
 name: Lollms Binding Commands & description.yaml
 description: Read a binding's description.yaml to discover global params, per-model params, and runnable commands, then invoke a command correctly.

@@ -1,6 +1,15 @@
+
 name: websearch
-description: Web search and web fetching toolset.
+description: Web search (multiple pluggable engines, secrets-backed credentials) and web fetching toolset.
 load_flag: enable_websearch
 tools:
   - tool_web_search
   - tool_web_fetch
+engine_credentials:
+  # Credentials are resolved from the lollms_client secrets subsystem
+  # (vault_file / env_file / os_keyring) — never passed as tool parameters.
+  duckduckgo: "keyless (default fallback)"
+  searxng: "websearch:searxng:base_url"
+  brave: "websearch:brave:api_key"
+  serper: "websearch:serper:api_key"
+  tavily: "websearch:tavily:api_key"

@@ -51,6 +51,46 @@ _PDF_RENDER_JPEG_Q    = 85
 _MAX_RENDER_PAGES     = 12
 
 
+def _resolve_doc_path(
+    file_name: str,
+    tool_context: Optional[Any] = None,
+    env: Optional[Any] = None,
+) -> Path:
+    """Resolve a workspace-relative document path to an absolute path.
+
+    The document tools are invoked from several hosts (personality chat,
+    CLI, standalone) whose process CWD is NOT the user's workspace. The host
+    injects the authoritative workspace root through ``tool_context`` (or
+    ``env.tool_context`` / ``env.workspace_path``), exactly like
+    ``toolset_staging._workspace_root``. Resolution order:
+    absolute path passthrough -> tool_context.workspace_path/root ->
+    env.tool_context.workspace_path/root -> env.workspace_path/root -> CWD.
+    """
+    raw = Path(file_name).expanduser()
+    if raw.is_absolute():
+        return raw
+    candidates: List[Any] = []
+    for source in (tool_context, getattr(env, "tool_context", None), env):
+        if source is None:
+            continue
+        candidates.extend(
+            [
+                getattr(source, "workspace_path", None),
+                getattr(source, "workspace_root", None),
+            ]
+        )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            root = Path(candidate).expanduser().resolve()
+        except (OSError, ValueError, TypeError):
+            continue
+        if root.is_dir():
+            return root / raw
+    return raw
+
+
 def init_tools_library() -> None:
     """Ensure optional parsing dependencies are available."""
     try:
@@ -246,6 +286,7 @@ def tool_render_pdf_pages(
     include_embedded_figures: bool = False,
     dpi: int = _PDF_RENDER_DPI,
     env: Optional[Any] = None,
+    tool_context: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Render PDF page(s) to images for ONE-SHOT visual inspection.
@@ -349,7 +390,7 @@ def tool_render_pdf_pages(
         tool_render_pdf_pages("scan.pdf", pages="11-20")
         # ... persist findings into the scratchpad between calls.
     """
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context, env=env)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
     if path.suffix.lower() != ".pdf":
@@ -492,14 +533,17 @@ def tool_render_pdf_pages(
                 pass
 
 
-def tool_inspect_document(file_name: str) -> Dict[str, Any]:
+def tool_inspect_document(
+    file_name: str,
+    tool_context: Optional[Any] = None,
+) -> Dict[str, Any]:
     """
     Inspects a document file to return structural metadata (format, page/sheet count, outline/headings).
 
     Args:
         file_name (str): Relative path to the document file in the workspace.
     """
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
 
@@ -585,7 +629,8 @@ def tool_inspect_document(file_name: str) -> Dict[str, Any]:
 def tool_read_document_content(
     file_name: str,
     page_or_sheet: Optional[str] = None,
-    max_chars: int = 8000
+    max_chars: int = 8000,
+    tool_context: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Extracts readable text content from a document (supports specific pages or sheets).
@@ -601,7 +646,7 @@ def tool_read_document_content(
         except ValueError:
             max_chars = 8000
 
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
 
@@ -926,6 +971,7 @@ def tool_add_word_comment(
     search_text: Optional[str] = None,
     author: str = "Assistant",
     paragraph_index: Optional[int] = None,
+    tool_context: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Adds a native Word review comment (Review-pane margin box) to a .docx file.
@@ -937,7 +983,7 @@ def tool_add_word_comment(
         author (str, optional): Comment author name. Defaults to "Assistant".
         paragraph_index (int, optional): 0-based index into non-empty paragraphs when search_text is absent.
     """
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
     if path.suffix.lower() not in (".docx", ".docm"):
@@ -979,14 +1025,17 @@ def tool_add_word_comment(
         return {"success": False, "error": f"Failed to add comment to '{file_name}': {e}", "traceback": _tb.format_exc()}
 
 
-def tool_get_word_comments(file_name: str) -> Dict[str, Any]:
+def tool_get_word_comments(
+    file_name: str,
+    tool_context: Optional[Any] = None,
+) -> Dict[str, Any]:
     """
     Lists all native Word review comments in a .docx file.
 
     Args:
         file_name (str): Relative path to the .docx file in the workspace.
     """
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
     if path.suffix.lower() not in (".docx", ".docm"):
@@ -1017,7 +1066,8 @@ def tool_get_word_comments(file_name: str) -> Dict[str, Any]:
 def tool_grep_document(
     file_name: str,
     pattern: str,
-    max_matches: int = 20
+    max_matches: int = 20,
+    tool_context: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Searches for a regular expression or keyword within a document without loading the whole file into context.
@@ -1027,7 +1077,7 @@ def tool_grep_document(
         pattern (str): Search keyword or regex pattern.
         max_matches (int, optional): Maximum matching excerpts to return. Defaults to 20.
     """
-    path = Path(file_name)
+    path = _resolve_doc_path(file_name, tool_context=tool_context)
     if not path.exists():
         return {"success": False, "error": f"File '{file_name}' not found."}
 
@@ -1035,7 +1085,9 @@ def tool_grep_document(
     matches = []
 
     try:
-        doc_result = tool_read_document_content(file_name, max_chars=100000)
+        doc_result = tool_read_document_content(
+            file_name, max_chars=100000, tool_context=tool_context
+        )
         if not doc_result.get("success"):
             return doc_result
 

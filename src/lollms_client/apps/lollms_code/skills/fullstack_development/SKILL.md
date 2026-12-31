@@ -1,10 +1,12 @@
 ---
-name: fullstack_development
-title: Full-Stack Web and Application Engineering
-category: software_engineering
+name: Full-Stack Development
+category: domain/engineering
 tags: [fullstack, frontend, backend, api, database, architecture, testing]
 description: Architecture, conventions, and implementation workflows for full-stack systems, backend APIs, modern frontends, and database migrations.
+version: 1.0.0
+author: ParisNeo
 visibility: loadable
+modifiable: true
 ---
 
 # Full-Stack Development Skill

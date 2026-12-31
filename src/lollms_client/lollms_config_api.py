@@ -200,15 +200,22 @@ def get_binding_schema(binding_name: str, modality: str) -> List[Dict[str, Any]]
         if not pname or pname == "model_name" or pname in seen:
             continue
         seen.add(pname)
-        schema.append(
-            {
-                "name": pname,
-                "type": p.get("type", "str"),
-                "mandatory": bool(p.get("mandatory", False)),
-                "default": p.get("default", ""),
-                "description": p.get("description", ""),
-            }
-        )
+        entry = {
+            "name": pname,
+            "type": p.get("type", "str"),
+            "mandatory": bool(p.get("mandatory", False)),
+            "default": p.get("default", ""),
+            "description": p.get("description", ""),
+        }
+        # Forward optional UI hints (masked input, selectable options, …) so
+        # the generated form can render the parameter properly.
+        if p.get("options"):
+            entry["options"] = p.get("options")
+        if p.get("is_secret") or p.get("sensitive"):
+            entry["is_secret"] = True
+        if p.get("informational"):
+            entry["informational"] = True
+        schema.append(entry)
     return schema
 
 
@@ -552,6 +559,7 @@ def set_profile_params(
     supported_reasoning_efforts: Optional[Union[str, List[str]]] = None,
     forced_context_size: Optional[int] = None,
     routing_config: Optional[Dict[str, Any]] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Creates or updates a model profile in the config map. When is_default is
@@ -582,6 +590,19 @@ def set_profile_params(
         rkey_clean = str(rkey).strip().upper()
         if rkey_clean:
             config_map[prefix + "ROUTING_" + rkey_clean] = str(rvalue)
+
+    # Binding-declared / universal per-profile parameters (temperature, top_p,
+    # n_gpu_layers, …) live as plain ``<PARAM>`` keys on the profile and are
+    # merged into the binding_config at resolution time.
+    from lollms_client.lollms_config_cli_env import _PROFILE_KNOWN_KEYS
+
+    for pkey, pvalue in (extra_params or {}).items():
+        if pvalue is None:
+            continue
+        pkey_clean = str(pkey).strip().upper()
+        if not pkey_clean or pkey_clean in _PROFILE_KNOWN_KEYS:
+            continue
+        config_map[prefix + pkey_clean] = "true" if isinstance(pvalue, bool) else str(pvalue)
 
     config_map[prefix + "IS_DEFAULT"] = "true" if is_default else "false"
     if is_default:

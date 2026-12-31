@@ -316,7 +316,7 @@ _SERIALIZATION_PROFILE_SUFFIXES = (
 # include them. Segment matching (not substring) avoids false positives like
 # ``THINKING_EFFORT_KEYWORD`` or ``CERTIFICATE_FILE_PATH``.
 _SECRET_KEY_SEGMENTS = frozenset({
-    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD",
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD", "PASSPHRASE",
     "CREDENTIAL", "CREDENTIALS", "AUTH",
 })
 # Explicit whole-leaf names that are always sensitive even if the segment rule
@@ -1108,7 +1108,70 @@ def _get_binding_commands(b_name: str, b_type: str, scope: str = "all") -> List[
                     invocable=True,  # wizard assumes declared == implemented
                 )
             )
+    if not commands and wanted in (None, SCOPE_PROFILE) and str(b_type or "").lower() == "llm":
+        commands.extend(_universal_llm_profile_commands())
     return commands
+
+
+def _universal_llm_profile_commands() -> List[Dict[str, Any]]:
+    """Profile-scoped commands available on every LLM binding.
+
+    LLM bindings rarely declare ``profile_commands`` yet every binding inherits
+    the ``LollmsLLMBinding`` methods these commands map to, so the profile modal
+    exposes them uniformly (model info, context window, token counting).
+    """
+    from lollms_client.lollms_command_schema import SCOPE_PROFILE, normalize_command
+
+    declarations: List[Dict[str, Any]] = [
+        {
+            "name": "get_model_info",
+            "title": "Model Info",
+            "description": "Returns metadata reported by the binding for this profile's model.",
+            "parameters": [],
+            "output": [
+                {"name": "status", "type": "bool"},
+                {"name": "data", "type": "dict"},
+            ],
+        },
+        {
+            "name": "get_ctx_size",
+            "title": "Context Size",
+            "description": "Reports the effective context window (tokens) for this profile's model.",
+            "parameters": [
+                {
+                    "name": "model_name",
+                    "type": "str",
+                    "description": "Override model name (blank = the profile's model).",
+                    "mandatory": False,
+                }
+            ],
+            "output": [
+                {"name": "status", "type": "bool"},
+                {"name": "data", "type": "int"},
+            ],
+        },
+        {
+            "name": "count_tokens",
+            "title": "Count Tokens",
+            "description": "Counts the tokens of a text snippet using this profile's model tokenizer.",
+            "parameters": [
+                {
+                    "name": "text",
+                    "type": "textarea",
+                    "description": "Text to tokenize.",
+                    "mandatory": True,
+                }
+            ],
+            "output": [
+                {"name": "status", "type": "bool"},
+                {"name": "data", "type": "int"},
+            ],
+        },
+    ]
+    return [
+        normalize_command(d, scope=SCOPE_PROFILE, invocable=True)
+        for d in declarations
+    ]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. Unified Client Resolver
@@ -1171,8 +1234,19 @@ def get_client_from_env(
     create_connection: Optional[bool] = None,
     create_rag: Optional[bool] = None,
     create_secrets: Optional[bool] = None,
-    run_wizard_if_fail: bool = True
+    run_wizard_if_fail: bool = True,
+    require_bindings: Optional[List[str]] = None,
 ) -> "LollmsClient":
+    """Build a LollmsClient from the environment/config files.
+
+    Args:
+        require_bindings: Optional list of modality names that MUST be
+            configured (e.g. ``["llm", "secrets"]``). Any missing required
+            modality triggers the interactive wizard (when
+            ``run_wizard_if_fail`` is True) and, if still missing afterwards,
+            raises ``ValueError``. Requiring a modality also forces its
+            ``create_*`` flag on so it is actually instantiated.
+    """
     from lollms_client import LollmsClient
 
     resolved_env: Dict[str, str] = {}
@@ -1270,6 +1344,65 @@ def get_client_from_env(
                 raise ValueError("Wizard completed but LLM configuration is still missing.")
         else:
             raise ValueError("LLM configuration is missing.")
+
+    # ── REQUIRED BINDINGS ("require this type or run the wizard") ─────────────
+    # A caller can demand that specific modalities be configured (e.g.
+    # require_bindings=["llm", "secrets"]). Any missing required modality runs
+    # the interactive wizard once (when allowed), then re-validates; if it is
+    # still missing we fail with an actionable error. Requiring a modality also
+    # forces its create_* flag on so it is genuinely instantiated.
+    if require_bindings:
+        _req = [str(b).strip().lower() for b in require_bindings if str(b).strip()]
+        _known_modalities = {
+            "llm", "tti", "tts", "stt", "ttm", "ttv",
+            "connection", "rag", "secrets",
+        }
+        _unknown = [m for m in _req if m not in _known_modalities]
+        if _unknown:
+            raise ValueError(
+                f"Unknown modality name(s) in require_bindings: {', '.join(_unknown)}. "
+                f"Valid modalities: {', '.join(sorted(_known_modalities))}."
+            )
+        _missing = [m for m in _req if not _is_modality_configured(m, resolved_env)]
+        if _missing:
+            if run_wizard_if_fail:
+                ASCIIColors.yellow(
+                    f"Required binding(s) not configured: {', '.join(_missing)}. "
+                    "Starting wizard..."
+                )
+                run_wizard_and_save()
+                home_yaml = _get_default_config_file()
+                if home_yaml.exists():
+                    try:
+                        yaml_data = load_yaml_file(home_yaml)
+                        resolved_env.update(_flatten_dict_to_env(yaml_data))
+                    except Exception:
+                        pass
+                _missing = [m for m in _req if not _is_modality_configured(m, resolved_env)]
+            if _missing:
+                raise ValueError(
+                    f"Required binding(s) still not configured after wizard: "
+                    f"{', '.join(_missing)}. Configure them via `lollms-client-config`."
+                )
+        # Force-create every required modality so it is actually instantiated.
+        if "llm" in _req:
+            create_llm = True
+        if "tti" in _req:
+            create_tti = True
+        if "tts" in _req:
+            create_tts = True
+        if "stt" in _req:
+            create_stt = True
+        if "ttm" in _req:
+            create_ttm = True
+        if "ttv" in _req:
+            create_ttv = True
+        if "connection" in _req:
+            create_connection = True
+        if "rag" in _req:
+            create_rag = True
+        if "secrets" in _req:
+            create_secrets = True
 
     auto_detect_map = {
         "tti": create_tti, "tts": create_tts, "stt": create_stt,
@@ -1399,6 +1532,8 @@ def _convert_value(raw: str, p_type: str) -> Any:
     from lollms_client.lollms_utilities import to_int, to_float
 
     if p_type == "bool": return raw.lower() in ("true", "1", "yes", "y")
+    elif p_type in ("password", "secret", "passphrase", "str"):
+        return raw
     elif p_type == "int":
         coerced = to_int(raw)
         return coerced if coerced is not None else raw
@@ -1508,6 +1643,21 @@ def _prompt_param(name: str, desc: str, ptype: str, mandatory: bool, default: An
 
     if ptype == "bool":
         return _safe_confirm(f"Enable {name} (yes/no):", default if isinstance(default, bool) else False)
+    elif ptype in ("password", "secret", "passphrase"):
+        # Masked entry for secrets (vault passphrase, tokens, …). Falls back to
+        # plain visible input when the terminal cannot hide input (e.g. piped).
+        import sys as _sys
+        if _sys.stdin.isatty():
+            try:
+                import getpass
+                hidden = getpass.getpass(f"Enter {name}" + (" (leave blank to keep locked)" if not mandatory else "") + ": ")
+                return _convert_value(hidden, ptype)
+            except Exception:
+                pass
+        ans = _safe_input_or_back(f"Enter {name}", "")
+        if ans is None:
+            return _BACK_SENTINEL
+        return _convert_value(ans, ptype)
     elif ptype in ("file", "path_file", "audio_file", "file_path"):
         # File-path parameter (e.g. a reference audio clip for voice cloning).
         # The CLI asks for a path; the GUI renders a file picker for the same type.
@@ -1608,7 +1758,12 @@ def _configure_binding_instance(b_type: str, b_name: str, alias: str, config_map
             params.append(p)
         for p in params:
             pname = p.get("name", "")
-            val = _prompt_param(pname, p.get("description", ""), p.get("type", "str"), p.get("mandatory", False), p.get("default"))
+            ptype = str(p.get("type", "str"))
+            # Secret parameters (declared ``is_secret: true``) are prompted with
+            # masked input so their value never echoes to the console.
+            if p.get("is_secret") or p.get("sensitive"):
+                ptype = "password"
+            val = _prompt_param(pname, p.get("description", ""), ptype, p.get("mandatory", False), p.get("default"))
             if val is _BACK_SENTINEL:
                 ASCIIColors.yellow("\n  ⚠️ Binding configuration cancelled.")
                 return

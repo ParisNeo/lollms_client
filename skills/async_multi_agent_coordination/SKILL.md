@@ -1,7 +1,7 @@
 ---
-title: "Asynchronous Multi-Instance Spawning and Coordination"
+name: "Asynchronous Multi-Instance Spawning and Coordination"
 description: "Patterns and Python implementations for spawning multiple asynchronous worker instances, coordinating them via atomic file boards or local IPC sockets, and aggregating results."
-category: "distributed_agentic_systems"
+category: domain/agentic
 tags: [multi_agent, asynchronous, subprocess, socket_ipc, file_locking, coordination, parallel_execution]
 visibility: loadable
 modifiable: true

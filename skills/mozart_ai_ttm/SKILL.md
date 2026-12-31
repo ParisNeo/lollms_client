@@ -1,4 +1,3 @@
-
 ---
 name: Mozart AI Text-to-Music
 description: Generate complete songs, inpaint passages, and create stem loops with the Mozart AI TTM binding — exact config, kwargs, and pitfalls.

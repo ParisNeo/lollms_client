@@ -164,6 +164,7 @@ the key to understanding everything else in this folder.
 | 07 | `07_PERSONALITY_INTEGRATION.md` | *(Step 2)* How `LollmsPersonality` discovers/mounts tools, the WCD contract, the client/binding seam. |
 | 08 | `08_LIBRARY_DEEP_DIVES.md` | *(Step 3)* Per-library deep dives: full tool inventories, sandbox internals, worked call/response examples. |
 | 09 | `09_STUDY_GUIDE.md` | *(Step 3)* Capstone: learning path, LLM cheat sheet, glossary, troubleshooting FAQ, "add a new library" tutorial, changelog. |
+| 11 | [11_APP_CONFIG_AND_SECRETS_GUIDE.md](./11_APP_CONFIG_AND_SECRETS_GUIDE.md) | Application integration guide: declaring toolset config (pydantic/JSON schema), the fluent `ToolConfigBuilder`, secret-profile binding, host config injection, `require_bindings` + wizard, and a WebUI walkthrough. |
 
 Documents 06–09 are written in later steps of this documentation program; their
 filenames are reserved here so the map stays coherent.

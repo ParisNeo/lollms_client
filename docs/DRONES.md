@@ -15,7 +15,7 @@ In the LoLLMs mesh there are two kinds of nodes:
   on a project. A drone has no tenants; it talks to a server (or straight to a local
   binding) using a `service_key` or its own credentials.
 
-Five drones ship inside the package, under `src/lollms_client/apps/`:
+Six drones ship inside the package, under `src/lollms_client/apps/`:
 
 | App | Console script | One-liner |
 | :--- | :--- | :--- |
@@ -23,7 +23,12 @@ Five drones ship inside the package, under `src/lollms_client/apps/`:
 | `lollms_shell` | `lollms-shell` | Agentic shell REPL (and voice loop) — the model drives your terminal. |
 | `lollms_bot` | `lollms-bot` | Mesh bot daemon — runs personas/coworkers and federates several bots. |
 | `lollms_forge` | `lollms-forge` | Connector builder — turns any CLI or OpenAPI into a portable LCP toolset. |
+| `lollms_app_builder` | `lollms-app-builder` | App builder — generates a runnable `lollms_client` application from the skill library. |
 | `lollms_config` | `lollms-config` | Interactive configuration UI for bindings + profiles (plus `lollms-config-wizard`). |
+
+Every drone that owns a per-project workspace is listed in
+`lollms_client.drone_workspace.DRONE_IDS`; its files live under
+`<workspace>/.lollms/<drone_id>/`.
 
 ---
 
@@ -42,8 +47,10 @@ lollms-code --help
 lollms-shell --help
 lollms-bot --help
 lollms-forge --help
+lollms-app-builder --help
 lollms-config --help
 ```
+
 
 ### 1.2 From a checkout (editable)
 
@@ -69,7 +76,9 @@ python -m lollms_client.apps.lollms_forge --version
 python -m lollms_client.apps.lollms_code --help
 python -m lollms_client.apps.lollms_shell --help
 python -m lollms_client.apps.lollms_bot --help
+python -m lollms_client.apps.lollms_app_builder --help
 ```
+
 
 ---
 
@@ -144,8 +153,10 @@ All project-local drone state lives under **one** hidden root:
 ├── lollms_code/        # lollms-code state (memory, CURRENT.md, scratchpad.md, tools/, skills/, …)
 ├── lollms_shell/       # lollms-shell state
 ├── lollms_bot/         # lollms-bot state
-└── lollms_forge/       # lollms-forge state
+├── lollms_forge/       # lollms-forge state
+└── lollms_app_builder/ # lollms-app-builder state (generated apps, build reports)
 ```
+
 
 Each drone's folder holds its own `sub_workspace/` — a place to drop reference material
 (docs, code snippets, project skills) that is **not** shown to the model by default. Files
@@ -231,7 +242,61 @@ self-contained `tool_*` module plus a canonical three-tier `description.yaml` (n
 are ever embedded — only secret references), and `validate` imports and exercises the
 result. Use `--yes` to overwrite an existing connector.
 
-### 4.5 `lollms-config` — configuration UI
+### 4.5 `lollms-app-builder` — application generator
+
+```bash
+lollms-app-builder --request "A tool-calling assistant with memory" --out ./my_app
+lollms-app-builder --request "generate images and speech" --out ./my_app --dry-run
+```
+
+The app builder turns a plain-language request into a runnable `lollms_client`
+application. Unlike `lollms-forge` (which builds a *connector* around an existing
+CLI/API), the app builder writes a **new app** — typically `app.py` plus a
+`requirements.txt`.
+
+How it works:
+
+1. **Skill routing** — it loads the skill library with `SkillsManager` and reads
+   the master skill `Lollms Client (Master Skill)` (`skills/lollms_client_skill/`).
+   Its `SKILL.md` is a routing table over the reference files.
+2. **Reference selection** — reference files are scored against the request
+   (keyword overlap + explicit hints) and only the top N are read via
+   `SkillsManager.read_skill_reference`. The whole library is never loaded.
+3. **Generation** — the selected references are injected into the prompt and the
+   LLM returns the application as fenced code blocks.
+4. **Export** — each block becomes a real file under `--out` (path traversal is
+   rejected).
+
+Flags: `--request/-r`, `--out/-o`, `--skills` (skill library root, default
+`skills`), `--binding` (default `ollama`), `--model`, `--host`, `--service-key`,
+`--max-references` (default 4), `--max-tokens` (default 4096), `--dry-run`
+(show the selected references, never call an LLM).
+
+`--dry-run` is the fast sanity check: it prints which reference files would be
+used without touching a model.
+
+```bash
+# Which references answer "image + voice"?
+lollms-app-builder --request "generate images and speech" --out ./tmp --dry-run
+# -> references: 12-media-and-speech.md
+```
+
+From code:
+
+```python
+from lollms_client import LollmsClient
+from lollms_client.apps.lollms_app_builder import AppBuilder
+
+client = LollmsClient(
+    llm_binding_profiles={"local": {"binding_name": "ollama", "binding_config": {"host_address": "http://localhost:11434"}}},
+    llm_model_profiles={"default": {"binding_profile_name": "local", "model_name": "llama3.1:8b", "is_default": True}},
+)
+builder = AppBuilder(client, skills_dir="skills")
+result = builder.build("A streaming chat CLI", out_dir="./my_app")
+print(result.summary())
+```
+
+### 4.6 `lollms-config` — configuration UI
 
 ```bash
 lollms-config
@@ -251,3 +316,5 @@ See §2.1.
 | Model asks for credentials | Store them in a secret binding, reference them via `mcp:<server>:<key>`, never inline. See `SECRETS_AND_SECURED_MCP.md`. |
 | Files I dropped in `sub_workspace/` aren't used | They start unloaded by design — ask the agent to unlock them (or call `load_file` on the manager). |
 | Old `.lollms_code/` still on disk | It is migrated on first workspace resolution; if a file was locked the legacy folder is left in place and can be deleted manually. |
+| `lollms-app-builder` complains "Master skill not found" | The `--skills` folder does not contain the `Lollms Client (Master Skill)` skill (`skills/lollms_client_skill/SKILL.md` with a `references/` folder). Point `--skills` at the library root. |
+| `lollms-app-builder` produced no files | The model did not return fenced ` ```lang path ` blocks. Re-run with a stronger model or raise `--max-tokens`; use `--dry-run` first to confirm the references were selected. |

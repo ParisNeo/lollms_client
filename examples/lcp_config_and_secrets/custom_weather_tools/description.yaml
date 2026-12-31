@@ -1,0 +1,5 @@
+
+name: custom_weather_tools
+description: Custom example toolset demonstrating declarative config + secret API key.
+tools:
+  - tool_weather_now

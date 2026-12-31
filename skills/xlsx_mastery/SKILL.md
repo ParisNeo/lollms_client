@@ -1,7 +1,7 @@
 ---
-title: "XLSX Spreadsheet Modeling, Financial Dashboards, and openpyxl Mastery"
+name: "XLSX Spreadsheet Modeling, Financial Dashboards, and openpyxl Mastery"
 description: "Comprehensive guide to designing, creating, calculating, formatting, and charting professional Excel spreadsheets (.xlsx) in Python using openpyxl."
-category: "spreadsheet_engineering"
+category: domain/documents
 tags: [xlsx, openpyxl, excel, financial_modeling, spreadsheet, charts, formulas]
 visibility: loadable
 modifiable: true

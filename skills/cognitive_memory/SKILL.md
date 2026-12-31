@@ -3,7 +3,7 @@ name: Lollms Cognitive Persistent Memory
 description: Teaches the model about the persistent tiered memory system (Level 1 Working, Level 2 Deep, Level 3 Archive), proactive keyword pulling, and the required tagging protocols.
 author: ParisNeo
 version: 1.0.0
-category: lollms_client/memory
+category: domain/memory
 created: 2026-05-24
 visibility: loadable
 modifiable: false
