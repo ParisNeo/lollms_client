@@ -109,6 +109,7 @@ def build_settings_page(
 
                 agent_sections = [
                     ("agent", "Agent Behavior", "smart_toy"),
+                    ("multi_agent", "Multi-Agent Mode", "hub"),
                     ("models", "Model Zoo", "download"),
                     ("paths", "Workspace & Paths", "folder"),
                     ("appearance", "Appearance & Theme", "palette"),
@@ -168,6 +169,16 @@ def build_settings_page(
                     _render_models_section(env, render_content)
                 elif sec == "agent":
                     _render_agent_section(prefs)
+                elif sec == "multi_agent":
+                    try:
+                        from lollms_client.apps.lollms_code.gui.settings_multi_agent import (
+                            _render_multi_agent_section,
+                        )
+                        _render_multi_agent_section(env, prefs)
+                    except Exception as _ma_ex:
+                        ui.label(f"Multi-Agent section failed to render: {_ma_ex}").classes(
+                            "text-xs text-red-500"
+                        )
                 elif sec == "paths":
                     _render_paths_section(prefs)
                 elif sec == "appearance":
@@ -775,6 +786,23 @@ def _render_agent_section(prefs: GuiPrefs) -> None:
 
         model_switch = ui.switch("Allow Model Switching Mid-Task", value=prefs.enable_model_switching)
         model_switch.on_value_change(lambda e: setattr(prefs, "enable_model_switching", e.value))
+
+        shell_kind_sel = ui.select(
+            ["auto", "cmd", "powershell", "pwsh", "bash", "sh"],
+            value=str(getattr(prefs, "shell_kind", "auto")),
+            label="Shell kind (auto = cmd on Windows, sh elsewhere)",
+        ).classes("w-56")
+        shell_kind_sel.on_value_change(
+            lambda e: setattr(prefs, "shell_kind", e.value or "auto")
+        )
+
+        persona_switch = ui.switch(
+            "Auto Personality Select (agent may switch to a more suitable personality)",
+            value=bool(getattr(prefs, "enable_auto_personality_select", False)),
+        )
+        persona_switch.on_value_change(
+            lambda e: setattr(prefs, "enable_auto_personality_select", bool(e.value))
+        )
 
     # Card 4: Memory & Skills
     with ui.card().classes(f"w-full p-5 border {BORDER} {CARD_BG} rounded-xl shadow-sm gap-3").props(':dark="Quasar.Dark.isActive"'):

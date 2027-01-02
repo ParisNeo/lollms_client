@@ -1121,7 +1121,13 @@ def tool_execute_python_data_query(
             }
         rollback_failure = _validate_and_maybe_rollback(office_snapshot, raw_output)
         annotated_traceback = _annotate_traceback(child_traceback, exec_source)
-        ASCIIColors.error(f"❌ Execution Failed (child):\n{child_traceback}")
+        # One compact console line only — the traceback belongs in the result
+        # `error` field handed back to the agent, not in the user's stream.
+        _last_line = next(
+            (ln.strip() for ln in reversed(child_traceback.splitlines()) if ln.strip()),
+            "unknown error",
+        )
+        ASCIIColors.error(f"❌ Execution Failed: {_last_line[:200]}")
         if rollback_failure is not None:
             annotated_traceback += (
                 f"\n[Office Guard] {OFFICE_GUARD_FAILURE_CODE}: corrupted documents were rolled back "

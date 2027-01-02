@@ -707,7 +707,7 @@ plain JSON-serialisable dict (`identity`, `handbag`, `skills`, `tools`, `knowled
 - **`n_predict`**: Maximum tokens to generate.
 - **`enable_artefacts`**: Toggles the artifact creation system.
 - **`use_internal_history`**: If `True`, maintains a separate internal conversation history.
-- **`dynamic_effort`**: If `True`, allows the agent to dynamically scale reasoning effort across rounds using `<effort level="none|low|medium|high"/>`.
+- **`dynamic_effort`**: If `True`, allows the agent to dynamically scale reasoning effort across rounds using `<effort level="none|low|medium|high"/>` (or a numeric `0–100` level, e.g. `<effort level="70"/>`). Across the whole client, `reasoning_effort` also accepts a unified 0–100 integer that is banded to `none/minimal/low/medium/high/max` and projected onto the model's `supported_reasoning_efforts`.
 - **`max_nb_rounds`**: Set to `0` or `-1` for infinite unbounded reasoning turns (with console warning).
 
 #### `tool_specs(client_binding=None, **discover_kwargs) -> Dict[str, Dict[str, Any]]`

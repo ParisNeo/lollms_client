@@ -2,6 +2,17 @@
 # CHANGELOG
 
 All notable changes to this project will be documented in this file.
+
+## [2027-01-02 11:22]
+
+- feat(reasoning): add unified 0-100 reasoning effort and multi-agent effort control
+
+## Unified 0–100 Reasoning Effort & Multi-Agent Effort Control
+
+- feat(reasoning:0-100): add a unified **0–100 reasoning-effort scale** across all models. `LollmsLLMBinding.effort_score_to_string()` / `effort_string_to_score()` / `coerce_effort_value()` (in `lollms_llm_binding.py`) band a 0–100 score to the canonical effort vocabulary (`0`→`none`, `1–19`→`minimal`, `20–39`→`low`, `40–69`→`medium`, `70–94`→`high`, `95–100`→`max`), then `translate_reasoning_effort` / `normalize_reasoning_effort` project it onto each model's `supported_reasoning_efforts`.
+- feat(reasoning:numeric): `reasoning_effort` now accepts an `int`, a numeric string (`"70"`), or a token (`"high"`) everywhere — `chat()`, `generate_from_messages()`, and the dynamic `<effort level="..."/>` tag. The tag also accepts a numeric level (`<effort level="70"/>`).
+- feat(agentic:effort): the multi-agent harness and orchestrator can set the effort. `MultiAgentHarness.reasoning_effort` (seeded from `prefs.reasoning_effort`) is the run-level default; the orchestrator can pin a worker per delegation via `<delegate effort="70">` / `<delegate effort="high">` or a `<harness_directive><effort>70</effort>`. `WorkerAgent.run(reasoning_effort=…)` and `OrchestratorAgent._generate` forward it to `chat()`.
+- docs(effort): documented the unified 0–100 effort scale and harness/orchestrator effort control across README, DOC_DEV, CHAT_BOOLEAN_FLAGS, the per-flag pages, TOOLCALLING_FORMAT, the discussion/personality/agentic READMEs, lollms_code README, and the skills.
 #
 - docs(sandbox:module_allowlist): add `docs/SANDBOX_MODULE_ALLOWLIST.md` documenting the `execute_python` import policy — `data_query`/`standard`/`authorized` profiles, the `DATA_QUERY_ALLOWED_MODULES` allowlist, every policy constant, and the dual enforcement layers (static AST gate + runtime import hook); cross-link from `TOOLSET_STAGING_AND_SANDBOX.md` and `execute_python_timeout_policy.md`
 - docs(discussion:forms): comprehensively document interactive `&lt;lollms_form>` creation, grammar, events, and resume workflow in `lollms_discussion/README.md`

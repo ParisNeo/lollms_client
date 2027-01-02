@@ -2228,7 +2228,7 @@ sub-attributes must be feature-checked for None.
                     # Model-supplied scalar param the model failed to emit.
                     _missing_required.append(_pname)
 
-            # ── GREEDY POSITIONAL FALLBACK ──
+            # ── GREEDY POSITIONAL FALLBACK ─────────────────
             # If exactly ONE required scalar param is missing, try to salvage a
             # lone unrecognized string value from the raw payload (e.g. the model
             # emitted {"value": "dir"} or {"cmd_text": "dir"} and none of our
@@ -2240,7 +2240,15 @@ sub-attributes must be feature-checked for None.
                 # fragments, or a multi-line blob) is NEVER a legitimate scalar
                 # argument — it is a model that stuffed several tool calls into
                 # one field. Binding it produces a nonsense filename like
-                # "<file='x'>
+                # "<file='x'>".
+                _candidates = [
+                    (k, v) for k, v in params.items()
+                    if k not in _consumed
+                    and isinstance(v, str)
+                    and v.strip()
+                    and "<" not in v
+                    and ">" not in v
+                ]
                 if len(_candidates) == 1:
                     _src_key, _src_val = _candidates[0]
                     clean_params[_target] = _src_val
@@ -2249,6 +2257,39 @@ sub-attributes must be feature-checked for None.
                         f"[LCP execute_tool] Greedy-bound lone payload key "
                         f"'{_src_key}' -> required param '{_target}' for tool '{tool_name}'."
                     )
+
+            # ── TYPO-TOLERANT KEY MATCH ─────────────────
+            # Models routinely misspell a required parameter name
+            # ("backgroound" for "background", "comand" for "command").
+            # When a required key is still missing and an unconsumed
+            # payload key is a near-match by name, bind it instead of
+            # bouncing the call back for a one-letter typo.
+            if _missing_required:
+                import difflib as _difflib
+                _consumed = set(clean_params.keys()) | _HOST_INJECTED
+                _loose = [
+                    k for k in params
+                    if k not in _consumed
+                ]
+                _still_missing = []
+                for _p in _missing_required:
+                    # exact case-insensitive hit first, then fuzzy
+                    _hit = next(
+                        (k for k in _loose
+                         if k.lower() == _p.lower()
+                         or _difflib.SequenceMatcher(None, k.lower(), _p.lower()).ratio() >= 0.78),
+                        None,
+                    )
+                    if _hit is not None:
+                        clean_params[_p] = params[_hit]
+                        _loose.remove(_hit)
+                        ASCIIColors.warning(
+                            f"[LCP execute_tool] Typo-matched payload key "
+                            f"'{_hit}' -> required param '{_p}' for tool '{tool_name}'."
+                        )
+                    else:
+                        _still_missing.append(_p)
+                _missing_required = _still_missing
 
             if _missing_required:
                 _declared = ", ".join(
@@ -2267,13 +2308,54 @@ sub-attributes must be feature-checked for None.
                     f" (empty value(s) supplied for: {', '.join(sorted(_blank))})"
                     if _blank else ""
                 )
+                # Unrecognized keys actually supplied (common small-model bug: it
+                # wraps the WHOLE payload in a single generic tag such as
+                # <parameter>…</parameter> instead of one tag per argument).
+                _stray = [k for k in params if k not in clean_params]
+                _stray_note = ""
+                if _stray:
+                    _desc = ", ".join(
+                        f"'{k}' ({len(str(params[k]))} chars)"
+                        for k in sorted(_stray)
+                    )
+                    _stray_note = f" Instead you supplied unrecognized key(s): {_desc}."
                 _msg = (
                     f"Tool '{tool_name}' was called without required parameter(s): "
-                    f"{_declared}{_blank_note}. You supplied: {_emitted}. "
+                    f"{_declared}{_blank_note}. You supplied: {_emitted}.{_stray_note} "
+                    f"Emit EACH parameter as its OWN child tag, e.g. "
+                    f'<tool name="{tool_name}">'
+                    + "".join(f"<{n}>…</{n}>" for n in _missing_required)
+                    + f"</tool>"
+
+                    " — never wrap the whole payload in one <parameter> tag. "
                     f"Re-issue the call with ALL required parameters populated with a real value "
                     f"(an empty string is not a valid value)."
                 )
-                ASCIIColors.warning(f"[LCP execute_tool] ⚠️ {_msg}")
+                # A shell call that carries only background/wait_timeout knobs and
+                # no command is the model "polling" a job it already started. Tell
+                # it plainly — otherwise it repeats the same command-less call.
+                if "command" in _missing_required and any(
+                    k in params for k in ("background", "wait_timeout_seconds")
+                ):
+                    _msg += (
+                        " NOTE: this looks like a status poll — that is not possible "
+                        "here. Re-send the full command (e.g. the build command) to "
+                        "get its output; do not call the tool with only background/"
+                        "wait_timeout_seconds."
+                    )
+                # Console notice is DELIBERATELY compact: the full `_msg` is a
+                # model-facing instruction (with an XML example that renders as
+                # escaped markup and used to flood the terminal). The model
+                # still receives the complete text in the tool result below.
+                _console = (
+                    f"[LCP execute_tool] ⚠️ {tool_name}: missing required "
+                    f"parameter(s) {', '.join(_missing_required)}"
+                )
+                if _stray:
+                    _console += (
+                        f" (payload wrapped in {', '.join(repr(k) for k in sorted(_stray))})"
+                    )
+                ASCIIColors.warning(_console)
                 return {
                     "output": {"success": False, "error": _msg},
                     "error": _msg,

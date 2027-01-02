@@ -2129,32 +2129,35 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
 
         mmproj = self._find_mmproj(model_path)
         if mmproj:
-            ASCIIColors.info(f"Vision projector detected: {mmproj.name}")
+            if getattr(self, "debug", False):
+                ASCIIColors.info(f"Vision projector detected: {mmproj.name}")
             cmd += ["--mmproj", str(mmproj)]
-        # Render the command as a formatted table
-        headers = ["Option", "Value"]
-        rows = []
-        i=0
-        while i <len(cmd):
-            arg = cmd[i]
-            if i == 0:
-                rows.append(["[bold]Executable[\bold]", os.path.basename(arg)[-20:]])
-            elif isinstance(arg, str) and arg.startswith("--") and (i + 1 < len(cmd) and isinstance(cmd[i+1], str) and not cmd[i + 1].startswith("--")):
-                # This is an option with a value
-                rows.append(["[bold]"+str(arg[2:]+"[\bold]"), str(cmd[i + 1][-20:])])
-                i += 1  # Skip the next one as it's consumed by this row
-            else:
-                if isinstance(arg, str) and arg.startswith("--"):
-                    rows.append(["[bold]"+str(arg[-20:])+"[\bold]", ""])
+        # The command-line table is diagnostic noise: only show it when the
+        # binding was created with ``debug=True`` (profile/binding-level).
+        if getattr(self, "debug", False):
+            headers = ["Option", "Value"]
+            rows = []
+            i=0
+            while i <len(cmd):
+                arg = cmd[i]
+                if i == 0:
+                    rows.append(["[bold]Executable[/bold]", os.path.basename(arg)[-20:]])
+                elif isinstance(arg, str) and arg.startswith("--") and (i + 1 < len(cmd) and isinstance(cmd[i+1], str) and not cmd[i + 1].startswith("--")):
+                    # This is an option with a value
+                    rows.append(["[bold]"+str(arg[2:])+"[/bold]", str(cmd[i + 1][-20:])])
+                    i += 1  # Skip the next one as it's consumed by this row
                 else:
-                    rows.append(["[bold]"+str(arg[-20:])+"[\bold]", ""])
-            i+=1
-        
-        # Print the returned string explicitly: ``ASCIIColors.table`` may be a
-        # pure renderer (no side-effect print) when the CLI patches it.
-        _cmd_table = ASCIIColors.table(*headers, rows=rows, title="llama-server Command", box="square")
-        if _cmd_table:
-            ASCIIColors.rich_print(_cmd_table)
+                    if isinstance(arg, str) and arg.startswith("--"):
+                        rows.append(["[bold]"+str(arg[-20:])+"[/bold]", ""])
+                    else:
+                        rows.append(["[bold]"+str(arg[-20:])+"[/bold]", ""])
+                i+=1
+
+            # Print the returned string explicitly: ``ASCIIColors.table`` may be a
+            # pure renderer (no side-effect print) when the CLI patches it.
+            _cmd_table = ASCIIColors.table(*headers, rows=rows, title="llama-server Command", box="square")
+            if _cmd_table:
+                ASCIIColors.rich_print(_cmd_table)
         return cmd
 
     def _spawn_server_detached(self, model_name: str) -> tuple:
@@ -2367,7 +2370,8 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
                 # OR-ed: a profile-declared vision flag survives a missing mmproj.
                 if self._find_mmproj(model_p) is not None:
                     self.vision_enabled = True
-                ASCIIColors.success(f"Model '{model_name}' loaded on port {port} (vision: {self.vision_enabled}).")
+                if getattr(self, "debug", False):
+                    ASCIIColors.success(f"Model '{model_name}' loaded on port {port} (vision: {self.vision_enabled}).")
                 return True
         except Exception as e:
             self._last_error = str(e)
@@ -3014,8 +3018,10 @@ class LlamaCppServerBinding(LollmsLLMBinding, ZooCapableMixin):
             except Exception as e:
                 ASCIIColors.warning(f"Could not query /props for ctx size: {e}")
 
-        # Fall back to base-class hardcoded lookup
-        return super().get_ctx_size(target)
+        # Fall back to the base-class hardcoded lookup WITHOUT re-entering the
+        # _get_ctx_size hook (calling super().get_ctx_size() here recurses
+        # infinitely: get_ctx_size -> _get_ctx_size -> super().get_ctx_size).
+        return self._resolve_known_ctx_size(target)
 
     # ──────────────────────────────────────────────────────────────────────────
     # Model info / listing

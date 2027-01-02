@@ -22,9 +22,6 @@ Six drones ship inside the package, under `src/lollms_client/apps/`:
 | `lollms_code` | `lollms-code` | Autonomous coding agent — CLI + desktop GUI, edit/test/fix loops on a project. |
 | `lollms_shell` | `lollms-shell` | Agentic shell REPL (and voice loop) — the model drives your terminal. |
 | `lollms_bot` | `lollms-bot` | Mesh bot daemon — runs personas/coworkers and federates several bots. |
-| `lollms_forge` | `lollms-forge` | Connector builder — turns any CLI or OpenAPI into a portable LCP toolset. |
-| `lollms_app_builder` | `lollms-app-builder` | App builder — generates a runnable `lollms_client` application from the skill library. |
-| `lollms_config` | `lollms-config` | Interactive configuration UI for bindings + profiles (plus `lollms-config-wizard`). |
 
 Every drone that owns a per-project workspace is listed in
 `lollms_client.drone_workspace.DRONE_IDS`; its files live under
@@ -47,7 +44,6 @@ lollms-code --help
 lollms-shell --help
 lollms-bot --help
 lollms-forge --help
-lollms-app-builder --help
 lollms-config --help
 ```
 
@@ -76,7 +72,6 @@ python -m lollms_client.apps.lollms_forge --version
 python -m lollms_client.apps.lollms_code --help
 python -m lollms_client.apps.lollms_shell --help
 python -m lollms_client.apps.lollms_bot --help
-python -m lollms_client.apps.lollms_app_builder --help
 ```
 
 
@@ -154,7 +149,6 @@ All project-local drone state lives under **one** hidden root:
 ├── lollms_shell/       # lollms-shell state
 ├── lollms_bot/         # lollms-bot state
 ├── lollms_forge/       # lollms-forge state
-└── lollms_app_builder/ # lollms-app-builder state (generated apps, build reports)
 ```
 
 
@@ -208,10 +202,14 @@ skills into `.lollms/lollms_code/skills/`.
 lollms-shell
 lollms-shell --model llama3 --max-steps 8
 ```
-
 A REPL where the model can run shell commands through the guarded shell session
 (`--max-output-lines`, `--elevation-ttl`, `--handbag`). A voice loop is available via
 `lollms_client.apps.lollms_shell.cli_voice`.
+
+The shell agent is a **personality attached to a specific model**: its handbag
+(`SOUL.md`, tools, skills, memory) is the behaviour layer; the LLM binding +
+model profile printed by the startup banner is the reasoning engine.
+
 
 ### 4.3 `lollms-bot` — mesh bot daemon
 
@@ -242,59 +240,11 @@ self-contained `tool_*` module plus a canonical three-tier `description.yaml` (n
 are ever embedded — only secret references), and `validate` imports and exercises the
 result. Use `--yes` to overwrite an existing connector.
 
-### 4.5 `lollms-app-builder` — application generator
+### 4.5 `lollms-app-builder` — retired (folded into `lollms-code`)
 
-```bash
-lollms-app-builder --request "A tool-calling assistant with memory" --out ./my_app
-lollms-app-builder --request "generate images and speech" --out ./my_app --dry-run
-```
-
-The app builder turns a plain-language request into a runnable `lollms_client`
-application. Unlike `lollms-forge` (which builds a *connector* around an existing
-CLI/API), the app builder writes a **new app** — typically `app.py` plus a
-`requirements.txt`.
-
-How it works:
-
-1. **Skill routing** — it loads the skill library with `SkillsManager` and reads
-   the master skill `Lollms Client (Master Skill)` (`skills/lollms_client_skill/`).
-   Its `SKILL.md` is a routing table over the reference files.
-2. **Reference selection** — reference files are scored against the request
-   (keyword overlap + explicit hints) and only the top N are read via
-   `SkillsManager.read_skill_reference`. The whole library is never loaded.
-3. **Generation** — the selected references are injected into the prompt and the
-   LLM returns the application as fenced code blocks.
-4. **Export** — each block becomes a real file under `--out` (path traversal is
-   rejected).
-
-Flags: `--request/-r`, `--out/-o`, `--skills` (skill library root, default
-`skills`), `--binding` (default `ollama`), `--model`, `--host`, `--service-key`,
-`--max-references` (default 4), `--max-tokens` (default 4096), `--dry-run`
-(show the selected references, never call an LLM).
-
-`--dry-run` is the fast sanity check: it prints which reference files would be
-used without touching a model.
-
-```bash
-# Which references answer "image + voice"?
-lollms-app-builder --request "generate images and speech" --out ./tmp --dry-run
-# -> references: 12-media-and-speech.md
-```
-
-From code:
-
-```python
-from lollms_client import LollmsClient
-from lollms_client.apps.lollms_app_builder import AppBuilder
-
-client = LollmsClient(
-    llm_binding_profiles={"local": {"binding_name": "ollama", "binding_config": {"host_address": "http://localhost:11434"}}},
-    llm_model_profiles={"default": {"binding_profile_name": "local", "model_name": "llama3.1:8b", "is_default": True}},
-)
-builder = AppBuilder(client, skills_dir="skills")
-result = builder.build("A streaming chat CLI", out_dir="./my_app")
-print(result.summary())
-```
+The standalone app builder was retired: its capability now lives in
+**`lollms-code`** (the `lollms_client` skill is bundled there). Use
+`lollms-code --workspace ./my_app` to build an app.
 
 ### 4.6 `lollms-config` — configuration UI
 
@@ -307,7 +257,37 @@ See §2.1.
 
 ---
 
+## 4.6 Pasting images into a drone (all CLIs)
+
+Every CLI drone (`lollms-code`, `lollms-shell`) can attach an
+image to the **next** prompt — the way a desktop chat client does. The staging logic
+lives in one shared module (`lollms_client.apps.drone_images`), so the commands and
+behaviour are identical everywhere:
+
+```text
+/paste            attach the image currently on the clipboard (screenshot, copied file)
+/paste <path>     attach an image file (png, jpg, jpeg, webp, gif, bmp, tif)
+/paste-clear      drop the staged image(s)   (alias: /unpaste)
+```
+
+The staged images are **single-shot**: they are sent with the next message and then
+dropped, so a screenshot is never silently re-sent on every later turn. The prompt
+line shows a badge — `[1 image]` — while something is staged.
+
+If the active model has no vision capability the image is dropped and a warning is
+printed telling you to switch to a vision model (llava, qwen-vl, gpt-4o, …).
+
+```bash
+lollms-code
+👤 You> /paste
+  ✓ clipboard attached: pasted_1a2b3c.png (46.4 KB) — it will be sent with your next message (1 staged).
+[1 image] 👤 You> what is wrong with the layout in this screenshot?
+```
+
+---
+
 ## 5. Troubleshooting
+
 
 | Symptom | Fix |
 | :--- | :--- |
@@ -316,5 +296,5 @@ See §2.1.
 | Model asks for credentials | Store them in a secret binding, reference them via `mcp:<server>:<key>`, never inline. See `SECRETS_AND_SECURED_MCP.md`. |
 | Files I dropped in `sub_workspace/` aren't used | They start unloaded by design — ask the agent to unlock them (or call `load_file` on the manager). |
 | Old `.lollms_code/` still on disk | It is migrated on first workspace resolution; if a file was locked the legacy folder is left in place and can be deleted manually. |
-| `lollms-app-builder` complains "Master skill not found" | The `--skills` folder does not contain the `Lollms Client (Master Skill)` skill (`skills/lollms_client_skill/SKILL.md` with a `references/` folder). Point `--skills` at the library root. |
-| `lollms-app-builder` produced no files | The model did not return fenced ` ```lang path ` blocks. Re-run with a stronger model or raise `--max-tokens`; use `--dry-run` first to confirm the references were selected. |
+| `/paste` says the clipboard holds no image | Take a screenshot first (Win+Shift+S / PrtScn) or copy an image file in Explorer, then run `/paste` again. On a headless box use `/paste <path>` instead. |
+| `/paste` attaches but the image is not used | The active model reports no vision capability — the image is dropped with a warning. Switch to a vision model (llava, qwen-vl, gpt-4o, …). |

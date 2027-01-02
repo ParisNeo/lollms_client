@@ -74,6 +74,7 @@ class WorkerAgent:
         event_mode: Any = None,
         max_rounds: int = 8,
         discussion: Any = None,
+        reasoning_effort: Optional[Any] = None,
     ):
         self.context = context or discussion
         self.discussion = self.context
@@ -81,6 +82,9 @@ class WorkerAgent:
         self.callback = callback
         self.event_mode = event_mode
         self.max_rounds = max_rounds
+        # Default reasoning effort for this worker's turns (0-100 or a token).
+        # ``run(reasoning_effort=...)`` overrides it per invocation.
+        self.reasoning_effort = reasoning_effort
 
     def _detach_worker_branch(self, pre_run_tip: Optional[str]) -> None:
         if not hasattr(self.context, "active_branch_id"):
@@ -208,13 +212,24 @@ class WorkerAgent:
 
     # ───────────────────────────── execution ──────────────────────────────
 
-    def run(self, task: str, context_files: List[str]) -> Dict[str, Any]:
+    def run(
+        self,
+        task: str,
+        context_files: List[str],
+        reasoning_effort: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         resolved, missing = self._resolve_context_files(context_files)
         files_block = self._build_context_files_block(resolved, missing)
         worker_prompt = WORKER_TASK_TEMPLATE.format(
             task=task,
             context_files_block=files_block,
         )
+        effective_effort = (
+            reasoning_effort if reasoning_effort is not None else self.reasoning_effort
+        )
+        effort_kwargs: Dict[str, Any] = {}
+        if effective_effort is not None:
+            effort_kwargs["reasoning_effort"] = effective_effort
 
         self._emit(MSG_TYPE.MSG_TYPE_WORKER_SPAWN_START, {
             "task": task[:500],
@@ -271,6 +286,7 @@ class WorkerAgent:
                     orchestrator_mode=False,
                     event_mode=self.event_mode,
                     streaming_callback=worker_stream_relay,
+                    **effort_kwargs,
                 )
                 ai_message = (result or {}).get("ai_message")
                 full_text = getattr(ai_message, "content", "") or ""
@@ -296,6 +312,7 @@ class WorkerAgent:
                     orchestrator_mode=False,
                     event_mode=self.event_mode,
                     streaming_callback=worker_stream_relay,
+                    **effort_kwargs,
                 )
                 full_text = (result or {}).get("response", "") or ""
                 raw_report = _scrub_for_llm_context(full_text)

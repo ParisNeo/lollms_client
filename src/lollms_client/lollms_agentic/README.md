@@ -60,9 +60,9 @@ Emits a numbered checklist of atomic steps required to accomplish the user's goa
 ```
 
 ### 2. DELEGATE (`<delegate>`)
-Hands a single atomic step to a specialist worker, specifying the task, required files, and optional reasoning effort:
+Hands a single atomic step to a specialist worker, specifying the task, the files it needs, and (optionally) a per-worker reasoning effort:
 ```xml
-<delegate>
+<delegate effort="70">
 <task>
 Write a Python script 'clean_data.py' that loads 'raw_data.csv', removes null values in the 'age' column, and saves to 'cleaned_data.csv'.
 </task>
@@ -71,6 +71,8 @@ raw_data.csv
 </context_files>
 </delegate>
 ```
+
+The optional `effort` attribute pins that one worker's reasoning effort on the **unified 0–100 scale** (or as a token). Omit it and the worker inherits the orchestrator's run-level effort. See *§5. Standardized Reasoning Effort (0–100)* below.
 
 Specialist sub-agents can also be spawned with known reasoning effort or dynamic effort scaling using `tool_spinoff_agent`:
 ```json
@@ -102,6 +104,83 @@ All data cleaning tasks have been completed and verified. The cleaned dataset is
 ```
 
 ---
+
+## ⚡ 5. Standardized Reasoning Effort (0–100)
+
+Every layer of the agentic stack now speaks ONE effort scale: an integer
+**0–100** that is banded onto the canonical effort vocabulary and then
+projected onto whatever tiers each model actually supports.
+
+| Score band | Canonical effort |
+| :--- | :--- |
+| `0` | `none` (reasoning off) |
+| `1–19` | `minimal` |
+| `20–39` | `low` |
+| `40–69` | `medium` |
+| `70–94` | `high` |
+| `95–100` | `max` |
+
+The mapping lives in `LollmsLLMBinding` (`lollms_llm_binding.py`):
+`effort_score_to_string()`, `effort_string_to_score()`,
+`coerce_effort_value()`. Both `normalize_reasoning_effort()` and
+`translate_reasoning_effort()` accept an `int`, a numeric string (`"70"`), or a
+token (`"high"`), and project the result onto the model's
+`supported_reasoning_efforts`. So `reasoning_effort=70` and
+`reasoning_effort="high"` are equivalent, and `reasoning_effort=0` disables
+reasoning.
+
+### Who can set it
+- **The caller / UI** — pass `reasoning_effort=<0-100 or token>` to
+  `chat(…)` / `generate_from_messages(…)`.
+- **The model, dynamically** — with `dynamic_effort=True` the model emits
+  `<effort level="60"/>` (numeric or token) and the next round adopts it.
+- **The multi-agent harness** — `MultiAgentHarness.reasoning_effort` (seeded
+  from `prefs.reasoning_effort`) is the run-level default forwarded to the
+  orchestrator turn and every spawned worker.
+- **The orchestrator, per-worker** — a harness directive
+  `<harness_directive><effort>70</effort>…</harness_directive>` or a
+  `<delegate effort="70">` / `<delegate effort="high">` attribute overrides the
+  run-level default for that single worker. `OrchestratorAgent` accepts
+  `reasoning_effort=` at construction and forwards it to its own generation
+  and to `WorkerAgent.run(…, reasoning_effort=…)`.
+
+Resolution precedence: per-worker override → run-level harness/orchestrator
+effort → the model binding's own default.
+
+---
+
+## 🧠 Model Ranking — behaviour axes & selection policy
+
+`lollms_agentic/model_ranking.py` scores every configured model profile on three
+**behaviour axes** — `intelligence`, `speed`, `cost_score` — plus a per-purpose
+vector (`PURPOSE_KEYS`: planner, coder, reasoner, vision, tool, summarizer,
+text, security, scouting; each starts at 0.5 and may be set/locked).
+
+**Selection policy**
+
+| Need | API |
+| :--- | :--- |
+| Orchestrator (most intelligent) | `ModelRankingConfig.most_intelligent()` |
+| Atomic worker (fastest / cheapest) | `best_worker(tier="fastest" \| "cheapest")` |
+| Role routing by purpose | `best_for_purpose("coding")` |
+| Escalation after a refusal | `next_tier_up(after=cap)` |
+
+**Enabled subset** — `ModelCapability.enabled` (default True);
+`ModelRankingConfig.active_models()` is the only pool used by `best_for`,
+`resolve_model`, `is_active` and `MultiAgentHarness._model_catalog`.
+
+**Manual rank** — `set_manual_rank(alias, pos|None)`, `move_manual(alias, ±n)`,
+`clear_manual_ranks()`; pins always beat the automatic order and survive
+`reprocess_config`. Any manual action re-activates a revoked config.
+
+**Worker contract** — workers stage their work, report with
+`<report>…</report>` + `<done/>`, and the orchestrator reviews the report and
+answers `<action>accept</action>` or `<action>refuse</action><reason>…</reason>`
+(a refusal seeds escalation to a stronger model).
+
+**Observability** — `lollms_agentic/session_log.py::SessionLogger` writes the
+full session to `<workspace>/.lollms/logs/multi_agent_*.log`; `ma_show_prompts`
+exposes each worker's exact system/task prompt.
 
 ## 📦 3. Storage & Versioning Integration
 

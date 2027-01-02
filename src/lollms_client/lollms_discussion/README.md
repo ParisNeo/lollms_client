@@ -778,8 +778,10 @@ response = discussion.chat(
 
 `LollmsDiscussion.chat()` supports dynamic reasoning effort scaling across turns via `dynamic_effort=True`.
 
+> **Unified 0–100 effort scale.** Wherever `reasoning_effort` or the `<effort level="..."/>` tag is accepted, you may pass a single integer **0–100** instead of a token. The score is banded (`0`→`none`, `1–19`→`minimal`, `20–39`→`low`, `40–69`→`medium`, `70–94`→`high`, `95–100`→`max`) and then projected onto the model's `supported_reasoning_efforts`. The mapping helpers live on `LollmsLLMBinding` (`effort_score_to_string`, `effort_string_to_score`, `coerce_effort_value`).
+
 1. **Initial Deactivated Baseline**: When `dynamic_effort=True`, the turn starts with reasoning effort set to `"none"` (`think=False`) for maximum responsiveness, unless an initial `reasoning_effort` was explicitly passed.
-2. **Autonomous Escalation**: The model is instructed on the `<effort level="none|low|medium|high"/>` tag. When faced with complex logic or algorithmic obstacles, it can emit this tag to adjust its reasoning depth starting on the very next round.
+2. **Autonomous Escalation**: The model is instructed on the `<effort level="none|low|medium|high"/>` tag (a numeric level `0-100` is also accepted, e.g. `<effort level="70"/>`). When faced with complex logic or algorithmic obstacles, it can emit this tag to adjust its reasoning depth starting on the very next round.
 3. **Infinite Rounds Support (`max_nb_rounds=0`)**: Passing `max_nb_rounds=0` (or `-1`) enables unbounded loop execution. A console warning is logged reminding the developer to monitor token consumption.
 
 ## 🧬 2. The Chat Loop & Tool Orchestration (`ChatMixin`)

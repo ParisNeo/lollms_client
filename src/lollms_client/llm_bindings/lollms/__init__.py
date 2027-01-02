@@ -2127,7 +2127,50 @@ class LollmsBinding(LollmsLLMBinding):
                             params.pop("extra_body", None)
                     if effort is None or is_thinking_deactivated:
                         params["temperature"] = 1
-                    completion = self.client.chat.completions.create(**params)
+                    try:
+                        completion = self.client.chat.completions.create(**params)
+                    except Exception as ex2:
+                        # Surface WHAT the server rejected — a bare
+                        # "Error code: 400" is unactionable.
+                        try:
+                            _body = getattr(ex2, "body", None) or getattr(ex2, "response", None)
+                            _detail = str(_body)[:800] if _body is not None else ""
+                        except Exception:
+                            _detail = ""
+                        ASCIIColors.error(
+                            "[LollmsBinding] request rejected by the server: "
+                            f"{type(ex2).__name__}: {str(ex2)[:400]}"
+                            + (f"\n  server response: {_detail}" if _detail else "")
+                        )
+                        # A multimodal (image/video) payload is the most common
+                        # cause of a 400 on non-VLM endpoints (e.g. a text-only
+                        # remote model). Retry ONCE with all media stripped so
+                        # the turn still completes instead of stalling.
+                        _has_media = any(
+                            isinstance(m.get("content"), list)
+                            and any(isinstance(p, dict) and p.get("type") in (
+                                "image_url", "input_image", "video_url", "input_video")
+                                for p in m["content"])
+                            for m in params.get("messages", []) if isinstance(m, dict)
+                        )
+                        if _has_media:
+                            ASCIIColors.warning(
+                                "[LollmsBinding] The model/server rejected the multimodal "
+                                "payload — retrying TEXT-ONLY (the image was dropped)."
+                            )
+                            for m in params.get("messages", []):
+                                if not isinstance(m, dict):
+                                    continue
+                                c = m.get("content")
+                                if isinstance(c, list):
+                                    _texts = [p.get("text", "") for p in c
+                                              if isinstance(p, dict) and p.get("type") == "text"]
+                                    m["content"] = "\n".join(t for t in _texts if t).strip() or (
+                                        "[image omitted — the model rejected it]"
+                                    )
+                            completion = self.client.chat.completions.create(**params)
+                        else:
+                            raise
 
             if stream:
                 handler = _StreamThinkingHandler(streaming_callback, suppress_thinking=is_thinking_deactivated)

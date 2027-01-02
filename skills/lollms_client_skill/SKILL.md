@@ -3,9 +3,9 @@
 name: Lollms Client (Master Skill)
 description: Build any application on lollms_client — master index over 15 on-demand reference files covering clients, bindings, chat, tools, memory, media and apps.
 author: ParisNeo
-version: 1.0.0
+version: 1.1.0
 category: lollms_client/foundation
-tags: [lollms_client, index, master-skill, references, app-builder]
+tags: [lollms_client, index, master-skill, references, lollms-code]
 visibility: loadable
 modifiable: true
 ---
@@ -35,6 +35,7 @@ question.
 |---|---|
 | First working script, client construction, API-surface tour | `00-overview.md` |
 | Profiles, lazy binding, switching models/modalities, `save_config()`, env vars | `01-client-and-profiles.md` |
+| Profile ↔ binding resolution, `binding_alias` traps, local/remote pairing guard, autoheal | `01-client-and-profiles.md` |
 | Which provider to choose, its name + config keys, per-modality bindings | `02-bindings-catalog.md` |
 | `LollmsDiscussion`, `chat()` result dict, branching, persistence, regeneration | `03-discussion-and-chat.md` |
 | Every `chat()` boolean flag, defaults, which ones are opt-in, recipes | `04-chat-flags.md` |
@@ -44,10 +45,14 @@ question.
 | Tiered memory, `mem_*` tags, episodic memory, dream cycle, RAG pre-hydration | `08-memory.md` |
 | `LollmsPersonality`, handbags, `SOUL.md`, skills system, creating skills | `09-personality-skills.md` |
 | Tool-call wire format, LCP binding, toolsets, MCP servers, tool admission | `10-tools-lcp-mcp.md` |
+| Built-in tool libraries (`models_tools`, `personality_tools`, …), stream block filter, error notice rules | `10-tools-lcp-mcp.md` |
 | Multi-round agents, `<done/>`, sub-agents, orchestration, workflows | `11-agentic-and-workflows.md` |
+| Multi-agent harness: model ranking axes, enabled subset, manual rank, accept/refuse + escalation, session log | `11-agentic-and-workflows.md` |
 | Images, video, music, TTS, STT, live streaming STT, VLM queries | `12-media-and-speech.md` |
 | Sandbox allowlist, execution timeouts, secrets subsystem, secure MCP, ops | `13-sandbox-secrets-ops.md` |
+| Shell jobs: autopromote + poll contract, console code-page decoding | `13-sandbox-secrets-ops.md` |
 | Shipped apps (`lollms-code`, `lollms-shell`, `lollms-bot`), mesh swarm, drones | `14-apps-and-mesh.md` |
+| lollms-code defaults: single-agent default, auto personality select, retired apps | `14-apps-and-mesh.md` |
 | Pick the smallest example that matches a task | `15-examples-cookbook.md` |
 
 ---

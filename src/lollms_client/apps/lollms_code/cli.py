@@ -32,6 +32,12 @@ from typing import Any, Callable, Optional
 from pathlib import Path
 from ascii_colors import ASCIIColors, trace_exception
 
+from lollms_client.apps.drone_images import (
+    AttachedImages,
+    drop_warning_if_any,
+    try_handle_paste,
+)
+
 # ── FIX: ASCII colours `table()` prints AND returns ──────────────────────────
 # ``ASCIIColors.table(...)`` renders the table to stdout as a side effect *and*
 # returns the rendered string. Every call site that then does
@@ -59,13 +65,23 @@ def _install_pure_asciicolors_table() -> None:
 _install_pure_asciicolors_table()
 
 def sync_default_skills_to_user_home() -> Path:
-    """Copies default skills bundled with lollms_code into ~/.lollms_client/skills/ and ensures loadable visibility."""
+    """Copies default skills bundled with lollms_code into ~/.lollms_client/skills/ and ensures loadable visibility.
+
+    Bundled source directories come from the shared ``skills_discovery`` helper so
+    the CLI, the GUI and every agent agree on what "the lollms_client skill set"
+    is (see ``lollms_personality.skills_discovery``).
+    """
     user_skills_dir = (Path.home() / ".lollms_client" / "skills").resolve()
     user_skills_dir.mkdir(parents=True, exist_ok=True)
-    pkg_skills_dir = (Path(__file__).resolve().parent / "skills").resolve()
 
-    root_skills_dir = PROJECT_ROOT / "skills"
-    sources_to_sync = [pkg_skills_dir, root_skills_dir]
+    try:
+        from lollms_client.lollms_personality.skills_discovery import bundled_skill_dirs
+        sources_to_sync = bundled_skill_dirs()
+    except Exception:
+        sources_to_sync = [
+            (Path(__file__).resolve().parent / "skills").resolve(),
+            PROJECT_ROOT / "skills",
+        ]
 
     for source_dir in sources_to_sync:
         if source_dir.exists():
@@ -302,6 +318,11 @@ This is highly recommended for large workspaces to save context tokens.
 [bold green]Pro-Tip:[/bold green]
 If the agent is running out of context space, manually `/load` only the files relevant to your current task.
 
+[bold yellow]Image Commands:[/bold yellow]
+  - [cyan]/paste[/cyan]                Attach the image currently on the clipboard to your next prompt.
+  - [cyan]/paste <path>[/cyan]         Attach an image file to your next prompt.
+  - [cyan]/paste-clear[/cyan]          Drop the staged image(s).
+
 [bold yellow]Attachment Commands:[/bold yellow]
   - [cyan]/attach <path>[/cyan]        Copy a local file into uploads/ and load it into context.
   - [cyan]/attach-text <text>[/cyan]   Write inline text as a timestamped note in uploads/ and load it.
@@ -423,12 +444,34 @@ class CodeAgentConfig:
         self.enable_sub_agents: bool = True
         self.enable_model_switching: bool = False
         self.enable_auto_model_selection: bool = True
+        #: When True the agent gets a *personality selection* toolset so it can
+        #: pick a more suitable handbag/persona for the task at hand.
+        self.enable_auto_personality_select: bool = False
+        #: Which shell executes commands: "auto" (cmd on Windows, sh elsewhere),
+        #: "cmd" | "powershell" | "pwsh" | "bash" | "sh".
+        self.shell_kind: str = "auto"
         self.enable_skill_creation: bool = True
         self.enable_skill_loading: bool = True
         self.enable_memory: bool = True
         self.skills_mode: str = "loadable"
         self.max_sub_agent_depth: int = 2
         self.max_sub_agents_per_turn: int = 3
+        # --- Multi-Agent Collaboration Mode ---
+        self.enable_multi_agent_mode: bool = False
+        self.ma_harness_model: str = ""
+        self.ma_orchestrator_model: str = ""
+        self.ma_max_rounds: int = 12
+        self.ma_worker_rounds: int = 6
+        self.ma_max_agents: int = 6
+        self.ma_max_total_rounds: int = 80
+        self.ma_enable_findings_index: bool = True
+        self.ma_enable_internet_enrichment: bool = False
+        #: Mirror every multi-agent prompt/round/tool line to
+        #: ``<workspace>/.lollms/logs/multi_agent_*.log`` (for verification).
+        self.ma_log_to_file: bool = False
+        #: Print each sub-agent's system prompt + task prompt in the CLI.
+        self.ma_show_prompts: bool = False
+        self.ma_ranking_config_path: str = ""
         self.workspace_path: str = str(Path.cwd().resolve())
         self.skills_dir: str = str(APP_DEFAULT_SKILLS_DIR)
         self.memory_db: str = f"sqlite:///{APP_DEFAULT_MEMORY_DB}"
@@ -769,6 +812,8 @@ class CodeAgentConfig:
             config.allow_computer_use = True
         if cli_args.shell_autonomy:
             config.shell_autonomy_level = cli_args.shell_autonomy
+        if getattr(cli_args, "shell_kind", None):
+            config.shell_kind = cli_args.shell_kind
         if cli_args.no_sub_agents:
             config.enable_sub_agents = False
         if cli_args.no_memory:
@@ -781,6 +826,16 @@ class CodeAgentConfig:
             config.attach_files = list(cli_args.attach_files)
         if getattr(cli_args, "attach_texts", None):
             config.attach_texts = list(cli_args.attach_texts)
+
+        # ── Multi-Agent Collaboration: single-agent is the DEFAULT ──────────
+        # The dataclass default is False; a persisted config.json may still
+        # carry `enable_multi_agent_mode: true` from an earlier session, so the
+        # CLI exposes an explicit opt-in/out and an env kill-switch.
+        _ma_override = getattr(cli_args, "multi_agent", None)
+        if _ma_override is not None:
+            config.enable_multi_agent_mode = bool(_ma_override)
+        elif str(os.environ.get("LOLLMS_CODE_SINGLE_AGENT", "")).strip().lower() in ("1", "true", "yes", "on"):
+            config.enable_multi_agent_mode = False
         return config
 
     def save(self):
@@ -1200,6 +1255,7 @@ def create_client(config: CodeAgentConfig) -> LollmsClient:
     host_tool_configs = {
         "system_shell": {
             "autonomy_level": config.shell_autonomy_level,
+            "shell": getattr(config, "shell_kind", "auto"),
             "confirm_handler": cli_confirm_handler
         },
         "execute_python": {
@@ -1214,6 +1270,7 @@ def create_client(config: CodeAgentConfig) -> LollmsClient:
             "tools_folders": tools_folders,
             "host_tool_configs": host_tool_configs,
             "enable_auto_model_selection": config.enable_auto_model_selection,
+            "enable_auto_personality_select": config.enable_auto_personality_select,
             "confirm_handler": cli_confirm_handler,
             "user_interaction_handler": cli_user_interaction_handler,
             "system_dir": str(lollms_system_dir),
@@ -1324,6 +1381,19 @@ def create_client(config: CodeAgentConfig) -> LollmsClient:
         except (AttributeError, OSError, RuntimeError) as e:
             ASCIIColors.warning(f"Failed to pre-mount models_tools library: {e}")
 
+    if client.tools and getattr(config, "enable_auto_personality_select", False):
+        try:
+            if hasattr(client.tools, 'mount_tool_library_if_absent'):
+                client.tools.mount_tool_library_if_absent('personality_tools')
+            else:
+                client.tools.mount_tool_library('personality_tools')
+            ASCIIColors.success(
+                "[CLI] ✅ Personality Selector (personality_tools) active: the agent "
+                "can list and switch to a more suitable personality."
+            )
+        except (AttributeError, OSError, RuntimeError) as e:
+            ASCIIColors.warning(f"Failed to pre-mount personality_tools library: {e}")
+
     return client
 
 
@@ -1425,8 +1495,24 @@ def build_environment_context(config: CodeAgentConfig) -> str:
     os_name = platform.system()
     python_version = platform.python_version()
     workspace_root = Path(config.workspace_path).resolve()
-    shell_cmd = "cmd.exe" if is_windows else "bash/sh"
+    # Name the ACTIVE shell (resolved from the operator's configured shell_kind)
+    # so the agent emits syntax for the shell that will really execute it.
+    _sk = str(getattr(config, "shell_kind", "auto") or "auto").strip().lower()
+    if _sk == "auto":
+        _sk = "cmd" if is_windows else "sh"
+    _shell_disp = {
+        "cmd": "cmd.exe", "powershell": "powershell.exe", "pwsh": "pwsh",
+        "bash": "bash", "sh": "/bin/sh",
+    }.get(_sk, _sk)
+    shell_cmd = _shell_disp
     path_sep = "\\" if is_windows else "/"
+    _shell_rule = {
+        "cmd": "cmd.exe syntax: use `dir`, `del`, `type`, `rmdir /s /q` — NOT ls/rm/cat.",
+        "powershell": "PowerShell syntax: use `Get-ChildItem`, `Get-Content`, `Remove-Item`, `Test-Path`, `$env:PATH` — NOT cmd built-ins or bash.",
+        "pwsh": "PowerShell 7 syntax: use `Get-ChildItem`, `Get-Content`, `Remove-Item`, `Test-Path`, `&&` chaining, `$env:PATH`.",
+        "bash": "bash syntax: use `ls`, `cat`, `rm -rf`, `test -f`, `a && b`, `$VAR`.",
+        "sh": "POSIX /bin/sh syntax: use `ls`, `cat`, `rm -rf`, `test -f`, `a && b`, `$VAR`.",
+    }.get(_sk, "")
 
     git_branch_info = ""
     git_dir = workspace_root / ".git"
@@ -1467,6 +1553,7 @@ def build_environment_context(config: CodeAgentConfig) -> str:
 === ENVIRONMENT CONTEXT ===
 - Current Date/Time: {_date_time_info}
 - OS: {os_name} | Python: {python_version} | Shell: `{shell_cmd}` | Separator: `{path_sep}`{git_branch_info}
+- Active shell syntax: {_shell_rule}
 - User: `{_user}` | Host: `{_host}` | Working Dir: `{workspace_root}`
 - Execution: Use `python script.py` to run scripts. All relative paths resolve from workspace root '.'.
 - Transient Scripts: Place temporary experiments in `.lollms_code{path_sep}scripts{path_sep}`.
@@ -1570,6 +1657,22 @@ def _ensure_active_profile_mounted(config: CodeAgentConfig, client: LollmsClient
         )
 
 
+def _bind_code_runtime(client: LollmsClient, config: CodeAgentConfig,
+                       personality: LollmsPersonality) -> None:
+    """Attach the live code-agent runtime (config + active personality) to the
+    client so LCP tools (e.g. ``personality_tools``) can reach it.
+
+    ``lollms_client_instance`` is the ONLY host-injected context the LCP
+    dispatcher provides — tools that need the session's config/personality
+    read this dict. The dict is mutated in place so swapping the personality
+    needs only ``runtime["personality"] = new_personality``.
+    """
+    try:
+        client._lollms_code_runtime = {"config": config, "personality": personality}
+    except Exception:
+        pass
+
+
 def create_coding_personality(config: CodeAgentConfig, client: LollmsClient) -> LollmsPersonality:
     """Creates a coding personality from the handbag structure, injecting client and capabilities."""
     ASCIIColors.rich_print("\n[bold cyan]🔧 Initializing Agent...[/bold cyan]")
@@ -1617,6 +1720,9 @@ def create_coding_personality(config: CodeAgentConfig, client: LollmsClient) -> 
     personality = LollmsPersonality.from_handbag(config.handbag_path, lollms_client=client)
     personality.lollms_client = client
     personality.workspace_path = Path(config.workspace_path)
+    # Expose the live runtime so the personality-selection tools can list and
+    # switch personalities mid-session.
+    _bind_code_runtime(client, config, personality)
 
     # ── 🛡️ ALWAYS ENFORCE SHELL, PYTHON EXECUTION, & PLANNING FOR THE PERSONALITY ──
     env_context = build_environment_context(config)
@@ -2015,6 +2121,14 @@ class StreamRenderer:
         self._md_buffer = ""
         self._md_lang = ""
 
+        # ── `<finding>` memory-tag panel state ──
+        # Tiered-memory notes arrive inside the prose as XML; they are machine
+        # syntax and must render as a panel, never as raw tags. The filter
+        # tolerates a tag split across streamed chunks.
+        from lollms_client.apps.finding_panel import FindingStreamFilter
+
+        self._finding_filter = FindingStreamFilter()
+
     def _render_processing_block(self, block_content: str):
         """Parses and renders a <processing> block as a rich panel."""
         import json as _json
@@ -2172,11 +2286,25 @@ class StreamRenderer:
                         if other_params:
                             content_parts.append(f"[dim]Arguments: {_clean_str(json.dumps(other_params, default=str))}[/dim]")
                     elif isinstance(params, dict) and params:
-                        rows = [[f"[cyan]{_clean_str(k)}[/cyan]", f"[yellow]{_clean_str(str(v))}[/yellow]"] for k, v in params.items()]
-                        table = ASCIIColors.table("Parameter", "Value", rows=rows, box="round")
-                        ASCIIColors.rich_print(table)
-                        sys.stdout.flush()
-                        return
+                        # Bounded preview: a parameter may be a WHOLE source file.
+                        # Printing it verbatim flooded the terminal with a giant
+                        # "Parameter | Value" table, so show a clipped preview
+                        # (key + first line + size) inside the tool-call panel.
+                        def _preview(v: Any, limit: int = 160) -> str:
+                            s = str(v)
+                            if len(s) <= limit:
+                                return s.replace("\n", " ⏎ ")
+                            head = s[:limit].replace("\n", " ⏎ ")
+                            return f"{head}… (+{len(s) - limit} chars)"
+
+                        for k, v in params.items():
+                            _shown = _preview(v)
+                            if _shown is None or _shown == "":
+                                _shown = "(empty)"
+                            content_parts.append(
+                                f"[cyan]{_clean_str(str(k))}[/cyan]: "
+                                f"[yellow]{_clean_str(_shown)}[/yellow]"
+                            )
                     else:
                         content_parts.append("[dim]No parameters[/dim]")
 
@@ -2546,6 +2674,81 @@ class StreamRenderer:
             self._md_lang = ""
             self._md_state = "text"
 
+    def _filter_tool_blocks(self, text: str) -> str:
+        """Chunk-safe suppression of raw ``<tool …>…</tool>`` XML in the stream.
+
+        Tool calls are rendered as their own panel; any residual XML that
+        reaches the prose path (odd opener shape, parser short-circuit, mixed
+        event mode) must never be printed — it can be an entire file payload.
+        """
+        if not text:
+            return text
+        flt = getattr(self, "_tool_block_filter", None)
+        if flt is None:
+            from lollms_client.lollms_agentic.harness import ReportStreamFilter
+            flt = ReportStreamFilter()
+            self._tool_block_filter = flt
+        # ReportStreamFilter swallows both <tool>…</tool> and <report>…</report>.
+        return flt.feed(text)
+
+    def _flush_tool_block_filter(self) -> None:
+        """Release any lookahead tail held by the tool-block filter.
+
+        ``ReportStreamFilter.feed`` keeps the last ``len("<report")-1``
+        characters of the stream in its buffer while it checks whether a
+        tag is starting. At end-of-round nothing else will arrive, so those
+        characters must be pushed through the normal prose path (they are
+        ordinary text — no opener matched, or the filter would have consumed
+        it).
+        """
+        flt = getattr(self, "_tool_block_filter", None)
+        if flt is None:
+            return
+        try:
+            tail = flt.flush()
+        except Exception:
+            tail = ""
+        if not tail:
+            return
+        # The tail is plain prose (a real <tool>/<report> block would have
+        # been consumed by the filter before we got here).
+        self._emit_prose_with_findings(tail)
+
+    def _emit_prose_with_findings(self, text: str) -> None:
+        """Route streamed prose through the `<finding>` filter first.
+
+        Closed ``<finding>`` blocks render as memory panels; the surrounding
+        prose falls through to the Markdown fenced-code detector unchanged.
+        """
+        from lollms_client.apps.finding_panel import emit_segments
+
+        segments = self._finding_filter.feed(text)
+        emit_segments(
+            segments,
+            emit_text=lambda t: self._emit_markdown_chunk(t),
+            emit_finding=self._render_finding,
+        )
+
+    def _flush_findings(self) -> None:
+        """Release any half-written finding tag as plain text at end-of-round."""
+        from lollms_client.apps.finding_panel import emit_segments
+
+        segments = self._finding_filter.flush()
+        emit_segments(
+            segments,
+            emit_text=lambda t: self._emit_markdown_chunk(t),
+            emit_finding=self._render_finding,
+        )
+
+    def _render_finding(self, finding) -> None:
+        """Print one parsed `<finding>` block as a panel."""
+        from lollms_client.apps.finding_panel import render_finding_panel
+
+        self._flush_markdown()
+        print("")
+        render_finding_panel(finding)
+        sys.stdout.flush()
+
     def _emit_markdown_chunk(self, text: str) -> None:
         """Emit a streamed Markdown chunk, detecting ``` fenced code blocks.
 
@@ -2634,7 +2837,14 @@ class StreamRenderer:
         dropped or left as raw backticks).
         """
         self._stop_live_artifact_panel()
+        # Flush the tool-block lookahead filter BEFORE the markdown/finding
+        # flushes: it holds back up to len("<report")-1 trailing characters
+        # while waiting to see whether a tag is starting. Without this flush
+        # the last few characters of EVERY round were silently dropped
+        # (e.g. "Let me create the icon module fi").
+        self._flush_tool_block_filter()
         self._flush_markdown()
+        self._flush_findings()
         self._first_token_printed = False
         if self._in_processing and self._processing_buffer:
             ASCIIColors.rich_print(self._processing_buffer, end="")
@@ -2653,14 +2863,32 @@ class StreamRenderer:
         if msg_type == MSG_TYPE.MSG_TYPE_ROUND_START:
             round_id = meta.get("round_id", 1) if meta else 1
             max_r = meta.get("max_rounds", self.config.max_reasoning_steps) if meta else self.config.max_reasoning_steps
-            # Finalise any Markdown fence state from the previous round before
-            # opening a new one, so nothing is silently swallowed.
+            # Finalise any Markdown fence state AND release the tool-block
+            # lookahead tail from the previous round, so nothing is silently
+            # swallowed at a round boundary.
+            self._flush_tool_block_filter()
             self._flush_markdown()
+            self._flush_findings()
             self._md_state = "text"
             self._md_partial = ""
             self._md_buffer = ""
             self._md_lang = ""
-            ASCIIColors.rich_print(f"\n[dim]── Round {round_id}/{max_r} ──[/dim]")
+            agent_name = meta.get("agent_name", "") if meta else ""
+            agent_role = meta.get("agent_role", "") if meta else ""
+            model_name = meta.get("model_name", "") if meta else ""
+            if agent_name or model_name:
+                _who_parts = []
+                if agent_role:
+                    _who_parts.append(agent_role)
+                if agent_name:
+                    _who_parts.append(agent_name)
+                _who = " · ".join(_who_parts)
+                _model = f" · model `{model_name}`" if model_name else ""
+                ASCIIColors.rich_print(
+                    f"\n[dim]── Round {round_id}/{max_r} · {_who}{_model} ──[/dim]"
+                )
+            else:
+                ASCIIColors.rich_print(f"\n[dim]── Round {round_id}/{max_r} ──[/dim]")
             sys.stdout.flush()
             self._rendered_artefact_ends.clear()
             self._rendered_artefact_starts.clear()
@@ -2750,14 +2978,22 @@ class StreamRenderer:
                 clean_chunk = re.sub(r'</?processing[^>]*>', '', chunk, flags=re.IGNORECASE)
                 clean_chunk = re.sub(r'<!--\s*status:[^>]*-->', '', clean_chunk, flags=re.IGNORECASE)
 
+                # Safety net: never print a raw <tool …>…</tool> block as prose.
+                # Tool calls are rendered as their own panel; the stream parser
+                # usually swallows them, but when it doesn't (odd opener shape,
+                # state machine short-circuit, mixed event mode…) the whole
+                # payload — a file's content — would leak into the transcript.
+                clean_chunk = self._filter_tool_blocks(clean_chunk)
+
                 if not clean_chunk:
                     return True
 
                 if not getattr(self, '_first_token_printed', False):
                     self._first_token_printed = True
-                # Defer to the fenced-code-block detector so ```lang…``` is
-                # rendered as a syntax-highlighted panel instead of raw text.
-                self._emit_markdown_chunk(clean_chunk)
+                # Tiered-memory `<finding>` tags become a panel; the remaining
+                # prose goes to the fenced-code-block detector so ```lang…```
+                # renders as a syntax-highlighted panel instead of raw text.
+                self._emit_prose_with_findings(clean_chunk)
         elif msg_type == MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK:
             ASCIIColors.rich_print(f"[dim]{chunk}[/dim]", end="")
             sys.stdout.flush()
@@ -2839,6 +3075,68 @@ def display_result(result: dict[str, Any], config: CodeAgentConfig, elapsed: flo
         ["Effort", 'Dynamic (auto)' if config.dynamic_effort else (config.reasoning_effort or 'default')]
     ]
 
+    # ── Multi-agent artefacts: attachments, worker reports, findings ─────────
+    _ma_attachments = result.get("attachments") or []
+    if _ma_attachments:
+        ASCIIColors.rule("[bold cyan]📎 Attachments (referenced by id)[/bold cyan]")
+        att_table = ASCIIColors.table(
+            "Id", "Label", "Size", "Path",
+            rows=[[a.get("id", "?"), a.get("label", ""),
+                   f"{a.get('size_bytes', 0):,} B", str(a.get("path", ""))[:70]]
+                  for a in _ma_attachments],
+            title="[bold cyan]📎 Attachments[/bold cyan]", box="round",
+        )
+        ASCIIColors.rich_print(att_table)
+
+    _ma_workers = result.get("workers") or []
+    if _ma_workers:
+        ASCIIColors.rule("[bold cyan]🧑‍🔧 Workers[/bold cyan]")
+        wk_table = ASCIIColors.table(
+            "Worker", "Role", "Model", "Rounds", "Status", "Report",
+            rows=[[w.get("name", "?"), w.get("role", ""), w.get("model", "") or "default",
+                   f"{w.get('rounds', 0)}/{w.get('budget', 0)}",
+                   "✅" if w.get("success") else "❌",
+                   str(w.get("report_digest", ""))[:60].replace("\n", " ")]
+                  for w in _ma_workers],
+            title="[bold cyan]🧑‍🔧 Workers[/bold cyan]", box="round",
+        )
+        ASCIIColors.rich_print(wk_table)
+
+    _ma_findings = result.get("findings_detail") or []
+    if _ma_findings:
+        ASCIIColors.rule("[bold cyan]🔎 Findings Index[/bold cyan]")
+        for f in _ma_findings:
+            ASCIIColors.rich_print(
+                f"[bold cyan]{f.get('id', '?')}[/bold cyan] "
+                f"[bold]{f.get('title', '')}[/bold]"
+                f"  [dim]({f.get('source', '')})[/dim]"
+            )
+            body = str(f.get("content", "")).strip()
+            if body:
+                preview = body if len(body) <= 1200 else body[:1200] + "\n… [truncated]"
+                ASCIIColors.rich_print(preview)
+
+    # Multi-agent turns auto-gate unsafe actions (the orchestrator validates
+    # instead of interrupting the human) — surface the audit trail.
+    audit = result.get("audit")
+    if isinstance(audit, dict) and audit.get("total"):
+        audit_rows = []
+        for e in audit.get("entries", [])[:40]:
+            verdict = "ALLOW" if e.get("decision") == "allow" else "REJECT"
+            audit_rows.append([verdict, str(e.get("actor", "")),
+                               str(e.get("target", ""))[:70], str(e.get("reason", ""))[:60]])
+        audit_table = ASCIIColors.table(
+            "Verdict", "Actor", "Action", "Reason",
+            rows=audit_rows,
+            title="[bold cyan]🛡 Security Audit (auto-gated actions)[/bold cyan]",
+            box="round",
+        )
+        ASCIIColors.rich_print(audit_table)
+        ASCIIColors.info(
+            f"  {audit.get('allowed', 0)} allowed, {audit.get('rejected', 0)} rejected "
+            f"by the orchestrator (no human prompt was issued)."
+        )
+
     ctx_health = result.get("context_health")
     if ctx_health and ctx_health.get("max_tokens", 0) > 0:
         used = ctx_health.get("used_tokens", 0)
@@ -2896,29 +3194,29 @@ def run_noninteractive(personality: LollmsPersonality, client: LollmsClient, tas
         return True
 
     try:
-        result = personality.chat(
-            prompt=task,
-            lollms_client=client,
-            streaming_callback=_silent_stream,
-            max_reasoning_steps=config.max_reasoning_steps,
-            temperature=config.temperature,
-            n_predict=config.max_tokens_per_turn,
-            context_compaction_threshold=config.context_compaction_threshold,
-            enable_artefacts=True,
-            use_internal_history=False,
-            enable_shell=config.enable_shell_execution,
-            enable_python_exec=True,
-            enable_workspace_tools=True,
-            event_mode=EventMode.FULL_CALLBACK_MODE,
-            enforce_end_tag=True,
-            shell_autonomy_level=config.shell_autonomy_level,
-            python_autonomy_level=config.shell_autonomy_level,
-            auto_approve_python=getattr(config, "auto_approve_python", False),
-            confirm_handler=cli_confirm_handler,
-            debug=config.debug,
-            debug_export=config.debug,
-            reasoning_effort=config.reasoning_effort,
-            dynamic_effort=config.dynamic_effort,
+        result = _run_cli_turn(
+            personality, client, config, task, _silent_stream,
+            {
+                "max_reasoning_steps": config.max_reasoning_steps,
+                "temperature": config.temperature,
+                "n_predict": config.max_tokens_per_turn,
+                "context_compaction_threshold": config.context_compaction_threshold,
+                "enable_artefacts": True,
+                "use_internal_history": False,
+                "enable_shell": config.enable_shell_execution,
+                "enable_python_exec": True,
+                "enable_workspace_tools": True,
+                "event_mode": EventMode.FULL_CALLBACK_MODE,
+                "enforce_end_tag": True,
+                "shell_autonomy_level": config.shell_autonomy_level,
+                "python_autonomy_level": config.shell_autonomy_level,
+                "auto_approve_python": getattr(config, "auto_approve_python", False),
+                "confirm_handler": cli_confirm_handler,
+                "debug": config.debug,
+                "debug_export": config.debug,
+                "reasoning_effort": config.reasoning_effort,
+                "dynamic_effort": config.dynamic_effort,
+            },
         )
     except KeyboardInterrupt:
         if hasattr(client, "cancel"):
@@ -3108,29 +3406,29 @@ def run_single_prompt(personality: LollmsPersonality, client: LollmsClient, prom
 
     cli_confirm_handler = make_cli_confirm_handler(config)
     try:
-        result = personality.chat(
-            prompt=prompt,
-            lollms_client=client,
-            streaming_callback=renderer,
-            max_reasoning_steps=config.max_reasoning_steps,
-            temperature=config.temperature,
-            n_predict=config.max_tokens_per_turn,
-            context_compaction_threshold=config.context_compaction_threshold,
-            enable_artefacts=True,
-            use_internal_history=False,
-            enable_shell=config.enable_shell_execution,
-            enable_python_exec=True,
-            enable_workspace_tools=True,
-            event_mode=EventMode.FULL_CALLBACK_MODE,
-            enforce_end_tag=True,
-            shell_autonomy_level=config.shell_autonomy_level,
-            python_autonomy_level=config.shell_autonomy_level,
-            auto_approve_python=getattr(config, "auto_approve_python", False),
-            confirm_handler=cli_confirm_handler,
-            debug=config.debug,
-            debug_export=config.debug,
-            reasoning_effort=config.reasoning_effort,
-            dynamic_effort=config.dynamic_effort,
+        result = _run_cli_turn(
+            personality, client, config, prompt, renderer,
+            {
+                "max_reasoning_steps": config.max_reasoning_steps,
+                "temperature": config.temperature,
+                "n_predict": config.max_tokens_per_turn,
+                "context_compaction_threshold": config.context_compaction_threshold,
+                "enable_artefacts": True,
+                "use_internal_history": False,
+                "enable_shell": config.enable_shell_execution,
+                "enable_python_exec": True,
+                "enable_workspace_tools": True,
+                "event_mode": EventMode.FULL_CALLBACK_MODE,
+                "enforce_end_tag": True,
+                "shell_autonomy_level": config.shell_autonomy_level,
+                "python_autonomy_level": config.shell_autonomy_level,
+                "auto_approve_python": getattr(config, "auto_approve_python", False),
+                "confirm_handler": cli_confirm_handler,
+                "debug": config.debug,
+                "debug_export": config.debug,
+                "reasoning_effort": config.reasoning_effort,
+                "dynamic_effort": config.dynamic_effort,
+            },
         )
     except KeyboardInterrupt:
         if hasattr(client, 'cancel'):
@@ -3472,7 +3770,11 @@ def _handle_forget_command(personality, user_input: str) -> None:
     ASCIIColors.success(f"  ✅ {deleted} memory(ies) forgotten.")
 
 
-def _advanced_prompt(history: PersistentHistory, commands: list[str]) -> str | None:
+def _advanced_prompt(
+    history: PersistentHistory,
+    commands: list[str],
+    badge: str = "",
+) -> str | None:
     """
     Cross-platform raw key-capture prompt with Ghost-Text Autocomplete and Multi-line support.
     - Submit: Press Enter to submit the prompt.
@@ -3484,7 +3786,7 @@ def _advanced_prompt(history: PersistentHistory, commands: list[str]) -> str | N
     """
     import sys
 
-    PROMPT_TEXT = "👤 You> "
+    PROMPT_TEXT = f"{badge}👤 You> " if badge else "👤 You> "
     PROMPT_LEN = len(PROMPT_TEXT)
     CONT_PROMPT_TEXT = "... "
     CONT_PROMPT_LEN = len(CONT_PROMPT_TEXT)
@@ -3864,29 +4166,29 @@ def run_noninteractive(
         return True
 
     try:
-        result = personality.chat(
-            prompt=task,
-            lollms_client=client,
-            streaming_callback=no_op_streaming_callback,
-            max_reasoning_steps=config.max_reasoning_steps,
-            temperature=config.temperature,
-            n_predict=config.max_tokens_per_turn,
-            context_compaction_threshold=config.context_compaction_threshold,
-            enable_artefacts=True,
-            use_internal_history=False,
-            enable_shell=config.enable_shell_execution,
-            enable_python_exec=True,
-            enable_workspace_tools=True,
-            event_mode=EventMode.FULL_CALLBACK_MODE,
-            enforce_end_tag=True,
-            shell_autonomy_level=config.shell_autonomy_level,
-            python_autonomy_level=config.shell_autonomy_level,
-            auto_approve_python=getattr(config, "auto_approve_python", False),
-            confirm_handler=cli_confirm_handler,
-            debug=config.debug,
-            debug_export=config.debug,
-            reasoning_effort=config.reasoning_effort,
-            dynamic_effort=config.dynamic_effort,
+        result = _run_cli_turn(
+            personality, client, config, task, no_op_streaming_callback,
+            {
+                "max_reasoning_steps": config.max_reasoning_steps,
+                "temperature": config.temperature,
+                "n_predict": config.max_tokens_per_turn,
+                "context_compaction_threshold": config.context_compaction_threshold,
+                "enable_artefacts": True,
+                "use_internal_history": False,
+                "enable_shell": config.enable_shell_execution,
+                "enable_python_exec": True,
+                "enable_workspace_tools": True,
+                "event_mode": EventMode.FULL_CALLBACK_MODE,
+                "enforce_end_tag": True,
+                "shell_autonomy_level": config.shell_autonomy_level,
+                "python_autonomy_level": config.shell_autonomy_level,
+                "auto_approve_python": getattr(config, "auto_approve_python", False),
+                "confirm_handler": cli_confirm_handler,
+                "debug": config.debug,
+                "debug_export": config.debug,
+                "reasoning_effort": config.reasoning_effort,
+                "dynamic_effort": config.dynamic_effort,
+            },
         )
     except KeyboardInterrupt:
         if hasattr(client, 'cancel'):
@@ -4194,8 +4496,20 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
         "/shell", "/forget", "/skills", "/tools", "/clear-history", "/clear-files",
         "/clear-scratchpad", "/models", "/switch_model", "/files", "/workspace", "/load", "/unload",
         "/lock", "/hide", "/unhide", "/subws", "/reference", "/zoo", "/handbag", "/persona",
-        "/effort"
+        "/effort",
+        "/paste", "/paste-clear",
     ]
+    # Stage pasted images INSIDE the agent's workspace (`.lollms_code/attachments`)
+    # so that the python sandbox / shell / VLM tools can read them without
+    # tripping the workspace scoped-access gate. The clipboard cache lives in
+    # the user's home (`~/.lollms/.lollms_shell_clipboard`), which the sandbox
+    # refuses by design.
+    _attach_stage = Path(config.workspace_path) / ".lollms_code" / "attachments"
+    try:
+        _attach_stage.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    attached_images = AttachedImages(stage_dir=_attach_stage)
     
     # Display a safe, truncated workspace path to the user
     ws_path_display = Path(config.workspace_path).resolve()
@@ -4274,12 +4588,16 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
 
     while True:
         try:
-            user_input = _advanced_prompt(history, slash_commands)
+            user_input = _advanced_prompt(
+                history, slash_commands, badge=attached_images.describe()
+            )
         except (EOFError, KeyboardInterrupt):
             ASCIIColors.cyan("\n👋 Goodbye!")
             return 0
 
         if not user_input:
+            continue
+        if try_handle_paste(user_input, attached_images):
             continue
         if user_input.lower() in ("/exit", "/quit"):
             ASCIIColors.cyan("👋 Goodbye!")
@@ -4345,6 +4663,7 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
             if ok:
                 ASCIIColors.success(f"  ✓ {msg}")
                 personality = new_pers
+                _bind_code_runtime(client, config, personality)
             else:
                 ASCIIColors.error(f"  ✗ {msg}")
             continue
@@ -4354,6 +4673,7 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
             new_pers = run_cli_zoo_navigator(config, client=client, personality=personality)
             if new_pers:
                 personality = new_pers
+                _bind_code_runtime(client, config, personality)
             continue
 
         if user_input.lower() == "/skills":
@@ -4863,6 +5183,14 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
                 # Reload prompt history for the newly active workspace
                 prompt_history_file = get_workspace_prompt_history_file(config.workspace_path)
                 history = PersistentHistory(prompt_history_file)
+                # Retarget image staging to the new workspace sandbox so the
+                # next /paste lands where the tools are actually allowed to read.
+                try:
+                    _new_stage = Path(config.workspace_path) / ".lollms_code" / "attachments"
+                    _new_stage.mkdir(parents=True, exist_ok=True)
+                    attached_images.set_stage_dir(_new_stage)
+                except OSError:
+                    pass
 
                 _index_workspace_with_progress(personality, client)
                 ws_path_display = Path(config.workspace_path).resolve()
@@ -4898,32 +5226,38 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
 
         start_time = time.time()
         cli_confirm_handler = make_cli_confirm_handler(config)
+        staged_images = attached_images.paths()
+        if staged_images:
+            ASCIIColors.info(f"  📎 Sending {len(staged_images)} staged image(s) with this prompt.")
         try:
-            result = personality.chat(
-                prompt=user_input,
-                lollms_client=client,
-                streaming_callback=renderer,
-                max_reasoning_steps=config.max_reasoning_steps,
-                temperature=config.temperature,
-                n_predict=config.max_tokens_per_turn,
-                enable_artefacts=True,
-                use_internal_history=True,
-                enable_shell=config.enable_shell_execution,
-                enable_python_exec=True,
-                enable_workspace_tools=True,
-                allow_computer_use=getattr(config, "allow_computer_use", False),
-                event_mode=EventMode.FULL_CALLBACK_MODE,
-                enforce_end_tag=True,
-                shell_autonomy_level=config.shell_autonomy_level,
-                python_autonomy_level=config.shell_autonomy_level,
-                auto_approve_python=getattr(config, "auto_approve_python", False),
-                confirm_handler=cli_confirm_handler,
-                debug=config.debug,
-                debug_export=config.debug,
-                reasoning_effort=config.reasoning_effort,
-                dynamic_effort=config.dynamic_effort,
+            _interactive_kwargs = {
+                "max_reasoning_steps": config.max_reasoning_steps,
+                "temperature": config.temperature,
+                "n_predict": config.max_tokens_per_turn,
+                "enable_artefacts": True,
+                "use_internal_history": True,
+                "enable_shell": config.enable_shell_execution,
+                "enable_python_exec": True,
+                "enable_workspace_tools": True,
+                "allow_computer_use": getattr(config, "allow_computer_use", False),
+                "event_mode": EventMode.FULL_CALLBACK_MODE,
+                "enforce_end_tag": True,
+                "shell_autonomy_level": config.shell_autonomy_level,
+                "python_autonomy_level": config.shell_autonomy_level,
+                "auto_approve_python": getattr(config, "auto_approve_python", False),
+                "confirm_handler": cli_confirm_handler,
+                "debug": config.debug,
+                "debug_export": config.debug,
+                "reasoning_effort": config.reasoning_effort,
+                "dynamic_effort": config.dynamic_effort,
+            }
+            if staged_images:
+                _interactive_kwargs["images"] = staged_images
+            result = _run_cli_turn(
+                personality, client, config, user_input, renderer, _interactive_kwargs,
             )
         except KeyboardInterrupt:
+            attached_images.clear()
             if hasattr(client, 'cancel'):
                 client.cancel()
             ASCIIColors.yellow("\n\n⚠️  Cancelled.")
@@ -4933,6 +5267,9 @@ def run_interactive(personality: LollmsPersonality, client: LollmsClient, config
                 trace_exception(e)
             ASCIIColors.red(f"\n💥 Error: {e}")
             continue
+
+        drop_warning_if_any(bool(staged_images), result if isinstance(result, dict) else {})
+        attached_images.clear()
 
         # Flush the renderer to ensure any unclosed tags are printed
         renderer.flush()
@@ -5009,6 +5346,7 @@ def _configure_shell_autonomy_menu(config: CodeAgentConfig, client=None):
         menu = Menu("🛡️ Shell & Code Execution Policies", mode=Menu.MODE_RETURN, exit_text="↩ Back")
         menu.set_intro("Configure execution privileges and human-in-the-loop security boundaries.")
         menu.add_choice(f"🔒 Autonomy Level: [{config.shell_autonomy_level.upper()}]", value="select_autonomy")
+        menu.add_choice(f"🐚 Shell Kind: [{config.shell_kind}]", value="select_shell")
         menu.add_choice(f"⚡ Global Python Auto-Approve: [{approve_label}]", value="toggle_auto_approve")
         menu.add_choice(f"💻 Shell Tool Execution: [{shell_exec_label}]", value="toggle_shell")
         menu.add_choice("↩ Back", value=_BACK_VALUE)
@@ -5022,6 +5360,11 @@ def _configure_shell_autonomy_menu(config: CodeAgentConfig, client=None):
             if chosen:
                 config.shell_autonomy_level = chosen
                 ASCIIColors.green(f"  ✓ Autonomy set to '{chosen.upper()}'.")
+        elif selection == "select_shell":
+            chosen = _safe_select("Select shell kind:", ["auto", "cmd", "powershell", "pwsh", "bash", "sh"])
+            if chosen:
+                config.shell_kind = chosen
+                ASCIIColors.green(f"  ✓ Shell kind set to '{chosen}'.")
         elif selection == "toggle_auto_approve":
             config.auto_approve_python = not config.auto_approve_python
             status = "enabled (runs will not prompt)" if config.auto_approve_python else "disabled (runs will prompt based on autonomy level)"
@@ -5039,6 +5382,7 @@ def _configure_shell_autonomy_menu(config: CodeAgentConfig, client=None):
                     if hasattr(lib, "init_tools_library"):
                         lib.init_tools_library({
                             "autonomy_level": config.shell_autonomy_level,
+                            "shell": getattr(config, "shell_kind", "auto"),
                             "auto_approve": config.auto_approve_python,
                         })
 
@@ -5111,6 +5455,601 @@ def _configure_reasoning_menu(config: CodeAgentConfig, personality=None):
             ASCIIColors.cyan(f"  ℹ️ Dynamic reasoning effort scaling {'enabled' if config.dynamic_effort else 'disabled'}.")
 
 
+def _run_cli_turn(
+    personality: LollmsPersonality,
+    client: LollmsClient,
+    config: CodeAgentConfig,
+    prompt: str,
+    streaming_callback,
+    base_kwargs: dict,
+):
+    """Run one CLI turn, routing through the Multi-Agent harness when enabled.
+
+    ``base_kwargs`` are the standard ``personality.chat(...)`` arguments, used
+    verbatim for the direct-answer path and as the worker/orchestrator chat
+    kwargs. When the mode is off (or anything fails) this is a pure passthrough
+    to ``personality.chat``.
+    """
+    if getattr(config, "enable_multi_agent_mode", False):
+        try:
+            from lollms_client.lollms_agentic.harness import build_harness
+            from lollms_client.lollms_agentic.model_ranking import build_ranking_config, load_config, save_config
+
+            ranking_path = (config.ma_ranking_config_path or None) \
+                if getattr(config, "ma_ranking_config_path", "") else None
+            ranking = load_config(ranking_path)
+            # Reconcile the saved ranking with the LIVE model profiles before
+            # the harness draws from it: the JSON is a snapshot and goes stale
+            # when a profile is added/removed/rebound (e.g. a model moved from a
+            # local llama_cpp binding to a remote lollms one). Keeps alias,
+            # binding and enabled state in sync with the real config.
+            if ranking.models and getattr(config, "llm_model_profiles", None):
+                try:
+                    from lollms_client.lollms_agentic.model_ranking import sync_config_with_profiles
+                    ranking, _synced = sync_config_with_profiles(
+                        ranking, config.llm_model_profiles
+                    )
+                    if _synced and ranking.is_active:
+                        save_config(ranking, ranking_path)
+                except Exception as _sync_err:
+                    if getattr(config, "debug", False):
+                        trace_exception(_sync_err)
+            if not ranking.models and getattr(config, "llm_model_profiles", None):
+                # First use: stage a ranking from the configured LLM profiles.
+                ranking = build_ranking_config(
+                    config.llm_model_profiles,
+                    binding_resolver=lambda alias: config.binding_name_for_alias(alias) if hasattr(config, "binding_name_for_alias") else "",
+                    limits={
+                        "max_orchestrator_rounds": config.ma_max_rounds,
+                        "max_worker_rounds": config.ma_worker_rounds,
+                        "max_agents_per_turn": config.ma_max_agents,
+                        "max_total_rounds": config.ma_max_total_rounds,
+                    },
+                )
+                if getattr(config, "ma_harness_model", ""):
+                    ranking.harness_model = config.ma_harness_model
+                if getattr(config, "ma_orchestrator_model", ""):
+                    ranking.orchestrator_model = config.ma_orchestrator_model
+                if ranking.is_active:
+                    save_config(ranking, ranking_path)
+                    ASCIIColors.info(
+                        f"[CLI] Multi-agent ranking staged automatically ({len(ranking.models)} model profile(s)). "
+                        "Run /config → Multi-Agent Collaboration to inspect it."
+                    )
+
+            # Build the harness. Both the direct-answer path and worker/orchestrator
+            # turns reuse the CLI chat kwargs. Strip the keys the harness passes
+            # itself (passing both would raise "multiple values for keyword arg").
+            # `images` are handed to the harness as *references* (A1, A2, …) so
+            # the orchestrator/workers never re-embed the bytes.
+            _base = dict(base_kwargs)
+            _staged_images = list(_base.get("images") or [])
+            _ma_kwargs = {k: v for k, v in _base.items()
+                          if k not in ("prompt", "lollms_client", "streaming_callback",
+                                       "enforce_end_tag", "max_nb_rounds",
+                                       "max_reasoning_steps", "max_steps", "images")}
+            object.__setattr__(config, "_ma_chat_kwargs", dict(_ma_kwargs))
+            object.__setattr__(config, "_ma_worker_chat_kwargs", dict(_ma_kwargs))
+            harness = build_harness(
+                personality, client, config,
+                callback=streaming_callback,
+                ranking_path=ranking_path,
+            )
+            if harness is not None and harness.ranking.is_active:
+                _lg_started = False
+                if getattr(config, "ma_log_to_file", False):
+                    try:
+                        from lollms_client.lollms_agentic.session_log import start_session_log
+                        _ws = getattr(config, "workspace_path", None) or None
+                        _lg = start_session_log(_ws)
+                        _lg.log("SESSION", f"USER PROMPT: {prompt}")
+                        _lg.log("SESSION", f"harness model={getattr(harness, 'harness_model', '')} "
+                                           f"ranking={harness.ranking.mode} "
+                                           f"models={[m.alias for m in harness.ranking.active_models()]}")
+                        _lg_started = True
+                        if _lg.path:
+                            ASCIIColors.cyan(f"  📝 Logging this multi-agent session to {_lg.path}")
+                    except Exception as _log_err:
+                        ASCIIColors.warning(f"  Could not start session log: {_log_err}")
+                try:
+                    return harness.run(prompt, images=_staged_images)
+                finally:
+                    if _lg_started:
+                        try:
+                            from lollms_client.lollms_agentic.session_log import stop_session_log
+                            stop_session_log()
+                        except Exception:
+                            pass
+            if harness is not None:
+                _r = harness.ranking
+                if not _r.models:
+                    _why = "no model ranking has been staged yet"
+                elif _r.mode != "active":
+                    _why = "the ranking is REVOKED"
+                else:
+                    _why = "every ranked model is EXCLUDED"
+                ASCIIColors.warning(
+                    f"[CLI] Multi-agent mode is enabled but {_why} — using the standard "
+                    "agent loop. Run /config → Multi-Agent Collaboration to stage / "
+                    "re-activate the ranking."
+                )
+        except Exception as _ma_err:
+            if getattr(config, "debug", False):
+                trace_exception(_ma_err)
+            ASCIIColors.warning(
+                f"[CLI] Multi-agent harness failed ({_ma_err}) — falling back to the standard agent loop."
+            )
+
+    return personality.chat(prompt=prompt, lollms_client=client,
+                            streaming_callback=streaming_callback, **base_kwargs)
+
+
+def _configure_multi_agent_menu(config: CodeAgentConfig, client=None):
+    """Sub-menu for the Multi-Agent Collaboration mode (ranking + harness)."""
+    from ascii_colors import Menu
+    from lollms_client.lollms_config_cli_env import _safe_input, _is_back_choice, _BACK_VALUE
+    from lollms_client.lollms_agentic.model_ranking import (
+        build_ranking_config, reprocess_config, save_config, load_config,
+        export_config, import_config, summarize_config, sync_config_with_profiles,
+    )
+
+    def _path():
+        raw = str(getattr(config, "ma_ranking_config_path", "") or "").strip()
+        return Path(raw).expanduser() if raw else None
+
+    def _llm_call():
+        if client is None:
+            return None
+        fn = getattr(client, "generate_from_messages", None)
+        if callable(fn):
+            def _call(prompt: str) -> str:
+                res = fn(messages=[{"role": "user", "content": prompt}], stream=False)
+                if isinstance(res, dict):
+                    return str(res.get("response") or res.get("text") or res.get("content") or "")
+                return str(res or "")
+            return _call
+        llm = getattr(client, "llm", None)
+        gen = getattr(llm, "generate_text", None) if llm is not None else None
+        if callable(gen):
+            return lambda prompt: str(gen(prompt) or "")
+        return None
+
+    while True:
+        cfg = load_config(_path())
+        # Reconcile with the live model profiles so a newly added/renamed/removed
+        # model is reflected without a manual reprocess (the saved ranking is a
+        # snapshot and otherwise stays stale).
+        try:
+            _live_profiles = getattr(config, "llm_model_profiles", None) or {}
+            cfg, _synced = sync_config_with_profiles(cfg, _live_profiles)
+            if _synced:
+                save_config(cfg, _path())
+                ASCIIColors.cyan("  🔄 Ranking refreshed to match your current model profiles.")
+        except Exception:
+            pass
+        mode_badge = "ENABLED" if getattr(config, "enable_multi_agent_mode", False) else "DISABLED"
+        state_badge = "ACTIVE" if cfg.is_active else ("REVOKED" if cfg.models else "EMPTY")
+        active_models = cfg.active_models() if cfg.models else []
+        top = active_models[0].alias if active_models else "-"
+
+        menu = Menu("🤝 Multi-Agent Collaboration", mode=Menu.MODE_RETURN, exit_text="↩ Back")
+        menu.set_intro(
+            f"Mode: [bold]{mode_badge}[/bold] | Ranking: [bold]{state_badge}[/bold] | "
+            f"Models: {len(active_models)}/{len(cfg.models)} active | Top: {top} | "
+            f"Harness: {cfg.harness_model or '-'}"
+        )
+        menu.add_choice(f"🔌 Multi-Agent Mode: [{mode_badge}]", value="toggle_mode")
+        menu.add_choice("🔍 Spawn / Reprocess Model Ranking", value="spawn")
+        menu.add_choice("⛔ Revoke / Re-activate Ranking", value="revoke")
+        menu.add_choice(
+            f"🎯 Active Models: [{len(active_models)}/{len(cfg.models)} enabled]",
+            value="active_models",
+        )
+        _pinned = sum(1 for m in cfg.models if getattr(m, "manual_rank", None))
+        menu.add_choice(
+            f"🎚️ Manually Rank Models: [{_pinned} pinned]",
+            value="manual_rank",
+        )
+        menu.add_choice(f"🧭 Harness Agent Model: [{cfg.harness_model or 'auto'}]", value="harness")
+        menu.add_choice(f"🎼 Orchestrator Model: [{cfg.orchestrator_model or 'auto'}]", value="orchestrator")
+        menu.add_choice(
+            f"📏 Budgets (orch={config.ma_max_rounds}, worker={config.ma_worker_rounds}, "
+            f"agents={config.ma_max_agents}, total={config.ma_max_total_rounds})",
+            value="budgets",
+        )
+        menu.add_choice(
+            f"🌐 Internet Enrichment: [{'ON' if getattr(config, 'ma_enable_internet_enrichment', False) else 'OFF'}]",
+            value="internet",
+        )
+        menu.add_choice(
+            f"📝 Log all to file: [{'ON' if getattr(config, 'ma_log_to_file', False) else 'OFF'}]",
+            value="log_file",
+        )
+        menu.add_choice(
+            f"🔍 Show sub-agent prompts: [{'ON' if getattr(config, 'ma_show_prompts', False) else 'OFF'}]",
+            value="show_prompts",
+        )
+        menu.add_choice("📊 Show Ranked Models", value="show")
+        menu.add_choice("📤 Export Ranking", value="export")
+        menu.add_choice("📥 Import Ranking", value="import")
+        menu.add_choice("↩ Back", value=_BACK_VALUE)
+
+        selection = menu.run()
+        if _is_back_choice(selection):
+            config.save()
+            break
+
+        if selection == "toggle_mode":
+            config.enable_multi_agent_mode = not getattr(config, "enable_multi_agent_mode", False)
+            ASCIIColors.cyan(
+                f"  ℹ️ Multi-Agent Collaboration mode "
+                f"{'enabled' if config.enable_multi_agent_mode else 'disabled'}."
+            )
+        elif selection == "log_file":
+            config.ma_log_to_file = not getattr(config, "ma_log_to_file", False)
+            if config.ma_log_to_file:
+                ASCIIColors.cyan(
+                    "  ℹ️ File logging enabled — multi-agent logs are written to "
+                    "<workspace>/.lollms/logs/."
+                )
+            else:
+                ASCIIColors.cyan("  ℹ️ File logging disabled.")
+        elif selection == "show_prompts":
+            config.ma_show_prompts = not getattr(config, "ma_show_prompts", False)
+            ASCIIColors.cyan(
+                f"  ℹ️ Sub-agent prompt display "
+                f"{'enabled' if config.ma_show_prompts else 'disabled'}."
+            )
+        elif selection in ("spawn", "revoke"):
+            if selection == "revoke":
+                if not cfg.models:
+                    ASCIIColors.warning("  No ranking to revoke — spawn one first.")
+                else:
+                    if cfg.is_active:
+                        cfg.revoke()
+                    else:
+                        cfg.activate()
+                    save_config(cfg, _path())
+                    ASCIIColors.green(
+                        "  ✓ Ranking revoked (kept but ignored)." if not cfg.is_active
+                        else "  ✓ Ranking re-activated."
+                    )
+            else:
+                profiles = getattr(config, "llm_model_profiles", None) or {}
+                if not profiles:
+                    ASCIIColors.warning("  No LLM model profiles configured — add some in the Models wizard first.")
+                else:
+                    use_internet = bool(getattr(config, "ma_enable_internet_enrichment", False))
+                    llm_call = _llm_call() if use_internet else None
+                    if use_internet and llm_call is None:
+                        ASCIIColors.warning("  No reachable LLM client for internet enrichment — using profile heuristics.")
+                    elif use_internet:
+                        _model_hint = ""
+                        try:
+                            _model_hint = (
+                                getattr(getattr(client, "llm", None), "model_name", "") or ""
+                            )
+                        except Exception:
+                            _model_hint = ""
+                        ASCIIColors.cyan(
+                            f"  🌐 Internet enrichment enabled — probing capabilities of "
+                            f"{len(profiles)} profile(s) via a one-shot LLM call"
+                            + (f" (model: {_model_hint})" if _model_hint else "")
+                            + "…"
+                        )
+                    cfg = reprocess_config(
+                        cfg, model_profiles=profiles,
+                        llm_call=llm_call, enable_internet=use_internet and llm_call is not None,
+                    ) if cfg.models else build_ranking_config(
+                        profiles, llm_call=llm_call,
+                        enable_internet=use_internet and llm_call is not None,
+                        limits={
+                            "max_orchestrator_rounds": config.ma_max_rounds,
+                            "max_worker_rounds": config.ma_worker_rounds,
+                            "max_agents_per_turn": config.ma_max_agents,
+                            "max_total_rounds": config.ma_max_total_rounds,
+                        },
+                    )
+                    if getattr(config, "ma_harness_model", ""):
+                        cfg.harness_model = config.ma_harness_model
+                    if getattr(config, "ma_orchestrator_model", ""):
+                        cfg.orchestrator_model = config.ma_orchestrator_model
+                    save_config(cfg, _path())
+                    ASCIIColors.green(f"  ✓ Ranking staged: {summarize_config(cfg)}")
+        elif selection == "active_models":
+            ranked = cfg.ranked()
+            if not ranked:
+                ASCIIColors.warning("  No ranked models yet — spawn a ranking first.")
+                continue
+            # Surface profiles that exist in the config but not in the ranking —
+            # they can't be selected until the ranking is (re)spawned.
+            try:
+                known_profiles = set((getattr(config, "llm_model_profiles", None) or {}).keys())
+                ranked_aliases = {m.alias for m in ranked}
+                missing = sorted(known_profiles - ranked_aliases)
+                if missing:
+                    ASCIIColors.warning(
+                        f"  ⚠️ {len(missing)} configured model profile(s) are not in the "
+                        f"ranking yet: {', '.join(missing)}. "
+                        "Run '🔍 Spawn / Reprocess Model Ranking' to include them."
+                    )
+            except Exception:
+                pass
+            pick = Menu("🎯 Select active models (space toggles, enter confirms)",
+                        mode=Menu.MODE_CHECKBOX, enable_filtering=True,
+                        exit_text="↩ Back")
+            pick.set_intro(
+                f"{len(active_models)}/{len(ranked)} model(s) currently active — "
+                "only checked models may be drawn by the harness."
+            )
+            for m in ranked:
+                flags = []
+                if m.is_vlm:
+                    flags.append("vlm")
+                if m.supports_tools:
+                    flags.append("tools")
+                flags.append(f"ctx={m.ctx_size}")
+                pick.add_checkbox(
+                    f"#{m.rank} {m.alias}  [{m.binding_name or '?'}]  pert={m.pertinence:.2f}  "
+                    f"({', '.join(flags)})",
+                    value=m.alias,
+                    checked=bool(m.enabled),
+                )
+            chosen = pick.run()
+            if _is_back_choice(chosen) or chosen is None:
+                continue
+            chosen_set = {str(a) for a in (chosen if isinstance(chosen, (list, tuple, set)) else [chosen])}
+            for m in cfg.models:
+                cfg.edit_model(m.alias, enabled=m.alias in chosen_set)
+            save_config(cfg, _path())
+            if not cfg.active_models():
+                ASCIIColors.warning(
+                    "  ⚠️ No model is active — the harness will fall back to the default model."
+                )
+            else:
+                ASCIIColors.green(
+                    f"  ✓ Active models set — {len(cfg.active_models())}/{len(cfg.models)} enabled."
+                )
+        elif selection in ("harness", "orchestrator"):
+            # Only ENABLED models are selectable — an excluded model must never
+            # be pinned as harness / orchestrator.
+            ranked = cfg.active_models()
+            if not ranked:
+                ASCIIColors.warning(
+                    "  No active models — enable some via 'Active Models' or spawn a ranking first."
+                )
+                continue
+            field = "ma_harness_model" if selection == "harness" else "ma_orchestrator_model"
+            cur = getattr(config, field, "") or (cfg.harness_model if selection == "harness" else cfg.orchestrator_model)
+
+            # Selectable list instead of a free-text alias prompt (easy to typo).
+            pick = Menu(f"🧭 Select the {selection} model",
+                        mode=Menu.MODE_RETURN, exit_text="↩ Back")
+            pick.set_intro(f"{len(ranked)} active model(s) — current: {cur or 'auto (top-ranked planner)'}")
+            pick.add_choice("✨ auto (top-ranked planner)", value="__AUTO__")
+            for m in ranked:
+                flags = []
+                if m.is_vlm:
+                    flags.append("vlm")
+                if m.supports_tools:
+                    flags.append("tools")
+                flags.append(f"ctx={m.ctx_size}")
+                if m.is_local:
+                    flags.append("local")
+                marker = "  ◀ current" if m.alias == cur else ""
+                pick.add_choice(
+                    f"#{m.rank} {m.alias}  [{m.binding_name or '?'}]  "
+                    f"pert={m.pertinence:.2f}  ({', '.join(flags)}){marker}",
+                    value=m.alias,
+                )
+            pick.add_choice("↩ Cancel", value=_BACK_VALUE)
+
+            chosen = pick.run()
+            if _is_back_choice(chosen):
+                continue
+            raw = "" if chosen == "__AUTO__" else str(chosen)
+            setattr(config, field, raw)
+            if selection == "harness":
+                cfg.harness_model = raw
+            else:
+                cfg.orchestrator_model = raw
+            save_config(cfg, _path())
+            ASCIIColors.green(f"  ✓ {selection.title()} model set to '{raw or 'auto (top-ranked planner)'}'.")
+        elif selection == "budgets":
+            try:
+                raw = _safe_input("Orchestrator rounds", str(config.ma_max_rounds))
+                config.ma_max_rounds = max(1, min(60, int(raw)))
+                raw = _safe_input("Default worker rounds", str(config.ma_worker_rounds))
+                config.ma_worker_rounds = max(1, min(30, int(raw)))
+                raw = _safe_input("Max agents per turn", str(config.ma_max_agents))
+                config.ma_max_agents = max(1, min(24, int(raw)))
+                raw = _safe_input("Global round budget", str(config.ma_max_total_rounds))
+                config.ma_max_total_rounds = max(5, min(400, int(raw)))
+                ASCIIColors.green("  ✓ Budgets updated.")
+            except ValueError:
+                ASCIIColors.warning("  Invalid integer — budgets unchanged.")
+        elif selection == "internet":
+            config.ma_enable_internet_enrichment = not getattr(config, "ma_enable_internet_enrichment", False)
+            ASCIIColors.cyan(
+                f"  ℹ️ Internet enrichment {'enabled' if config.ma_enable_internet_enrichment else 'disabled'}."
+            )
+        elif selection == "manual_rank":
+            ranked = cfg.ranked()
+            if not ranked:
+                ASCIIColors.warning("  No ranked models yet — spawn a ranking first.")
+                continue
+            _mr_menu = Menu("🎚️ Manually rank models", mode=Menu.MODE_RETURN, exit_text="↩ Back")
+            _mr_menu.set_intro(
+                "Pick a model, then move it up/down or pin it to a position. "
+                "A pinned model always precedes the auto-ranked ones."
+            )
+            for m in ranked:
+                _pin = "📌 " if getattr(m, "manual_rank", None) else ""
+                _mr_menu.add_choice(
+                    f"{_pin}#{m.rank} {m.alias}  (pert={m.pertinence:.2f})",
+                    value=m.alias,
+                )
+            _mr_menu.add_choice("🧹 Clear all manual pins", value="__CLEAR_ALL__")
+            _mr_menu.add_choice("↩ Back", value=_BACK_VALUE)
+            _picked = _mr_menu.run()
+            if _is_back_choice(_picked) or _picked is None:
+                continue
+            if _picked == "__CLEAR_ALL__":
+                cfg.clear_manual_ranks()
+                save_config(cfg, _path())
+                ASCIIColors.green("  ✓ Cleared all manual rank pins.")
+                continue
+            _alias = str(_picked)
+            _act = Menu(f"🎚️ Rank '{_alias}'", mode=Menu.MODE_RETURN, exit_text="↩ Back")
+            _act.add_choice("⬆️ Move up one", value="up")
+            _act.add_choice("⬇️ Move down one", value="down")
+            _act.add_choice("📌 Pin to top (rank 1)", value="top")
+            _act.add_choice("🔢 Pin to a specific position…", value="pos")
+            _act.add_choice("🚫 Clear pin (auto rank)", value="clear")
+            _act.add_choice("🎯 Edit purposes (intelligence / speed / cost / coding / text / security / scouting)", value="purposes")
+            _act.add_choice("↩ Back", value=_BACK_VALUE)
+            _choice = _act.run()
+            if _is_back_choice(_choice) or _choice is None:
+                continue
+            if _choice == "purposes":
+                from lollms_client.lollms_agentic.model_ranking import (
+                    PURPOSE_KEYS, PURPOSE_LABELS,
+                )
+                from lollms_client.lollms_config_cli_env import _safe_input
+                _cap = cfg.by_alias().get(_alias)
+                while True:
+                    _pm = Menu(f"🎯 Purposes of '{_alias}'", mode=Menu.MODE_RETURN, exit_text="↩ Back")
+                    _pm.set_intro(
+                        "Each axis is 0-100% (default 50%). An explicitly set value "
+                        "is LOCKED (manual); leave a field empty to return it to auto."
+                    )
+                    for _pk in PURPOSE_KEYS:
+                        _val = _cap.purpose(_pk) if _cap else 0.5
+                        _lock = "🔒" if (_cap and _cap.is_purpose_locked(_pk)) else "  "
+                        _pm.add_choice(
+                            f"{_lock} {PURPOSE_LABELS.get(_pk, _pk)}: {_val*100:.0f}%",
+                            value=_pk,
+                        )
+                    _pm.add_choice("↩ Back", value=_BACK_VALUE)
+                    _pk_sel = _pm.run()
+                    if _is_back_choice(_pk_sel) or _pk_sel is None:
+                        break
+                    _cur = f"{( _cap.purpose(_pk_sel)*100 if _cap else 50):.0f}"
+                    _raw = _safe_input(
+                        f"Enter {PURPOSE_LABELS.get(_pk_sel, _pk_sel)} % (0-100, empty = auto)",
+                        _cur,
+                    )
+                    if _raw is None:
+                        continue
+                    if str(_raw).strip() == "":
+                        cfg.set_purpose(_alias, _pk_sel, None)
+                    else:
+                        try:
+                            _pct = float(str(_raw).strip().rstrip("%"))
+                            cfg.set_purpose(_alias, _pk_sel, max(0.0, min(100.0, _pct)) / 100.0)
+                        except ValueError:
+                            ASCIIColors.warning("  Not a valid number.")
+                            continue
+                    save_config(cfg, _path())
+                continue
+            if _choice == "up":
+                cfg.move_manual(_alias, -1)
+            elif _choice == "down":
+                cfg.move_manual(_alias, +1)
+            elif _choice == "top":
+                cfg.set_manual_rank(_alias, 1)
+            elif _choice == "clear":
+                cfg.set_manual_rank(_alias, None)
+            elif _choice == "pos":
+                from lollms_client.lollms_config_cli_env import _safe_input
+                _raw = _safe_input("Position (1 = top)", "1")
+                try:
+                    _pos = int(str(_raw).strip())
+                    if _pos >= 1:
+                        cfg.set_manual_rank(_alias, _pos)
+                    else:
+                        ASCIIColors.warning("  Position must be >= 1.")
+                        continue
+                except (TypeError, ValueError):
+                    ASCIIColors.warning("  Not a valid number.")
+                    continue
+            save_config(cfg, _path())
+            ASCIIColors.green(
+                f"  ✓ Manual ranking updated — order now: "
+                + ", ".join(f"{m.alias}" for m in cfg.ranked()[:8])
+            )
+        elif selection == "show":
+            if not cfg.models:
+                ASCIIColors.warning("  No ranked models — spawn a ranking first.")
+            else:
+                ASCIIColors.info(f"  {summarize_config(cfg)}")
+                for m in cfg.ranked():
+                    flags = []
+                    if m.is_vlm:
+                        flags.append("vlm")
+                    if m.supports_video:
+                        flags.append("video")
+                    if m.supports_tools:
+                        flags.append("tools")
+                    flags.append(f"ctx={m.ctx_size}")
+                    flags.append(f"reason={m.reasoning_class}")
+                    flags.append(f"cost=${m.cost_per_1m:g}/1M")
+                    flags.append(
+                        f"intel={getattr(m, 'intelligence', 0):.2f} "
+                        f"speed={getattr(m, 'speed', 0):.2f} "
+                        f"cost={getattr(m, 'cost_score', 0):.2f}"
+                    )
+                    status = "active" if m.enabled else "EXCLUDED"
+                    _pin_mark = (
+                        f"📌manual#{m.manual_rank} "
+                        if getattr(m, "manual_rank", None) else ""
+                    )
+                    line = (
+                        f"  #{m.rank:2d} {_pin_mark}{m.alias:16s} [{status}] "
+                        f"pertinence={m.pertinence:.2f} [{', '.join(flags)}]"
+                    )
+                    _purp_line = ""
+                    try:
+                        from lollms_client.lollms_agentic.model_ranking import (
+                            PURPOSE_KEYS, PURPOSE_LABELS,
+                        )
+                        _parts = []
+                        for _k in PURPOSE_KEYS:
+                            _lock = "🔒" if m.is_purpose_locked(_k) else ""
+                            _parts.append(f"{_lock}{_k}={m.purpose(_k)*100:.0f}%")
+                        _purp_line = f"       🎯 {', '.join(_parts)}"
+                    except Exception:
+                        _purp_line = ""
+                    if m.enabled:
+                        ASCIIColors.cyan(line)
+                        if _purp_line:
+                            ASCIIColors.gray(_purp_line)
+                    else:
+                        ASCIIColors.gray(line)
+        elif selection == "export":
+            try:
+                out_path = Path.home() / "multi_agent_ranking_export.json"
+                export_config(cfg, out_path)
+                ASCIIColors.green(f"  ✓ Exported to {out_path}")
+            except Exception as ex:
+                ASCIIColors.warning(f"  Export failed: {ex}")
+        elif selection == "import":
+            try:
+                in_path = Path.home() / "multi_agent_ranking_export.json"
+                if not in_path.is_file():
+                    ASCIIColors.warning(f"  No export found at {in_path}.")
+                    continue
+                cfg = import_config(in_path)
+                save_config(cfg, _path())
+                if cfg.harness_model:
+                    config.ma_harness_model = cfg.harness_model
+                if cfg.orchestrator_model:
+                    config.ma_orchestrator_model = cfg.orchestrator_model
+                ASCIIColors.green("  ✓ Ranking imported.")
+            except Exception as ex:
+                ASCIIColors.warning(f"  Import failed: {ex}")
+
+
 def _configure_subagents_menu(config: CodeAgentConfig):
     """Sub-menu for configuring sub-agent delegation and depth."""
     from ascii_colors import Menu
@@ -5119,6 +6058,7 @@ def _configure_subagents_menu(config: CodeAgentConfig):
     while True:
         sa_status = "ENABLED" if config.enable_sub_agents else "DISABLED"
         ms_status = "ENABLED" if config.enable_model_switching else "DISABLED"
+        ps_status = "ENABLED" if getattr(config, "enable_auto_personality_select", False) else "DISABLED"
 
         menu = Menu("🤖 Sub-Agent Delegation", mode=Menu.MODE_RETURN, exit_text="↩ Back")
         menu.set_intro("Configure specialist worker delegation limits.")
@@ -5126,6 +6066,10 @@ def _configure_subagents_menu(config: CodeAgentConfig):
         menu.add_choice(f"🌳 Max Recursion Depth: [{config.max_sub_agent_depth}]", value="depth")
         menu.add_choice(f"🔢 Max Sub-Agents / Turn: [{config.max_sub_agents_per_turn}]", value="max_per_turn")
         menu.add_choice(f"🔄 Mid-Task Model Switching: [{ms_status}]", value="toggle_ms")
+        menu.add_choice(
+            f"🎭 Auto Personality Select: [{ps_status}]",
+            value="toggle_ps"
+        )
         menu.add_choice("↩ Back", value=_BACK_VALUE)
 
         selection = menu.run()
@@ -5152,6 +6096,13 @@ def _configure_subagents_menu(config: CodeAgentConfig):
         elif selection == "toggle_ms":
             config.enable_model_switching = not config.enable_model_switching
             ASCIIColors.cyan(f"  ℹ️ Mid-task model switching {'enabled' if config.enable_model_switching else 'disabled'}.")
+        elif selection == "toggle_ps":
+            config.enable_auto_personality_select = not getattr(
+                config, "enable_auto_personality_select", False
+            )
+            ASCIIColors.cyan(
+                f"  ℹ️ Auto personality select {'enabled — the agent gets the personality ' + 'selector tools' if config.enable_auto_personality_select else 'disabled'}."
+            )
 
 
 def _configure_skills_memory_menu(config: CodeAgentConfig):
@@ -5271,6 +6222,8 @@ def run_lollms_code_config_menu(
         menu.add_choice(f"🛡️ Shell & Python Execution (Autonomy: {autonomy_badge})", value="shell_menu")
         menu.add_choice(f"🎛️ Reasoning & Token Budgets (Temp: {config.temperature}, Steps: {config.max_reasoning_steps})", value="reasoning_menu")
         menu.add_choice("🤖 Sub-Agents & Delegation", value="subagents_menu")
+        _ma_badge = "ON" if getattr(config, "enable_multi_agent_mode", False) else "OFF"
+        menu.add_choice(f"🤝 Multi-Agent Collaboration (Mode: {_ma_badge})", value="multi_agent_menu")
         menu.add_choice(f"🎓 Skills & Memory (Skills: {config.skills_mode})", value="skills_menu")
         menu.add_choice("🦁 Zoos Hub (Tools, Skills, Personas)", value="zoo_menu")
         menu.add_choice("📂 Workspace & System Paths", value="paths_menu")
@@ -5313,6 +6266,8 @@ def run_lollms_code_config_menu(
             _configure_reasoning_menu(config, personality=personality)
         elif selection == "subagents_menu":
             _configure_subagents_menu(config)
+        elif selection == "multi_agent_menu":
+            _configure_multi_agent_menu(config, client=client)
         elif selection == "skills_menu":
             _configure_skills_memory_menu(config)
         elif selection == "zoo_menu":
@@ -5320,6 +6275,7 @@ def run_lollms_code_config_menu(
             new_pers = run_cli_zoo_navigator(config, client=client, personality=personality)
             if new_pers and personality:
                 personality = new_pers
+                _bind_code_runtime(client, config, personality)
         elif selection == "paths_menu":
             _configure_paths_menu(config)
         elif selection == "save":
@@ -5437,8 +6393,22 @@ Examples:
     parser.add_argument("--no-shell-execution", action="store_true", help="Disable autonomous shell command execution.")
     parser.add_argument("--allow-computer-use", "--enable-computer-use", dest="allow_computer_use", action="store_true", help="Allow desktop automation and computer use tools if model supports vision.")
     parser.add_argument("--shell-autonomy", type=str, default="safe", choices=["strict", "safe", "full_access"], help="Autonomy level for shell and Python execution (strict, safe, full_access).")
+    parser.add_argument("--shell", dest="shell_kind", type=str, default=None, choices=["auto", "cmd", "powershell", "pwsh", "bash", "sh"], help="Shell interpreter the shell tool uses (auto = cmd on Windows, sh elsewhere).")
     parser.add_argument("--auto-approve-python", action="store_true", help="Auto-approve Python execution in safe mode without confirmation prompts.")
     parser.add_argument("--no-sub-agents", action="store_true", help="Disable sub-agent delegation.")
+    # Multi-Agent Collaboration is OFF by default (single-agent). These two
+    # switches make the choice explicit: `--multi-agent` opts in for the
+    # session, `--single-agent` forces the default even when a persisted
+    # config left the mode enabled.
+    ma_group = parser.add_mutually_exclusive_group()
+    ma_group.add_argument(
+        "--multi-agent", dest="multi_agent", action="store_true", default=None,
+        help="Opt into Multi-Agent Collaboration for this session (default: single agent).",
+    )
+    ma_group.add_argument(
+        "--single-agent", dest="multi_agent", action="store_false",
+        help="Force single-agent mode (the default), ignoring any persisted flag.",
+    )
     parser.add_argument("--no-memory", action="store_true", help="Disable persistent memory.")
     parser.add_argument("--list-skills", action="store_true", help="List all learned skills and exit.")
     parser.add_argument("--clear-history", action="store_true", help="Clear conversation history and exit.")

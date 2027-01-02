@@ -414,6 +414,9 @@ if effort_match:
     attrs_part = effort_match.group(1)
     lvl_match = re.search(r'(?:level|value)=["\']([^"\']+)["\']', attrs_part, re.IGNORECASE)
     self.next_reasoning_effort = lvl_match.group(1).lower().strip() if lvl_match else "medium"
+# The captured value may be a token ("high") or a unified 0-100 score ("70");
+# the binding's coerce_effort_value()/translate_reasoning_effort() band either
+# form onto the model's supported_reasoning_efforts on the next round.
 ```
 
 The tag is immediately removed from the pending buffer so it never enters the visible message content or database history.
@@ -422,6 +425,7 @@ The tag is immediately removed from the pending buffer so it never enters the vi
 
 The active LLM binding projects the requested level using `LollmsLLMBinding.translate_reasoning_effort()`:
 - Translates topological effort scores ($0.0 \to 1.0$) to the model's declared `supported_reasoning_efforts`.
+- Also accepts the **unified 0–100 integer scale** (0 = off, 100 = maximum), banded to `none/minimal/low/medium/high/max` via `LollmsLLMBinding.effort_score_to_string()` before the same topological projection. `effort_string_to_score()` and `coerce_effort_value()` are the companion helpers in `lollms_llm_binding.py`; `normalize_reasoning_effort()` and `translate_reasoning_effort()` treat an int, a numeric string (`"70"`), and a token (`"high"`) equivalently.
 - For backends where thinking must be completely silenced (`effort="none"`), bindings inject:
   ```python
   extra_body = {

@@ -18,6 +18,18 @@
 
 Whether you're connecting to a remote LoLLMs server, an Ollama instance, the OpenAI API, or running models locally using GGUF (via `llama-cpp-python` or a managed `llama.cpp` server), Hugging Face Transformers, or vLLM, `lollms-client` offers a consistent and developer-friendly experience.
 
+> ### What is an "agent"?
+>
+> In LoLLMs, an **agent is a personality attached to a specific model**.
+> `LollmsPersonality` (with its handbag: `SOUL.md`, skills, toolsets, memory,
+> security profile) is the behaviour layer; the client's LLM binding + model
+> profile is the reasoning engine. The same personality on a different model is
+> a different agent. See [docs/PERSONALITIES_AND_HANDBAGS.md](docs/PERSONALITIES_AND_HANDBAGS.md).
+>
+> **Multi-agent harness, model ranking & auto personality select:** see
+> [docs/MULTI_AGENT_HARNESS_AND_PERSONALITY_SELECT.md](docs/MULTI_AGENT_HARNESS_AND_PERSONALITY_SELECT.md)
+
+
 > ### âš¡ TL;DR â€” Zero-Config Client in One Line
 >
 > Configure your machine **once** with the built-in wizard (`python -m lollms_client.lollms_config_cli_env`), then any app on that machine gets a **fully-armed client â€” text, images, audio, everything** â€” with a single line:

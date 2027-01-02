@@ -40,38 +40,69 @@ def _vlm_result_to_text(res: Any) -> Tuple[bool, str]:
     return True, str(res).strip()
 
 
+def _model_name_suggests_vision(name: str) -> bool:
+    """True when a model name looks like a vision model (…-vl / vision / pixtral)."""
+    n = (name or "").lower()
+    return any(tok in n for tok in ("-vl", "_vl", "vision", "pixtral", "llava", "minicpm-v", "-v-", "gemma3"))
+
+
 def _select_vlm(client: Any) -> Optional[Any]:
     """Resolves the best vision-capable binding for a VLM query.
 
     Precedence:
-      1. The active LLM binding when it (or its profile) declares vision.
+      1. The **active** ``client.llm`` *when the live model is actually vision
+         capable* — checked on the live model (``vision_enabled`` + name
+         heuristic), NOT via the binding-level ``has_vision_capability()``.
+         A binding can advertise vision while the loaded profile points at a
+         text-only model (e.g. Qwen3-35B-A3B on the ``lollms`` binding) — in
+         that case the backend rejects the image with a 400.
       2. A vision-capable SmartRouter child binding.
-      3. The active binding when the *profile* declares vision even though a
-         runtime probe may have reset the binding attribute.
-      4. Any other mounted/declared vision binding via ``find_available_vlm``.
+      3. Any mounted/declared vision binding via ``find_available_vlm``.
+      4. The binding-level probe as a last resort (legacy/mocks).
     """
     active_llm = getattr(client, "llm", None)
-    if active_llm and getattr(active_llm, "vision_enabled", False):
+
+    def _live_vision(obj: Any) -> bool:
+        if obj is None:
+            return False
+        if getattr(obj, "vision_enabled", False):
+            return True
+        model_name = getattr(obj, "model_name", "") or getattr(obj, "model", "")
+        return _model_name_suggests_vision(str(model_name))
+
+    if _live_vision(active_llm):
         return active_llm
-    if active_llm and hasattr(active_llm, "child_bindings") and isinstance(active_llm.child_bindings, dict):
+    if active_llm is not None and isinstance(getattr(active_llm, "child_bindings", None), dict):
         for child in active_llm.child_bindings.values():
-            if getattr(child, "vision_enabled", False):
+            if _live_vision(child):
                 return child
+    if hasattr(client, "find_available_vlm") and not hasattr(client, "_mock_return_value"):
+        try:
+            vlm = client.find_available_vlm()
+            if vlm:
+                return vlm
+        except Exception:
+            pass
+    # Last resort: the binding-level probe. Do NOT trust it when the live model
+    # explicitly declares itself non-vision (that is exactly the "binding
+    # advertises vision, loaded profile is text-only → 400" case).
+    explicitly_text_only = (
+        active_llm is not None
+        and hasattr(active_llm, "vision_enabled")
+        and not bool(getattr(active_llm, "vision_enabled"))
+        and not _model_name_suggests_vision(
+            str(getattr(active_llm, "model_name", "") or getattr(active_llm, "model", ""))
+        )
+    )
     if (
         active_llm is not None
+        and not explicitly_text_only
         and hasattr(client, "has_vision_capability")
         and not hasattr(client, "_mock_return_value")
     ):
         try:
             if client.has_vision_capability():
                 return active_llm
-        except Exception:
-            pass
-    if hasattr(client, "find_available_vlm") and not hasattr(client, "_mock_return_value"):
-        try:
-            vlm = client.find_available_vlm()
-            if vlm:
-                return vlm
         except Exception:
             pass
     return None

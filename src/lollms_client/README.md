@@ -255,7 +255,7 @@ Dynamic Mode is a tri-fold autonomous control system available across `LollmsDis
 
 | Pillar | Default Behavior | Dynamic Mode Behavior |
 | :--- | :--- | :--- |
-| **Reasoning Effort** | Fixed tier (e.g. `medium` or `high` for all turns) | Starts deactivated (`none`) for speed; model escalates on-demand up to `high`/`max` via `<effort>` tags when tackling complex code or logic. |
+| **Reasoning Effort** | Fixed tier (e.g. `medium` or `high` for all turns) — or a unified **0–100** score | Starts deactivated (`none`) for speed; model escalates on-demand up to `high`/`max` via `<effort>` tags (token or 0–100 level) when tackling complex code or logic. |
 | **Temperature** | Static float (e.g. `0.3`) | Task-adapted: `0.15` for code generation and Aider patches; `0.70` for dialogue; dynamically shaken up to `0.95` to break out of repetition traps. |
 | **Token Ceilings** | Hard cut (e.g. 4096 / 8192) | Auto-calculated (`max_ctx - prompt_tokens - safety_margin`), allowing full-file generation without artificial truncation. |
 
@@ -288,10 +288,11 @@ response = discussion.chat(
 During multi-round deliberation, the model can emit the `<effort>` tag on a new line:
 ```xml
 <effort level="high"/>
+<!-- or on the unified 0-100 scale, e.g. <effort level="85"/> -->
 ```
 The stream parser intercepts the tag, strips it from user-visible speech bubbles, and instructs the backend engine (Ollama, vLLM, OpenAI, etc.) to allocate full reasoning capacity starting from the very next round.
 
-Supported effort levels:
+Supported effort levels (or pass a unified **0–100** integer, e.g. `<effort level="85"/>` — banded `0`→`none` … `95–100`→`max`):
 - `level="none"`: Disables reasoning for fast execution, lookups, and conversational summaries.
 - `level="low"`: Light reasoning for moderate validation checks.
 - `level="medium"`: Standard deep reasoning for non-trivial logic.
@@ -324,7 +325,7 @@ result = agent.chat(
 #### CLI Mode
 - **Launch Flag**: `lollms-code --dynamic-effort "Implement feature X"`
 - **Interactive REPL Slash Command**: Type `/dynamic` to toggle Dynamic Mode on/off at runtime.
-- **Fast Effort Level**: Use `/effort dynamic` to switch reasoning to dynamic mode, or `/effort none|low|medium|high` to pin a fixed tier.
+- **Fast Effort Level**: Use `/effort dynamic` to switch reasoning to dynamic mode, or `/effort none|low|medium|high` (or a **0–100** score, e.g. `/effort 60`) to pin a fixed tier.
 
 #### NiceGUI Desktop Interface
 - **1-Click Header Toggle**: Click the `⚡ Dynamic: ON / OFF` button in the top navigation strip.
