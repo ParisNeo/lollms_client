@@ -1900,16 +1900,26 @@ def _configure_binding_instance(b_type: str, b_name: str, alias: str, config_map
 
     desc = _get_binding_description(b_name, b_type)
     if desc:
-        raw_params = desc.get("global_input_parameters", []) + desc.get("model_input_parameters", [])
+        # BINDING-instance configuration only. Per the schema contract,
+        # ``global_input_parameters`` describes the *server / binding* itself
+        # (host, ports, auth, SSL, launch modes) and is what this wizard must
+        # ask for. ``model_input_parameters`` describes a *specific model*
+        # (per-model launch knobs, sampling defaults, capability flags) and is
+        # prompted separately by ``_configure_model_profile_parameters`` — so
+        # it MUST NOT be merged in here (otherwise the user is asked for
+        # model-level values while configuring the binding, and they land in
+        # the binding instance config instead of the model profile).
+        raw_params = list(desc.get("global_input_parameters", []))
         # Legacy ``input_parameters`` is the binding-instance block for families
         # that predate the global/model split (secret bindings among them). It
-        # must be merged in even when ``model_input_parameters`` is non-empty —
+        # must be merged in even when ``global_input_parameters`` is empty —
         # otherwise a binding declaring only a per-model ``profiles`` dict would
         # silently skip its own instance parameters (vault_path, argon2_* …).
         if desc.get("input_parameters"):
             raw_params = _normalize_legacy_input_parameters(desc.get("input_parameters", [])) + raw_params
         if not raw_params:
             raw_params = _normalize_legacy_input_parameters(desc.get("input_parameters", []))
+
         seen_names = set()
         params = []
         for p in raw_params:
@@ -4231,7 +4241,12 @@ def _profiles_menu(b_type: str, config_map: Dict[str, str]):
 # the model name (the canonical identifier returned by list_models()).
 _MODEL_FAMILY_HINTS: List[Tuple[Tuple[str, ...], Dict[str, Any]]] = [
     # Vision-capable multimodal families (LLM-agnostic identifiers)
-    (("qwen2.5-vl", "qwen2-vl", "qwen-vl", "qwen3-vl"),
+    # Qwen multimodal family. The `qwen*-vl` names are explicit, but the newer
+    # Qwen releases fold vision into the base model name (Qwen3.5 / Qwen4 /
+    # "omni") — list those too so auto-generated profiles declare vision.
+    (("qwen2.5-vl", "qwen2-vl", "qwen-vl", "qwen3-vl", "qwen3.5-vl",
+      "qwen3.5-vision", "qwen-omni", "qwen2-omni", "qwen3-omni",
+      "qwen3.5", "qwen4", "qwen-4"),
      {"vision_enabled": True, "video_enabled": True, "image_token_cost": 512}),
     (("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-5", "o4"),
      {"vision_enabled": True, "image_token_cost": 512}),
@@ -4245,10 +4260,19 @@ _MODEL_FAMILY_HINTS: List[Tuple[Tuple[str, ...], Dict[str, Any]]] = [
      {"vision_enabled": True, "image_token_cost": 1024}),
     (("phi-3-vision", "phi-3.5-vision", "phi-4-vision", "phi4-multimodal"),
      {"vision_enabled": True, "image_token_cost": 144}),
-    (("internvl", "minicpm-v", "minicpm-o", "cogvlm", "glm-4v", "glm-4.1v"),
-     {"vision_enabled": True, "image_token_cost": 256}),
+    # GLM-V gives Vision + video for GLM-4V-Plus up; InternVL 2.5+/3 & MiniCPM-V 2.6 accept video too.
+    (("internvl", "minicpm-v", "minicpm-o", "cogvlm",
+      "glm-4v", "glm-4.1v", "glm-4.5v", "glm-4.6v", "glm-5v", "glm5v"),
+     {"vision_enabled": True, "video_enabled": True, "image_token_cost": 256}),
     (("gemma-3", "gemma3"), {"vision_enabled": True, "image_token_cost": 256}),
     (("smolvlm",), {"vision_enabled": True, "image_token_cost": 64}),
+    # Meta's Llama 4 generation ships native vision in every variant.
+    (("llama-4", "llama4", "llama-3.2-vision", "llama-3.3-vision"),
+     {"vision_enabled": True, "image_token_cost": 512}),
+    # Dedicated video-language models (VideoLLaMA, LLaVA-Video, Qwen-VL-Video, …).
+    (("videollama", "llava-video", "llava-next-video", "video-llava",
+      "video-chatgpt", "video-llama", "videollama2", "videollama3"),
+     {"vision_enabled": True, "video_enabled": True, "image_token_cost": 512}),
 
     # Reasoning / hybrid-reasoning families
     (("deepseek-r1", "deepseek-reasoner", "qwq", "qwen3-thinking"),
@@ -4425,6 +4449,45 @@ def _infer_model_capabilities(
                 if caps.get(key) in (None, False, 256, ["low", "medium", "high"]):
                     caps[key] = value
             break
+
+    # 2a. GENERIC multimodal-token safety net (after explicit families, so a
+    # curated entry still wins). Vision capability has become the default for a
+    # large class of model families and naming conventions evolve faster than
+    # this table. Any model whose identifier carries a well-known multimodal
+    # marker (`-vl`, `_vl`, `-vision`, `-omni`, `multimodal`, `4v`, `4.1v`, …)
+    # is almost certainly vision-capable — treat it as such unless the family
+    # table above explicitly claimed the model first.
+    if not caps.get("vision_enabled"):
+        _VL_TOKENS = (
+            "-vl", "_vl", "vl-", "/vl", "-vision", "_vision", "vision-",
+            "-omni", "_omni", "omni-", "multimodal", "multi-modal",
+            "llava", "pixtral", "internvl", "minicpm-v", "cogvlm",
+            "-4v", "_4v", "4.1v", "4v-", "-4.5v", "glm-4v", "gemma-3",
+            "gemma3", "smolvlm", "qwen-vl",
+        )
+        if any(_tok in name_lc for _tok in _VL_TOKENS):
+            caps["vision_enabled"] = True
+            if caps.get("image_token_cost") in (None, 0, 256):
+                caps["image_token_cost"] = 512
+
+    # 2b. GENERIC video-capability safety net. Video input is standard on most
+    # current multimodal families (Qwen-VL/Omni, Gemini, GLM-4V+, InternVL,
+    # MiniCPM-V, VideoLLaMA, …) — any identifier that advertises video support
+    # (either a `video`/`vid` token or an `omni` marker) is treated as
+    # video-capable unless the family table above already claimed the model.
+    if not caps.get("video_enabled"):
+        _VIDEO_TOKENS = (
+            "-video", "_video", "video-", "/video", "videollama",
+            "llava-video", "llava-next-video", "video-llama",
+            "video-chatgpt", "-vid", "_vid", "vid-", "/vid",
+            "-omni", "_omni", "omni-", "gemini-1.5", "gemini-2",
+            "qwen2.5-vl", "qwen2-vl", "qwen3-vl", "qwen3.5-vl", "qwen-vl",
+            "glm-4v", "glm-4.1v", "glm-4.5v", "glm-4.6v", "glm-5v", "glm5v",
+            "internvl", "minicpm-v", "minicpm-o",
+        )
+        if any(_tok in name_lc for _tok in _VIDEO_TOKENS):
+            caps["video_enabled"] = True
+
 
     # 2b. Tool-calling inference (independent of the vision/thinking tables).
     if not caps.get("tool_calling_enabled"):

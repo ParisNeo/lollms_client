@@ -3,6 +3,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2027-01-02 17:26]
+
+- feat: add cognitive memory skills and extend agentic harness tooling
+
 ## [2027-01-02 11:22]
 
 - feat(reasoning): add unified 0-100 reasoning effort and multi-agent effort control

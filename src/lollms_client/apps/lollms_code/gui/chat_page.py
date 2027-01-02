@@ -1141,7 +1141,7 @@ def build_chat_page(
                             subws_tree_container = ui.column().classes("w-full gap-0 p-0")
 
             # ---- Transcript with Smart Auto-Scroll ----
-            scroll_area = ui.scroll_area().classes(f"flex-1 h-full min-w-0 {CANVAS} relative")
+            scroll_area = ui.scroll_area().classes(f"lv-discussion-scroll flex-1 h-full min-w-0 {CANVAS} relative")
 
             def handle_transcript_scroll(e):
                 """Tracks whether user has manually scrolled away from bottom."""
@@ -1251,30 +1251,91 @@ def build_chat_page(
         )
         suggestions_row.visible = False
 
-        # ---- Input Box (Pinned to Bottom) ----
-        with ui.row().classes(
-            f"w-full items-end gap-2 px-3 py-2 shrink-0 {SURFACE} border-t {BORDER}"
-        ):
-            with ui.column().classes("flex-1 gap-0"):
-                prompt_input = ui.textarea(
-                    placeholder="Describe task, or type / for commands… (Enter to send, Shift+Enter for new line)"
-                ).classes(
-                    "w-full bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded"
-                ).props(':dark="Quasar.Dark.isActive" outlined autogrow dense rows=1 input-debounce=0')
-                input_counter = ui.label("").classes(f"text-[10px] {MUTED_DIM} self-end pr-1")
-            history_button = ui.button(icon="history", on_click=lambda: open_history_dialog()).props(
-                "round flat dense size=md"
-            ).tooltip("Prompt history (Ctrl+H) — browse and resend past messages")
-            regen_button = ui.button(icon="autorenew", on_click=lambda: regenerate_last()).props(
-                "round flat dense size=md"
-            ).tooltip("Regenerate last response")
-            stop_button = ui.button(icon="stop", on_click=lambda: stop_generation()).props(
-                "round dense size=md color=negative"
-            ).tooltip("Stop generation")
-            # NOTE: session.busy is a plain attribute, not a NiceGUI observable, so
-            # `bind_visibility_from` is a no-op. Drive both buttons explicitly.
-            stop_button.set_visibility(bool(getattr(session, "busy", False)))
-            send_button = ui.button(icon="send").props("round dense size=md color=primary")
+        # ---- Turn activity strip — lollms-vscoder look: status + round + progress % ----
+        with ui.row().classes("w-full shrink-0 lv-turn-bar items-center gap-3") as turn_bar:
+            turn_status_label = ui.label("Ready").classes("text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate")
+            turn_round_label = ui.label("").classes("text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0")
+            turn_progress = ui.linear_progress(value=0.0, show_value=False).classes("flex-1").props("instant-feedback")
+            turn_pct_label = ui.label("").classes("text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0 w-9 text-right")
+        turn_bar.set_visibility(False)
+
+        def _update_turn_bar():
+            """Reflects session.busy / current_round into the vscoder turn strip.
+
+            Busy observers fire from arbitrary threads; NiceGUI element writes
+            must happen on the UI loop, so hop to it when needed.
+            """
+            def _apply():
+                try:
+                    busy = bool(getattr(session, "busy", False))
+                    rnd = int(getattr(session, "current_round", 0) or 0)
+                    max_r = int(getattr(session, "max_reasoning_steps", 0) or 0)
+                    turn_bar.set_visibility(busy)
+                    if not busy:
+                        return
+                    turn_status_label.set_text("Thinking (waiting for first token)…" if rnd <= 1 else "Thinking…")
+                    if rnd:
+                        turn_round_label.set_text(f"Round {rnd} / {max_r}" if max_r else f"Round {rnd}")
+                    if max_r > 0:
+                        pct = max(0.0, min(1.0, rnd / max_r))
+                        turn_progress.set_value(pct)
+                        turn_pct_label.set_text(f"{int(round(pct * 100))}%")
+                except Exception:
+                    pass
+            try:
+                import asyncio as _aio
+                _aio.get_running_loop()  # raises off the UI loop
+                _apply()
+            except RuntimeError:
+                # Called from a worker thread — defer to the UI timer for safety.
+                try:
+                    ui.timer(0.05, lambda: _apply(), once=True)
+                except Exception:
+                    pass
+            except Exception:
+                _apply()
+
+        # ---- Input Box (Pinned to Bottom) — lollms-vscoder composer card ----
+        with ui.column().classes("w-full shrink-0 lv-composer-card gap-1"):
+            # Pill toolbar (Context / Sources / Plan / Python / Code / Insert Tag)
+            with ui.row().classes("w-full items-center gap-1.5 flex-wrap"):
+                ui.button("Context", icon="adjust", on_click=lambda: ui.navigate.to("/")).props(
+                    "flat dense no-caps size=xs"
+                ).classes("lv-pill")
+                ui.button("Sources", icon="menu_book", on_click=lambda: open_history_dialog()).props(
+                    "flat dense no-caps size=xs"
+                ).classes("lv-pill")
+                ui.button("Plan", icon="checklist", on_click=lambda: open_current_plan_dialog()).props(
+                    "flat dense no-caps size=xs"
+                ).classes("lv-pill")
+                ui.button("Scratchpad", icon="edit_note", on_click=lambda: open_scratchpad_dialog()).props(
+                    "flat dense no-caps size=xs"
+                ).classes("lv-pill")
+                ui.button("Code", icon="code", on_click=lambda: open_history_dialog()).props(
+                    "flat dense no-caps size=xs"
+                ).classes("lv-pill")
+
+            with ui.row().classes("w-full items-end gap-2"):
+                with ui.column().classes("flex-1 gap-0 min-w-0"):
+                    prompt_input = ui.textarea(
+                        placeholder="Describe task, or type / for commands… (Enter to send, Shift+Enter for new line)"
+                    ).classes(
+                        "w-full bg-transparent text-slate-900 dark:text-slate-100 rounded-lg"
+                    ).props(':dark="Quasar.Dark.isActive" borderless autogrow dense rows=2 input-debounce=0')
+                    input_counter = ui.label("").classes(f"text-[10px] {MUTED_DIM} self-end pr-1")
+                history_button = ui.button(icon="history", on_click=lambda: open_history_dialog()).props(
+                    "round flat dense size=md"
+                ).tooltip("Prompt history (Ctrl+H) — browse and resend past messages")
+                regen_button = ui.button(icon="autorenew", on_click=lambda: regenerate_last()).props(
+                    "round flat dense size=md"
+                ).tooltip("Regenerate last response")
+                stop_button = ui.button(icon="stop", on_click=lambda: stop_generation()).props(
+                    "round dense size=md color=negative"
+                ).tooltip("Stop generation")
+                # NOTE: session.busy is a plain attribute, not a NiceGUI observable, so
+                # `bind_visibility_from` is a no-op. Drive both buttons explicitly.
+                stop_button.set_visibility(bool(getattr(session, "busy", False)))
+                send_button = ui.button(icon="send").props("round dense size=md color=primary")
 
             def _sync_busy_ui(_busy: Optional[bool] = None):
                 """Reflects session.busy in the send/stop buttons (stop only while busy)."""
@@ -1285,6 +1346,7 @@ def build_chat_page(
                 except Exception:
                     pass
             session._busy_observers.append(_sync_busy_ui)
+            session._busy_observers.append(lambda _b=None: _update_turn_bar())
 
 
     # ---- Upload dialog (files → uploads/ + into context; text → note_<ts>.md + into context) ----
@@ -1414,7 +1476,7 @@ def build_chat_page(
                     ).tooltip("Delete message")
 
                 bubble = ui.markdown(text).classes(
-                    "bg-primary text-white rounded-lg px-3 py-1.5 max-w-[75%]"
+                    "bg-primary text-white rounded-2xl px-4 py-2.5 max-w-[75%] shadow-sm"
                 )
         message_refs[msg_id] = {"entry": entry, "row": outer_row, "bubble": bubble, "text": text}
         scroll_state["auto_follow"] = True
@@ -1429,7 +1491,7 @@ def build_chat_page(
             outer_row = ui.row().classes("w-full justify-start items-start gap-1")
             with outer_row:
                 md = ui.markdown("").classes(
-                    "bg-slate-100 dark:bg-slate-800/90 text-slate-900 dark:text-slate-100 rounded-lg px-4 py-2.5 max-w-[85%] text-sm break-words leading-relaxed border border-slate-300 dark:border-slate-700 shadow-sm"
+                    "lv-msg-card bg-slate-100 dark:bg-slate-800/90 text-slate-900 dark:text-slate-100 px-4 py-2.5 max-w-[85%] text-sm break-words leading-relaxed"
                 )
 
                 def toggle_pin(entry=entry):
@@ -6086,7 +6148,7 @@ def build_chat_page(
                             ).tooltip("Delete message")
 
                         bubble = ui.markdown(text).classes(
-                            "bg-primary text-white rounded-lg px-3 py-1.5 max-w-[75%]"
+                            "bg-primary text-white rounded-2xl px-4 py-2.5 max-w-[75%] shadow-sm"
                         )
                 message_refs[msg_id] = {"entry": entry, "row": outer_row, "bubble": bubble, "text": text}
 
@@ -6097,7 +6159,7 @@ def build_chat_page(
                     outer_row = ui.row().classes("w-full justify-start items-start gap-1")
                     with outer_row:
                         md = ui.markdown(text).classes(
-                            "bg-slate-100 dark:bg-slate-800/90 text-slate-900 dark:text-slate-100 rounded-lg px-4 py-2.5 max-w-[85%] text-sm break-words leading-relaxed border border-slate-300 dark:border-slate-700 shadow-sm"
+                            "lv-msg-card bg-slate-100 dark:bg-slate-800/90 text-slate-900 dark:text-slate-100 px-4 py-2.5 max-w-[85%] text-sm break-words leading-relaxed"
                         )
                         ui.button(icon="content_copy", on_click=lambda e=entry: copy_agent_message(e)).props(
                             "flat round dense size=xs"

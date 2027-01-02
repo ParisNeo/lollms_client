@@ -211,7 +211,7 @@ def _list_workspace_toolsets(workspace: Path) -> List[Dict[str, Any]]:
                 continue
             # Skip HIDDEN folders RELATIVE to the workspace only. We must NOT
             # inspect absolute parts, because the workspace itself may sit
-            # under a dot-prefixed ancestor (e.g. ~/.aitiana_studio/tmp/...).
+            # under a dot-prefixed ancestor.
             try:
                 rel = folder.relative_to(workspace)
             except ValueError:

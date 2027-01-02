@@ -2233,21 +2233,45 @@ sub-attributes must be feature-checked for None.
             # lone unrecognized string value from the raw payload (e.g. the model
             # emitted {"value": "dir"} or {"cmd_text": "dir"} and none of our
             # known aliases matched). Binding it is far better than a 400-loop.
+            #
+            # Markup guard: a value that is *itself* a smuggled tool-call (an
+            # embedded <tool .../> or <parameter>...</parameter> fragment) is
+            # NEVER a legitimate scalar argument. We must NOT reject any `<`/`>`
+            # though — real code content (Rust generics `Vec<T>`, arrows `->`,
+            # HTML/XML sources…) legitimately contains them. So detect only the
+            # concrete tool-call markup shapes, not the characters themselves.
+            import re as _re
+            _MARKUP_RE = _re.compile(
+                r"</?(?:tool\b|parameter\b|arguments\b|invoke\b|function_calls?\b)",
+                _re.IGNORECASE,
+            )
+
+            def _looks_like_tool_markup(_s: str) -> bool:
+                return bool(_MARKUP_RE.search(_s or ""))
+
+            # Name-class heuristics for the "wrapped blob, several required
+            # params" write-file failure (the model collapses the whole payload
+            # into ONE generic tag like <parameter>…file…</parameter> while the
+            # tool declares file_name + content separately).
+            _NAME_LIKE = {
+                "file_name", "filename", "file", "path", "file_path",
+                "output_path", "input_path", "target", "target_path", "name",
+            }
+            _CONTENT_LIKE = {
+                "content", "code", "text", "data", "body", "source",
+                "recipe", "payload", "markdown", "html", "xml", "json",
+                "script", "text_content", "new_content",
+            }
+
             if len(_missing_required) == 1:
                 _target = _missing_required[0]
                 _consumed = set(clean_params.keys()) | _HOST_INJECTED
-                # A value that looks like markup (nested <tool ...> tags, XML
-                # fragments, or a multi-line blob) is NEVER a legitimate scalar
-                # argument — it is a model that stuffed several tool calls into
-                # one field. Binding it produces a nonsense filename like
-                # "<file='x'>".
                 _candidates = [
                     (k, v) for k, v in params.items()
                     if k not in _consumed
                     and isinstance(v, str)
                     and v.strip()
-                    and "<" not in v
-                    and ">" not in v
+                    and not _looks_like_tool_markup(v)
                 ]
                 if len(_candidates) == 1:
                     _src_key, _src_val = _candidates[0]
@@ -2257,6 +2281,45 @@ sub-attributes must be feature-checked for None.
                         f"[LCP execute_tool] Greedy-bound lone payload key "
                         f"'{_src_key}' -> required param '{_target}' for tool '{tool_name}'."
                     )
+
+            # ── WRAPPED-BLOB MULTI-PARAM SALVAGE ─────────────────
+            # Small models frequently collapse an ENTIRE multi-argument payload
+            # into ONE generic tag (e.g. <parameter>…full file…</parameter>) while
+            # the tool declares several required params (file_name + content…).
+            # When ≥2 required params are still missing AND there is exactly ONE
+            # unconsumed stray value that is a long/multi-line blob, bind it to
+            # the content-like required param (if one exists). The name-like
+            # param is left unfilled so the model still gets a precise retry —
+            # we never invent a filename. This converts a hopeless "<none>" loop
+            # into at most one clean retry.
+            if len(_missing_required) >= 2:
+                _consumed = set(clean_params.keys()) | _HOST_INJECTED
+                _blob_candidates = [
+                    (k, v) for k, v in params.items()
+                    if k not in _consumed
+                    and isinstance(v, str)
+                    and v.strip()
+                    and not _looks_like_tool_markup(v)
+                    and ("\n" in v or len(v) >= 200)
+                ]
+                if len(_blob_candidates) == 1:
+                    _src_key, _src_val = _blob_candidates[0]
+                    _content_targets = [
+                        p for p in _missing_required
+                        if p.lower() in _CONTENT_LIKE
+                    ]
+                    if len(_content_targets) == 1:
+                        _target = _content_targets[0]
+                        clean_params[_target] = _src_val
+                        _missing_required = [
+                            p for p in _missing_required if p != _target
+                        ]
+                        ASCIIColors.warning(
+                            f"[LCP execute_tool] Wrapped-blob salvage: bound lone "
+                            f"payload key '{_src_key}' ({len(_src_val)} chars) -> "
+                            f"content-like required param '{_target}' for tool "
+                            f"'{tool_name}'."
+                        )
 
             # ── TYPO-TOLERANT KEY MATCH ─────────────────
             # Models routinely misspell a required parameter name

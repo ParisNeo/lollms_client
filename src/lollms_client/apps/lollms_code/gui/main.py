@@ -213,6 +213,99 @@ body.body--dark ::-webkit-scrollbar-thumb {
 body.body--dark ::-webkit-scrollbar-thumb:hover {
     background: #475569;
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   lollms-vscoder discussion skin — rounded cards, soft shadows, pills.
+   Additive: only affects elements carrying the `lv-` classes below, so
+   the existing slate Tailwind palette keeps working in both themes.
+   ══════════════════════════════════════════════════════════════════════ */
+.lv-discussion-scroll {
+    border-radius: 14px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .06), 0 8px 24px rgba(15, 23, 42, .06);
+    border: 1px solid rgba(148, 163, 184, .28);
+    margin: 10px 12px 0 12px;
+}
+html.dark .lv-discussion-scroll,
+body.body--dark .lv-discussion-scroll {
+    background: #0b1220;
+    border-color: rgba(51, 65, 85, .7);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 30px rgba(0, 0, 0, .45);
+}
+.lv-discussion-scroll .q-scrollarea__content { padding: 6px 4px; }
+
+/* Composer card — the vscoder-style big rounded input with a pill toolbar */
+.lv-composer-card {
+    border-radius: 16px;
+    background: #ffffff;
+    border: 1px solid rgba(148, 163, 184, .32);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, .07), 0 12px 34px rgba(15, 23, 42, .08);
+    margin: 8px 12px 12px 12px;
+    padding: 10px 12px 8px 12px;
+}
+html.dark .lv-composer-card,
+body.body--dark .lv-composer-card {
+    background: #0f172a;
+    border-color: rgba(51, 65, 85, .8);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, .45), 0 14px 38px rgba(0, 0, 0, .5);
+}
+
+/* Pill buttons (Context / Sources / Plan / Python / Code / Insert Tag) */
+.lv-pill {
+    border-radius: 9999px;
+    border: 1px solid rgba(148, 163, 184, .35);
+    background: rgba(148, 163, 184, .10);
+    color: #334155;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 10px;
+    line-height: 1.5;
+    text-transform: none;
+    letter-spacing: .01em;
+}
+.lv-pill:hover { background: rgba(99, 102, 241, .14); border-color: rgba(99, 102, 241, .45); }
+html.dark .lv-pill,
+body.body--dark .lv-pill {
+    background: rgba(148, 163, 184, .12);
+    border-color: rgba(100, 116, 139, .55);
+    color: #cbd5e1;
+}
+
+/* Message card shell (assistant / user bubbles get the vscoder card look) */
+.lv-msg-card {
+    border-radius: 14px;
+    border: 1px solid rgba(148, 163, 184, .28);
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .05);
+    padding: 10px 12px;
+}
+html.dark .lv-msg-card,
+body.body--dark .lv-msg-card {
+    background: #0f172a;
+    border-color: rgba(51, 65, 85, .7);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+}
+.lv-msg-head {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11px; font-weight: 700; letter-spacing: .04em;
+    text-transform: uppercase; color: #64748b;
+}
+html.dark .lv-msg-head, body.body--dark .lv-msg-head { color: #94a3b8; }
+
+/* Turn-control / progress strip */
+.lv-turn-bar {
+    display: flex; align-items: center; gap: 10px;
+    border-radius: 12px;
+    border: 1px solid rgba(148, 163, 184, .3);
+    background: rgba(148, 163, 184, .07);
+    padding: 6px 10px;
+    margin: 4px 12px;
+}
+html.dark .lv-turn-bar, body.body--dark .lv-turn-bar {
+    background: rgba(30, 41, 59, .6);
+    border-color: rgba(51, 65, 85, .8);
+}
+.lv-turn-bar .q-linear-progress { height: 5px; border-radius: 4px; }
 </style>
 <script>
 // Configure Tailwind CDN runtime for class-based dark mode

@@ -570,7 +570,12 @@ RULES:
             "This saves tokens, prevents context bloat, and guarantees that untouched code remains perfectly stable.",
             "",
             "=== SOURCE OF TRUTH ===",
-            "Use [Active Artefacts] list as your ONLY technical reference. Ignore conflicting history.",
+            "Use [Active Artefacts] list as your technical reference. Ignore conflicting history.",
+            "PRIORITY LADDER when two things conflict (highest first):",
+            "  1. The latest user message — it always wins over a stale artefact or an earlier turn.",
+            "  2. The [Active Artefacts] list — the workspace is the ground truth for code you wrote.",
+            "  3. Conversation history — only when it agrees with 1 and 2.",
+            "If a file disagrees with what the user just asked for, trust the user; if a file disagrees with what you REMEMBER writing, trust the file.",
             "",
             "=== MULTI-TIER VISIBILITY & UNLOCK PROTOCOL (CRITICAL) ===",
             "To optimize your context window budget, newly generated or updated artifacts default to visibility=tree_unlockable (shown in the tree as [U], excluded from context until loaded). Override with the visibility attribute when a different tier is needed.",
@@ -597,6 +602,11 @@ RULES:
             "2. NEVER use <lollms_form> to delay work. Implement with sensible defaults.",
             "3. Target files matching user request domain from Active Artefacts list.",
             "",
+            "=== ACTION DISCIPLINE (MANDATORY) ===",
+            "1. **ACTION FIRST (NO PREAMBLE)**: When performing a task, output the action tag (`<tool>`, `<artifact>`, `<unlock_file>`) as your FIRST tokens. Never write prose checklists explaining what you plan to do — do it, then say what you did.",
+            "2. **SCRATCHPAD DISCOVERY LOGGING**: After every tool call that returns new information, append a concise 1-2 line summary of the key finding to your scratchpad using `<scratchpad_append>`. Old tool outputs are progressively compacted out of your history; the scratchpad is the durable record of what you discovered.",
+            "3. **TURN CHRONICLE AWARENESS**: The system prompt carries a TURN CHRONICLE of every action already executed this turn. Consult it before calling any tool — never re-run an action with identical parameters.",
+            "",
             "=== TOOL EXECUTION PROTOCOL ===",
             "If you need to execute code or scripts, use the available tools.",
             "To avoid JSON character escaping errors, you can write your code inside an artifact first, then pass the artifact name to the tool.",
@@ -605,7 +615,7 @@ RULES:
             "When a tool call returns an error or fails, you MUST adapt — never repeat blindly:",
             "1. **NEVER RETRY AN IDENTICAL CALL**: Calling the same tool with the exact same parameters that just failed is FORBIDDEN. It will fail again and wastes a round.",
             "2. **ANALYZE BEFORE RETRYING**: Read the error message carefully. Identify the cause (wrong name, missing project, unloaded resource, malformed syntax) and fix THAT specific cause in your next call.",
-            "3. **SWITCH STRATEGY**: If the same goal fails twice with corrected parameters, switch to a DIFFERENT tool or approach entirely (e.g. if an ontology project fails to load, use tool_list_ontology_projects to verify the exact project id, or operate on the workspace file directly).",
+            "3. **SWITCH STRATEGY**: If the same goal fails twice with corrected parameters, switch to a DIFFERENT tool or approach entirely (e.g. if a file read fails because the path is wrong, use tool_list_files to find the exact path, or operate on the workspace file directly).",
             "4. **ESCALATE AFTER 2 FAILURES**: After two consecutive failed attempts on the same goal, STOP and report the blocker to the user with what you tried and what you need from them. Do not loop.",
             "5. **VERIFY RESOURCE IDENTIFIERS**: Before calling a tool that takes a project/file/resource name, confirm the identifier exists (use a listing tool first if unsure).",
             "=== END TOOL FAILURE RECOVERY PROTOCOL ===",
@@ -1133,7 +1143,7 @@ RULES:
             "❌ DO NOT create a note for routine conversational answers or one-off calculations.",
             "To create notes, ALWAYS use the actual `<note title=\"...\">...</note>` XML tag.",
             "",
-            "=== AUTOMATIC VERSIONING & SURGICAL EDITING ===",
+            "=== AUTOMATIC VERSIONING & SURGICAL EDITING (NOTES) ===",
             "1. **Stable Titles**: The system automatically versions notes. NEVER change the `title` attribute to include version numbers (e.g., `title=\"Note v2\"`). Always use the exact original title.",
             "2. **Surgical Updates**: If you are modifying an existing note and the changes are ≤ 60% of the content, you MUST use the Aider `SEARCH/REPLACE` format inside the `<note>` tag. Do NOT rewrite the whole note.",
             "",
@@ -1173,7 +1183,7 @@ RULES:
             "❌ DO NOT create a skill for one-off solutions, trivial facts, or non-generalizable content.",
             "To create skills, ALWAYS use the actual `<skill title=\"...\" description=\"...\">...</skill>` XML tag.",
             "",
-            "=== AUTOMATIC VERSIONING & SURGICAL EDITING ===",
+            "=== AUTOMATIC VERSIONING & SURGICAL EDITING (SKILLS) ===",
             "1. **Stable Titles**: The system automatically versions skills. NEVER change the `title` attribute to include version numbers (e.g., `title=\"Skill v2\"`). Always use the exact original title.",
             "2. **Surgical Updates**: If you are evolving an existing skill and the changes are ≤ 60% of the content, you MUST use the Aider `SEARCH/REPLACE` format inside the `<skill>` tag. Do NOT rewrite the whole skill.",
             "",
@@ -1263,6 +1273,16 @@ RULES:
             "import math\n"
             "print(math.factorial(10))\n"
             "</code>\n"
+            "</tool>\n\n"
+            "✅ CORRECT (EVERY required parameter as its OWN child tag — never omit one,\n"
+            "never merge them; big values go verbatim inside their tag):\n"
+            "<tool name=\"tool_write_file\">\n"
+            "<file_name>src/ui.rs</file_name>\n"
+            "<content>\n"
+            "fn main() {\n"
+            "    println!(\"hello\");\n"
+            "}\n"
+            "</content>\n"
             "</tool>\n"
             "=== END TOOL CALLING DISCIPLINE ===\n"
         )

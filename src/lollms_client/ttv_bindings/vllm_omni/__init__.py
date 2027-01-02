@@ -296,6 +296,17 @@ class VllmOmniTTVBinding(LollmsTTVBinding):
         except Exception:
             return None
 
+    def list_models(self, **kwargs) -> List[str]:
+        """
+        List the video models advertised by the running vLLM-Omni server.
+
+        Implements the ``LollmsTTVBinding.list_models`` abstract contract by
+        querying the OpenAI-compatible ``GET /v1/models`` endpoint. Returns an
+        empty list when the server is unreachable or does not advertise models
+        (rather than raising), so callers can gracefully fall back.
+        """
+        return self._advertised_models() or []
+
     def _model_field(self) -> Optional[str]:
         """
         Returns the model identifier to embed in the request body, or None to omit it.

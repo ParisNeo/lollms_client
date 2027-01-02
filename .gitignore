@@ -196,3 +196,5 @@ MagicMock
 lollms_code_test
 
 .pytest_rm_data
+*.db-shm
+*.db-wal

@@ -1893,6 +1893,71 @@ class _AgentStreamState:
         self._tool_buffer = ""
         self._code_fence_hold_buffer = ""
 
+        # ── 🩹 LOOSE SIBLING PARAMETER RECOVERY ──
+        # Small models frequently emit a bodyless `<tool name="…"></tool>` and
+        # then place the actual parameter tags as BARE SIBLINGS right after it:
+        #
+        #   <tool name="tool_write_file"></tool>
+        #   <file_name>src/ui.rs</file_name>
+        #   <content>...payload...</content>
+        #
+        # Parsing only the block's interior yields zero params, so the LCP
+        # required-parameter guard reports "You supplied: <none>" — AND the sibling
+        # tags were previously forwarded to the user as raw prose (the "leak"
+        # seen in the acrobat_clone session).
+        #
+        # Fix: when the block body is empty AND the tail begins with `<name>…`
+        # tags whose names are NOT well-known control tags, fold them into the
+        # tool call (so parse_tool_call_block binds them) and remove them from
+        # `remaining` so they never reach the stream as text.
+        if not content_between_tags.strip() and remaining:
+            _CONTROL_TAG_PREFIXES = (
+                "tool", "artifact", "artefact", "done", "end", "processing",
+                "think", "refactor_history", "unlock_file", "lock_file",
+                "hide_file", "pin_file", "unpin_file", "collapse_folder",
+                "uncollapse_folder", "scratchpad_append", "scratchpad_patch",
+                "scratchpad_clear", "user_profile_update", "user_profile_clear",
+                "mem_new", "mem_update", "mem_load", "mem_delete", "mem_search",
+                "mem_tag", "generate_image", "edit_image", "effort",
+                "sub-agent", "delegate", "agent", "report",
+            )
+            # Scan leading `<name>…</name>` sibling tags (allowing whitespace
+            # between) until we hit a control tag, prose, or the next opener.
+            _sibling_re = re.compile(
+                r'\s*<([A-Za-z_][A-Za-z0-9_-]*)\b[^>]*>(.*?)</\1\s*>',
+                re.DOTALL,
+            )
+            _cursor = 0
+            _sibling_chunks = []
+            while _cursor < len(remaining):
+                _m = _sibling_re.match(remaining, _cursor)
+                if not _m:
+                    break
+                _tag_lc = _m.group(1).lower()
+                if _tag_lc in _CONTROL_TAG_PREFIXES or any(
+                    _tag_lc.startswith(p) for p in _CONTROL_TAG_PREFIXES
+                ):
+                    break
+                _sibling_chunks.append(_m.group(0))
+                _cursor = _m.end()
+            if _sibling_chunks:
+                _sibling_text = "".join(_sibling_chunks)
+                # Fold the sibling block into the tool body so the central parser
+                # (`parse_tool_call_block`) binds each `<param>` child natively.
+                full_tool_call = (
+                    full_tool_call[:end_idx + end_len]
+                    + _sibling_text
+                )
+                content_between_tags = (
+                    (content_between_tags or "") + _sibling_text
+                )
+                remaining = remaining[_cursor:]
+                ASCIIColors.info(
+                    f"[AgentStreamState] Recovered {len(_sibling_chunks)} loose "
+                    f"sibling parameter(s) emitted outside `</tool>` for "
+                    f"'{tool_tag_attrs.strip() or 'tool'}'; folding into the call."
+                )
+
         if remaining:
             self._pending_buffer = remaining
 

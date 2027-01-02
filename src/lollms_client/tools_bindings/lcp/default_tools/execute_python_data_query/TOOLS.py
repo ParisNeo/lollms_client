@@ -729,12 +729,12 @@ def tool_execute_python_data_query(
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
-    Execute sandboxed Python code to analyze or modify datasets in the workspace.
+    DATA-QUERY TOOL ONLY — run pandas/numpy/sqlalchemy code against structured DATA sources (CSV, XLSX, JSON, SQLite/SQL via a .sqlconn connection). **NOT a file reader or editor.** Do NOT use this tool to read, inspect, or modify source code, configs, docs, log, HTML/CSS/JS, binaries, or any project file — for those use the dedicated file/workspace/document tools (e.g. `tool_read_file`, `tool_list_directory`, `tool_search_files`, `tool_write_file`, `tool_office_read`, ...). The tool auto-loads `df` from the first *.csv/*.xlsx in the workspace and `conn` from the first *.sqlconn, so query them directly (`df.groupby(...)`, `pd.read_sql(...)`) instead of hand-reading files.
 
-    The code can reference any file in the workspace using simple relative paths.
-    For example:
-      - df = pd.read_csv("data.csv")
-      - with open("circuit.cir") as f: content = f.read()
+    The code may reference workspace data files with relative paths, e.g.:
+      - df = pd.read_csv("sales.csv")          # structured data file — OK
+      - df = pd.read_excel("report.xlsx")      # structured data file — OK
+    Reading source code with `open("main.py")` is a misuse of this tool.
 
     Office document safety: every .xlsx/.xlsm/.docx/.docm/.pptx/.pptm file in the
     workspace is snapshotted before execution. After execution, any mutated or
@@ -746,7 +746,7 @@ def tool_execute_python_data_query(
     of committing corruption to the workspace.
 
     Args:
-        code (str, optional): The Python code to execute, or the name of a Python file in the workspace. Defaults to empty.
+        code (str, optional): The Python data-query code to execute, or the name of a Python file in the workspace. Defaults to empty.
         env (Any, optional): Host-injected unified runtime context (env.discussion, env.client). Defaults to None.
     """
     disc = discussion_instance or (getattr(env, "discussion", None) if env else None)

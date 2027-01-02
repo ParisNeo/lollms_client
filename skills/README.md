@@ -102,6 +102,7 @@ The library has two namespaces:
 | `cognitive_memory` | Lollms Cognitive Persistent Memory | Teaches the model about the persistent tiered memory system (Level 1 Working, Level 2 Deep,... |
 | `bibliography_and_research` | Bibliography and Research | Methodology for searching academic papers, extracting citations, structuring... |
 | `deep_websearch_and_extraction` | Deep Web Search and Extraction | Protocol for multi-source web searches, page content scraping, evidence corroboration, and... |
+| `harness_report` | Harness Self-Critique and Report | Critique the agent harness you are running inside and file a structured report of its bugs, waste, and prompt defects so maintainers can recursively improve it. |
 
 ## Using the library
 

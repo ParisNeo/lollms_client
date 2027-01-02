@@ -368,12 +368,23 @@ class DirectiveStreamFilter:
                 self._buf = self._buf[end:]
                 self._inside = False
             else:
-                idx = self._buf.find(self._OPEN)
+                idx = self._buf.lower().find(self._OPEN)
                 if idx == -1:
-                    # Flush all but a potential partial tag at the tail
-                    guard = max(0, len(self._buf) - len(self._OPEN) + 1)
-                    visible.append(self._buf[:guard])
-                    self._buf = self._buf[guard:]
+                    # Hold back ONLY a tail that could start a split opener.
+                    # The old blind N-char guard swallowed ordinary prose at
+                    # every chunk boundary and re-ordered it into the stream.
+                    hold = 0
+                    for i in range(len(self._buf)):
+                        if self._OPEN.startswith(self._buf[i:].lower()):
+                            hold = len(self._buf) - i
+                            break
+                    if hold:
+                        if len(self._buf) > hold:
+                            visible.append(self._buf[:-hold])
+                        self._buf = self._buf[-hold:]
+                    else:
+                        visible.append(self._buf)
+                        self._buf = ""
                     break
                 visible.append(self._buf[:idx])
                 self._buf = self._buf[idx:]
@@ -399,7 +410,11 @@ class ReportStreamFilter:
     #: Blocks hidden from the live stream. ``<tool …>…</tool>`` is the worker's
     #: XML tool call (rendered separately as a tool panel by the LCP layer), so
     #: streaming it raw leaks the whole payload to the console.
-    _BLOCKS = (("<report", "</report>"), ("<tool", "</tool>"))
+    #:
+    #: ``<report>`` is deliberately NOT hidden here: the CLI renderer routes it
+    #: to a dedicated Report panel (visible to the user). Swallowing it in this
+    #: filter silently discarded the worker's deliverable from the transcript.
+    _BLOCKS = (("<tool", "</tool>"),)
 
     def __init__(self) -> None:
         self._buf = ""
@@ -430,11 +445,23 @@ class ReportStreamFilter:
                     if idx != -1 and (hit is None or idx < hit[0]):
                         hit = (idx, closer)
                 if hit is None:
-                    # Flush all but a potential partial tag at the tail.
-                    tail_guard = max((len(o) for o, _ in self._BLOCKS), default=1)
-                    guard = max(0, len(self._buf) - tail_guard + 1)
-                    visible.append(self._buf[:guard])
-                    self._buf = self._buf[guard:]
+                    # Hold back ONLY a tail that could be the start of a split
+                    # block opener (a suffix that is a real prefix of a tag).
+                    # A blind N-char guard swallowed and later re-ordered
+                    # legitimate prose at every chunk boundary.
+                    hold = 0
+                    for i in range(len(self._buf)):
+                        suffix = self._buf[i:].lower()
+                        if any(opener.startswith(suffix) for opener, _ in self._BLOCKS):
+                            hold = len(self._buf) - i
+                            break
+                    if hold:
+                        if len(self._buf) > hold:
+                            visible.append(self._buf[:-hold])
+                        self._buf = self._buf[-hold:]
+                    else:
+                        visible.append(self._buf)
+                        self._buf = ""
                     break
                 idx, closer = hit
                 visible.append(self._buf[:idx])

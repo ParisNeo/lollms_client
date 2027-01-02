@@ -664,8 +664,7 @@ def _sync_approved_path_roots(workspace_root: Optional[Path]) -> None:
     for THAT category's realistic surface, not for arbitrary paths.
     """
     roots = set()
-    # Interpreter install (site-packages, venv root, stdlib). These are the
-    # roots that appear in the reported log (`.../AITIANA_studio/.venv/...`).
+    # Interpreter install (site-packages, venv root, stdlib).
     try:
         import sys as _sys_local
         for attr in ("prefix", "base_prefix", "exec_prefix"):

@@ -9,11 +9,6 @@ global_input_parameters:
     description: "The address of the OpenLLM server. Defaults to 'http://localhost:3000'."
     mandatory: true
     default: "http://localhost:3000"
-  - name: timeout
-    type: int
-    description: "The timeout in seconds for requests to the OpenLLM server."
-    mandatory: false
-    default: 120
 model_input_parameters:
   - name: temperature
     type: float

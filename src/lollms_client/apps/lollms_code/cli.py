@@ -2087,6 +2087,168 @@ def _attach_paths_to_context(personality, paths: list) -> list:
     return list(paths)
 
 
+class _ToolSpinner:
+    """A tiny background spinner that keeps a long tool *visibly* alive.
+
+    Why this exists: some tools legitimately block the caller for minutes
+    (``cargo build`` on a big project, ``pip install``, a model download …).
+    The CLI previously showed the ``⏳ Executing…`` line and then **nothing**
+    until the result came back — indistinguishable from a freeze.
+
+    This spinner spins a braille glyph + elapsed seconds on the current terminal
+    line while a tool runs. It is deliberately NOT Rich-``status``-based: the
+    CLI prints its own ``ASCIIColors.rich_print`` panels concurrently from the
+    same thread, and two independent Rich consoles fight over the terminal line.
+    A raw ``\\r``-rewritten line on **stderr** keeps the spinner out of stdout's
+    way and can be silently erased by :meth:`pause` before any print.
+
+    Lifecycle (all idempotent, all swallow their own errors):
+      - :meth:`start`  (label)   — start spinning (no-op if already running)
+      - :meth:`update` (label)   — change the label
+      - :meth:`pause`            — erase the line and stop the tick thread
+      - :meth:`resume`           — restart the tick thread after a print
+      - :meth:`stop`             — erase the line and forget the state
+    """
+
+    _GLYPHS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self) -> None:
+        import threading as _threading
+
+        self._threading = _threading
+        self._lock = _threading.Lock()
+        self._stop_evt = None
+        self._thread = None
+        self._label = ""
+        self._prefix = "⏳"
+        self._started_at = 0.0
+        self._last_len = 0
+        self._was_running = False
+
+    # ── low-level terminal helpers ──────────────────────────────────────────
+    def _can_animate(self) -> bool:
+        stream = getattr(sys, "stderr", None)
+        if stream is None:
+            return False
+        try:
+            return bool(stream.isatty())
+        except Exception:
+            return False
+
+    def _erase_locked(self) -> None:
+        """Erase the spinner line (caller already holds the lock)."""
+        try:
+            if self._last_len:
+                sys.stderr.write("\r" + (" " * self._last_len) + "\r")
+                sys.stderr.flush()
+                self._last_len = 0
+        except Exception:
+            pass
+
+    def _draw_locked(self, glyph: str) -> None:
+        """(Re)draw the spinner line (caller already holds the lock)."""
+        try:
+            elapsed = max(0, int(time.monotonic() - self._started_at))
+            text = f"  {glyph} {self._prefix} {self._label} ({elapsed}s) "
+            pad = " " * max(0, self._last_len - len(text))
+            sys.stderr.write("\r" + text + pad)
+            sys.stderr.flush()
+            self._last_len = len(text)
+        except Exception:
+            pass
+
+    # ── tick loop ───────────────────────────────────────────────────────────
+    def _tick(self) -> None:
+        i = 0
+        while True:
+            evt = self._stop_evt
+            if evt is not None and evt.is_set():
+                return
+            with self._lock:
+                if self._stop_evt is not evt:
+                    return
+                self._draw_locked(self._GLYPHS[i % len(self._GLYPHS)])
+            i += 1
+            # 100ms tick — spinner glyph + elapsed refresh (elapsed is int so
+            # the on-screen line only changes the seconds digit once per second)
+            sleep_evt = self._stop_evt
+            if sleep_evt is not None and sleep_evt.wait(0.1):
+                return
+
+    # ── public API ─────────────────────────────────────────────────────────
+    def start(self, label: str) -> None:
+        """Start spinning with *label*. Idempotent."""
+        try:
+            if not self._can_animate():
+                return
+            with self._lock:
+                self._label = label
+                self._started_at = time.monotonic()
+                self._was_running = True
+                if self._thread is not None and self._thread.is_alive():
+                    return
+                self._stop_evt = self._threading.Event()
+                self._thread = self._threading.Thread(
+                    target=self._tick, name="lollms-tool-spinner", daemon=True
+                )
+                self._thread.start()
+        except Exception:
+            pass
+
+    def update(self, label: str) -> None:
+        """Change the label of the running spinner (does not restart it)."""
+        try:
+            with self._lock:
+                self._label = label
+                if self._thread is not None and self._thread.is_alive():
+                    self._draw_locked(self._GLYPHS[0])
+        except Exception:
+            pass
+
+    def pause(self) -> None:
+        """Stop ticking and erase the spinner line (safe to call any time).
+
+        Used immediately before any stdout print so the panel appears on a
+        clean line instead of overwriting/corrupting the spinner.
+        """
+        try:
+            with self._lock:
+                if self._thread is not None:
+                    self._was_running = self._thread.is_alive()
+                evt = self._stop_evt
+                if evt is not None:
+                    evt.set()
+                self._stop_evt = None
+                self._thread = None
+                self._erase_locked()
+        except Exception:
+            pass
+
+    def resume(self) -> None:
+        """Restart the tick thread if the spinner was previously running."""
+        try:
+            if not self._was_running:
+                return
+            self.start(self._label)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        """Erase the spinner line and forget the current tool."""
+        try:
+            with self._lock:
+                evt = self._stop_evt
+                if evt is not None:
+                    evt.set()
+                self._stop_evt = None
+                self._thread = None
+                self._erase_locked()
+                self._was_running = False
+                self._label = ""
+        except Exception:
+            pass
+
+
 class StreamRenderer:
     def __init__(self, config: CodeAgentConfig):
         self.config = config
@@ -2101,6 +2263,10 @@ class StreamRenderer:
         self._rendered_artefact_ends = set()
         self._rendered_artefact_starts = set()
         self._first_token_printed = False
+        # Live "tool is running" spinner — shown between TOOL_START and TOOL_END
+        # so a long compile doesn't look like a frozen CLI.
+        self._tool_spinner = _ToolSpinner()
+        self._tool_spinner_label = ""
 
         # ── Markdown fenced-code-block streaming state ──
         # The LLM streams ``` ... ``` fenced blocks inside its PROSE reply
@@ -2128,6 +2294,13 @@ class StreamRenderer:
         from lollms_client.apps.finding_panel import FindingStreamFilter
 
         self._finding_filter = FindingStreamFilter()
+
+        # ── `<report>` block panel state ──
+        # Reports are structured hand-offs that MUST stay visible (rendered as
+        # a panel) while the raw tags never leak into prose.
+        self._report_filter_buf = ""
+        self._report_body_buf = ""
+        self._report_in_block = False
 
     def _render_processing_block(self, block_content: str):
         """Parses and renders a <processing> block as a rich panel."""
@@ -2229,6 +2402,21 @@ class StreamRenderer:
             return False
 
         try:
+            # Optional verbose event trace (only when --debug is on): shows
+            # the exact MSG_TYPE that arrived so a silent-stream investigation
+            # can tell immediately whether the event was emitted at all.
+            if getattr(self.config, "debug", False):
+                import sys as _sys
+                try:
+                    _tname = getattr(msg_type, "name", str(msg_type))
+                    _mkeys = ",".join(sorted(meta.keys()))[:180] if isinstance(meta, dict) else ""
+                    print(
+                        f"[LOLLMS_DEBUG] EVENT {_tname} meta_keys=[{_mkeys}]",
+                        file=_sys.stderr, flush=True,
+                    )
+                except Exception:
+                    pass
+
             if _is_type(MSG_TYPE.MSG_TYPE_TOOL_START):
                 tool_name = meta.get("tool_name", "unknown")
                 if tool_name == "pending":
@@ -2263,6 +2451,16 @@ class StreamRenderer:
                         )
                     if not _emit:
                         return
+                except Exception:
+                    pass
+                # Track this started tool so a ROUND_END with no matching
+                # TOOL_END surfaces a visible warning instead of silence.
+                try:
+                    _pending = getattr(self, "_pending_tool_calls", None)
+                    if _pending is None:
+                        _pending = {}
+                        self._pending_tool_calls = _pending
+                    _pending[tool_name] = tool_name
                 except Exception:
                     pass
                 content_parts = []
@@ -2315,6 +2513,18 @@ class StreamRenderer:
                     border_style="blue"
                 )
                 sys.stdout.flush()
+                # Start a live spinner so a long-running tool (big compile, model
+                # download, …) visibly proves the CLI is alive rather than frozen.
+                try:
+                    short_label = str(tool_name).replace("tool_", "")
+                    cmd_param = params.get("command") if isinstance(params, dict) else None
+                    if cmd_param:
+                        _first_line = str(cmd_param).splitlines()[0][:60]
+                        short_label = f"{short_label}: {_first_line}"
+                    self._tool_spinner_label = short_label
+                    self._tool_spinner.start(short_label)
+                except Exception:
+                    pass
 
             elif _is_type(MSG_TYPE.MSG_TYPE_TOOL_END):
                 tool_name = meta.get("tool_name", "tool")
@@ -2322,6 +2532,18 @@ class StreamRenderer:
                 output = meta.get("output", "")
                 error = meta.get("error")
                 params = meta.get("parameters", {})
+                # Stop and erase the spinner *before* the result panel prints.
+                try:
+                    self._tool_spinner.stop()
+                except Exception:
+                    pass
+                # Clear the pending-start marker for this tool.
+                try:
+                    _pending = getattr(self, "_pending_tool_calls", None)
+                    if _pending:
+                        _pending.pop(tool_name, None)
+                except Exception:
+                    pass
                 try:
                     _dedup = getattr(self, "_tool_start_deduper", None)
                     if _dedup is not None:
@@ -2674,6 +2896,106 @@ class StreamRenderer:
             self._md_lang = ""
             self._md_state = "text"
 
+    def _route_report_blocks(self, text: str) -> str:
+        """Render streamed ``<report>…</report>`` blocks as a panel.
+
+        The worker's structured report is machine hand-off, NOT prose — but it
+        must still be VISIBLE to the user (it used to be swallowed silently by
+        the tool-block filter). Chunk-split-safe: a block spanning several
+        chunks is buffered until its closer arrives, then rendered once as a
+        panel and removed from the prose stream.
+        """
+        if not text:
+            return text
+
+        from lollms_client.apps.finding_panel import render_report_panel
+
+        buf = self._report_filter_buf + text
+        self._report_filter_buf = ""
+        visible: list[str] = []
+
+        while buf:
+            if self._report_in_block:
+                idx = buf.lower().find("</report>")
+                if idx == -1:
+                    # Hold back only a tail that could be a split `</report>`
+                    # closer; everything before it is settled report body.
+                    closer = "</report>"
+                    hold = 0
+                    for i in range(len(buf)):
+                        if closer.startswith(buf[i:].lower()):
+                            hold = len(buf) - i
+                            break
+                    if hold:
+                        self._report_body_buf += buf[:-hold]
+                        self._report_filter_buf = buf[-hold:]
+                    else:
+                        self._report_body_buf += buf
+                    break
+                self._report_body_buf += buf[:idx]
+                buf = buf[idx + len("</report>"):]
+                self._report_in_block = False
+                body = self._report_body_buf.strip()
+                self._report_body_buf = ""
+                if body:
+                    self._flush_markdown()
+                    print("")
+                    render_report_panel(body)
+                    sys.stdout.flush()
+                continue
+
+            idx = buf.lower().find("<report")
+            if idx == -1:
+                # Hold back ONLY a tail that could be the start of a split
+                # `<report` opener (a suffix that is a true prefix of the tag).
+                # Blindly keeping N chars would swallow and later re-order
+                # legitimate prose (that scrambled post-report text).
+                opener = "<report"
+                hold = 0
+                for i in range(len(buf)):
+                    suffix = buf[i:].lower()
+                    if opener.startswith(suffix):
+                        hold = len(buf) - i
+                        break
+                if hold:
+                    if len(buf) > hold:
+                        visible.append(buf[:-hold])
+                    self._report_filter_buf = buf[-hold:]
+                else:
+                    visible.append(buf)
+                break
+            visible.append(buf[:idx])
+            buf = buf[idx:]
+            gt = buf.find(">")
+            if gt == -1:
+                self._report_filter_buf = buf
+                break
+            buf = buf[gt + 1:]
+            self._report_in_block = True
+            self._report_body_buf = ""
+
+        return "".join(visible)
+
+    def _flush_report_blocks(self) -> None:
+        """Release a dangling/unclosed report buffer at end-of-round."""
+        from lollms_client.apps.finding_panel import render_report_panel
+
+        tail = self._report_filter_buf
+        self._report_filter_buf = ""
+        if self._report_in_block:
+            body = (self._report_body_buf + tail).strip()
+            self._report_body_buf = ""
+            self._report_in_block = False
+            if body:
+                self._flush_markdown()
+                print("")
+                render_report_panel(body)
+                sys.stdout.flush()
+            return
+        if tail:
+            # ordinary prose that merely looked like a tag start
+            self._emit_prose_with_findings(tail)
+
     def _filter_tool_blocks(self, text: str) -> str:
         """Chunk-safe suppression of raw ``<tool …>…</tool>`` XML in the stream.
 
@@ -2837,11 +3159,12 @@ class StreamRenderer:
         dropped or left as raw backticks).
         """
         self._stop_live_artifact_panel()
-        # Flush the tool-block lookahead filter BEFORE the markdown/finding
-        # flushes: it holds back up to len("<report")-1 trailing characters
-        # while waiting to see whether a tag is starting. Without this flush
-        # the last few characters of EVERY round were silently dropped
-        # (e.g. "Let me create the icon module fi").
+        # Flush the report + tool-block lookahead filters BEFORE the
+        # markdown/finding flushes: they hold back trailing characters while
+        # waiting to see whether a tag is starting. Without this flush the last
+        # few characters of EVERY round were silently dropped (e.g. "Let me
+        # create the icon module fi").
+        self._flush_report_blocks()
         self._flush_tool_block_filter()
         self._flush_markdown()
         self._flush_findings()
@@ -2863,9 +3186,10 @@ class StreamRenderer:
         if msg_type == MSG_TYPE.MSG_TYPE_ROUND_START:
             round_id = meta.get("round_id", 1) if meta else 1
             max_r = meta.get("max_rounds", self.config.max_reasoning_steps) if meta else self.config.max_reasoning_steps
-            # Finalise any Markdown fence state AND release the tool-block
-            # lookahead tail from the previous round, so nothing is silently
+            # Finalise any Markdown fence state AND release the report/tool
+            # lookahead tails from the previous round, so nothing is silently
             # swallowed at a round boundary.
+            self._flush_report_blocks()
             self._flush_tool_block_filter()
             self._flush_markdown()
             self._flush_findings()
@@ -2900,7 +3224,29 @@ class StreamRenderer:
             return True
 
         if msg_type == MSG_TYPE.MSG_TYPE_ROUND_END:
-            # Close any dangling fenced block before the round ends.
+            # Make sure no spinner is left behind if the round ended abruptly
+            # (a tool that never emitted TOOL_END still has the spinner up).
+            try:
+                self._tool_spinner.stop()
+            except Exception:
+                pass
+            # Surface a clear warning if a tool started but never emitted its
+            # TOOL_END — the user otherwise stares at silence (the acrobat_clone
+            # cargo-build case: progress lines printed, then nothing).
+            try:
+                _pending = getattr(self, "_pending_tool_calls", None)
+                if _pending:
+                    _still = ", ".join(sorted(set(_pending.values())))
+                    ASCIIColors.warning(
+                        f"[LCP] Round ended with no result for started tool(s): "
+                        f"{_still}. The tool may have been backgrounded/timed out; "
+                        f"re-run it or check the background job."
+                    )
+                    _pending.clear()
+            except Exception:
+                pass
+            # Close any dangling fenced block / report buffer before the round ends.
+            self._flush_report_blocks()
             self._flush_markdown()
             return True
 
@@ -2945,8 +3291,18 @@ class StreamRenderer:
             if meta and meta.get("tool_progress"):
                 stream_name = meta.get("stream", "stdout")
                 prefix_color = "dim" if stream_name == "stdout" else "red"
+                # Erase spinner → print the progress line → resume spinner
+                # (keeps the user informed without line corruption).
+                try:
+                    self._tool_spinner.pause()
+                except Exception:
+                    pass
                 ASCIIColors.rich_print(f"  [{prefix_color}]│[/{prefix_color}] {_clean_str(chunk)}")
                 sys.stdout.flush()
+                try:
+                    self._tool_spinner.resume()
+                except Exception:
+                    pass
                 return True
             elif meta and meta.get("was_processed"):
                 # In callback mode, structured events handle UI panels; discard raw processing chunks
@@ -2971,18 +3327,27 @@ class StreamRenderer:
                 self._update_live_artifact_panel(clean_chunk, fallback_title=art_title, fallback_lang=art_lang)
                 return True
             else:
-                if ("<done" in chunk or "<end" in chunk) and ("/>" in chunk or ">" in chunk):
-                    return True
+                # NEVER drop the whole chunk just because it carries a control
+                # tag: the LLM routinely emits prose and a closing `<end/>` (or
+                # `<done/>`) in the SAME streamed chunk. Dropping the chunk
+                # truncated the model's sentence mid-word. Strip ONLY the tag
+                # itself and forward the surrounding bare text untouched.
+                clean_chunk = re.sub(
+                    r'<\s*/?\s*(?:done|end)\b[^>]*?/?\s*>',
+                    '',
+                    chunk,
+                    flags=re.IGNORECASE,
+                )
 
-                # Strip any stray processing tags or comments from the conversational stream
-                clean_chunk = re.sub(r'</?processing[^>]*>', '', chunk, flags=re.IGNORECASE)
+                # Strip stray processing tags/comments (the body still flows as
+                # ordinary prose; only the machine syntax disappears).
+                clean_chunk = re.sub(r'</?processing[^>]*>', '', clean_chunk, flags=re.IGNORECASE)
                 clean_chunk = re.sub(r'<!--\s*status:[^>]*-->', '', clean_chunk, flags=re.IGNORECASE)
 
-                # Safety net: never print a raw <tool …>…</tool> block as prose.
-                # Tool calls are rendered as their own panel; the stream parser
-                # usually swallows them, but when it doesn't (odd opener shape,
-                # state machine short-circuit, mixed event mode…) the whole
-                # payload — a file's content — would leak into the transcript.
+                # Blocks rendered with their own panel vs. blocks only hidden:
+                #   <report>…</report>  → Report panel (visible hand-off)
+                #   <tool …>…</tool>     → hidden (its panel is emitted elsewhere)
+                clean_chunk = self._route_report_blocks(clean_chunk)
                 clean_chunk = self._filter_tool_blocks(clean_chunk)
 
                 if not clean_chunk:
@@ -3008,8 +3373,16 @@ class StreamRenderer:
             if meta and meta.get("tool_progress"):
                 stream_name = meta.get("stream", "stdout")
                 prefix_color = "dim" if stream_name == "stdout" else "red"
+                try:
+                    self._tool_spinner.pause()
+                except Exception:
+                    pass
                 ASCIIColors.rich_print(f"  [{prefix_color}]│[/{prefix_color}] {chunk}")
                 sys.stdout.flush()
+                try:
+                    self._tool_spinner.resume()
+                except Exception:
+                    pass
                 return True
             elif meta and meta.get("done_intercepted"):
                 self._stop_live_artifact_panel()
@@ -3785,33 +4158,138 @@ def _advanced_prompt(
     - Press Up/Down: cycles through matching commands (or history if no match).
     """
     import sys
+    import unicodedata
+
+    # The prompt carries a wide emoji (👤 = 2 cells) and may carry a badge.
+    # `len()` counts CODEPOINTS, so any cursor arithmetic based on it lands on
+    # the wrong column and the redraw smears the previous line (orphan wrapped
+    # tails, repeated prompt lines). Measure DISPLAY WIDTH instead.
+    def _char_width(ch: str) -> int:
+        if unicodedata.combining(ch):
+            return 0
+        if ch in ("\t",):
+            return 4
+        return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+    def _display_width(text: str) -> int:
+        # Ignore ANSI escapes and rich-markup bracket tags that don't render.
+        out = 0
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\x1b":
+                # Skip CSI sequence ESC [ ... final(letter)
+                j = i + 1
+                if j < n and text[j] == "[":
+                    j += 1
+                    while j < n and not ("@" <= text[j] <= "~"):
+                        j += 1
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            out += _char_width(ch)
+            i += 1
+        return out
 
     PROMPT_TEXT = f"{badge}👤 You> " if badge else "👤 You> "
-    PROMPT_LEN = len(PROMPT_TEXT)
+    PROMPT_LEN = _display_width(PROMPT_TEXT)
     CONT_PROMPT_TEXT = "... "
-    CONT_PROMPT_LEN = len(CONT_PROMPT_TEXT)
+    CONT_PROMPT_LEN = _display_width(CONT_PROMPT_TEXT)
+
+    # Geometry of the last frame we painted, so the next repaint can erase the
+    # whole previous block (not just the current row) and then reposition to
+    # the right column. Without this, shrinking a buffer or editing a wrapped
+    # line leaves stale characters behind.
+    def _terminal_columns() -> int:
+        """Best-effort terminal width across platforms (Windows lacks
+        ``sys.stdout.columns``). Floored so the arithmetic never divides by 0."""
+        try:
+            import shutil as _shutil
+            cols = _shutil.get_terminal_size(fallback=(80, 24)).columns
+        except Exception:
+            cols = getattr(sys.stdout, "columns", None) or 80
+        return max(20, int(cols))
+
+    # Geometry of the last painted frame. ``cursor_row`` is the 0-based row
+    # WITHIN the frame where the caret currently sits — the erase must step
+    # up exactly that many rows, NOT ``rows - 1`` (the caret is usually not on
+    # the frame's last row, so stepping up by rows-1 overshot into the
+    # previously printed transcript and ate those lines).
+    _last_state = {"rows": 0, "logical_lines": 0, "cursor_row": 0}
+
+    def _erase_previous_frame() -> None:
+        rows = _last_state.get("rows", 0)
+        if rows <= 0:
+            sys.stdout.write("\r\033[K")
+            return
+        # The caret sits on ``cursor_row`` inside the frame. Move up to the
+        # frame's FIRST row (cursor_row steps), then clear everything below.
+        steps_up = _last_state.get("cursor_row", rows - 1)
+        if steps_up > 0:
+            sys.stdout.write(f"\033[{steps_up}A")
+        sys.stdout.write("\r")
+        sys.stdout.write("\033[J")
 
     def _draw_line(buffer: str, cursor_pos: int, ghost: str = "", line_index: int = 0):
-        sys.stdout.write("\r\033[K")
-        lines = buffer.split('\n')
+        _erase_previous_frame()
+
+        lines = buffer.split("\n")
+        # Compose every logical line with its prefix + optional ghost text.
+        rendered: list[str] = []
         for i, line in enumerate(lines):
             prefix = PROMPT_TEXT if i == 0 else CONT_PROMPT_TEXT
-            if i > 0:
-                sys.stdout.write("\n")
             if i == line_index and ghost:
-                sys.stdout.write(f"{prefix}{line}\033[90m{ghost}\033[0m")
+                rendered.append(f"{prefix}{line}\033[90m{ghost}\033[0m")
             else:
-                sys.stdout.write(f"{prefix}{line}")
+                rendered.append(f"{prefix}{line}")
 
-        if cursor_pos < len(buffer + ghost):
-            lines_before = buffer[:cursor_pos].count('\n')
-            if lines_before == 0:
-                target_col = PROMPT_LEN + cursor_pos + 1
-            else:
-                col_in_line = cursor_pos - buffer.rfind('\n', 0, cursor_pos) - 1
-                target_col = CONT_PROMPT_LEN + col_in_line + 1
-                sys.stdout.write(f"\033[{lines_before}A")
-            sys.stdout.write(f"\033[{target_col}G")
+        sys.stdout.write("\n".join(rendered))
+
+        # Count how many rows the frame visually occupies (a long logical line
+        # wraps onto several terminal rows — must be accounted for when we move
+        # the cursor back up).
+        columns = _terminal_columns()
+
+        total_rows = 0
+        widths: list[int] = []
+        for entry in rendered:
+            w = _display_width(entry)
+            widths.append(w)
+            total_rows += max(1, (w + columns - 1) // columns)
+
+        # Position the cursor at the requested offset.
+        lines_before = buffer[:cursor_pos].count("\n")
+        if lines_before == 0:
+            col_in_line = cursor_pos
+        else:
+            col_in_line = cursor_pos - buffer.rfind("\n", 0, cursor_pos) - 1
+        prefix_width = PROMPT_LEN if lines_before == 0 else CONT_PROMPT_LEN
+
+        # Width of the target logical line up to the cursor (display cells).
+        target_line_text = lines[lines_before] if lines_before < len(lines) else ""
+        col_display = prefix_width + _display_width(target_line_text[:col_in_line])
+
+        # Rows occupied ABOVE the target line.
+        rows_above = sum(max(1, (widths[k] + columns - 1) // columns) for k in range(lines_before))
+
+        cursor_row = rows_above + col_display // columns
+        cursor_col = col_display % columns
+
+        # We are currently at the last row of the frame; move back up.
+        rows_up = max(0, (total_rows - 1) - cursor_row)
+        if rows_up:
+            sys.stdout.write(f"\033[{rows_up}A")
+        sys.stdout.write("\r")
+        if cursor_col:
+            sys.stdout.write(f"\033[{cursor_col + 1}G")
+        else:
+            sys.stdout.write("\r")
+
+        _last_state["rows"] = total_rows
+        _last_state["logical_lines"] = len(lines)
+        _last_state["cursor_row"] = cursor_row
         sys.stdout.flush()
 
     def _native_prompt_unix() -> str | None:
@@ -3840,8 +4318,10 @@ def _advanced_prompt(
 
         try:
             tty.setraw(fd)
-            sys.stdout.write(PROMPT_TEXT)
-            sys.stdout.flush()
+            # Paint the initial prompt through the width-aware painter so the
+            # frame geometry is registered (first repaint then erases correctly)
+            # and the cursor lands after the wide emoji prefix.
+            _draw_line("", 0)
 
             while True:
                 ch = sys.stdin.read(1)
@@ -3976,8 +4456,9 @@ def _advanced_prompt(
                 return 0
             return buffer[:cursor_pos].count('\n')
 
-        sys.stdout.write(PROMPT_TEXT)
-        sys.stdout.flush()
+        # Paint the initial prompt through the width-aware painter (registers
+        # frame geometry + positions cursor after the wide emoji prefix).
+        _draw_line("", 0)
 
         while True:
             if not msvcrt.kbhit():

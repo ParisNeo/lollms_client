@@ -490,6 +490,45 @@ def parse_tool_call_text(
     return parse_tool_call(opener, inner_body, param_types, repair_json)
 
 
+def _salvage_loose_sibling_params(
+    tool_name: str,
+    tail_text: str,
+    declared: Mapping[str, str],
+) -> Dict[str, Any]:
+    """Recover bare ``<param>…</param>`` tags emitted *outside* the tool call.
+
+    Small models frequently close the ``<tool>…</tool>`` block with an empty
+    body and then emit the actual parameter tags as siblings right after it::
+
+        <tool name="tool_write_file"></tool>
+        <file_name>src/textsel.rs</file_name>
+        <content>//! Text selection model …</content>
+
+    The XML scanner only looks *inside* the tool block, so the call arrives
+    with zero parameters and the required-parameter guard fires — the content
+    is thrown away and the model is re-prompted to emit the exact same shape.
+
+    This helper scans *tail_text* for `<name>…</name>` blocks whose ``name``
+    matches a *declared* parameter of the tool (never an arbitrary tag, so no
+    accidental capture of prose). Returns an empty mapping when nothing
+    matches — the required-parameter guard still gets the final say.
+    """
+    if not tail_text or not declared:
+        return {}
+    found: Dict[str, Any] = {}
+    for tag_name, _attrs, raw_value in _scan_children(tail_text):
+        # Only the exact declared parameter name matches (case-insensitive).
+        canon = next(
+            (n for n in declared if n.lower() == tag_name.lower()),
+            None,
+        )
+        if canon is None or canon in found:
+            continue
+        value = raw_value.strip("\r\n")
+        found[canon] = coerce_param_value(value, declared.get(canon))
+    return found
+
+
 def iter_tool_calls(
     text: str,
     param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
@@ -498,6 +537,11 @@ def iter_tool_calls(
 
     Used by ``LollmsClient.generate_with_tools`` and by hosts that parse a full
     response themselves. Malformed blocks are skipped.
+
+    When a tool call has an empty body but its parameter tags appear as bare
+    siblings immediately after the ``</tool>`` close tag (a common small-model
+    slip), those tags are recovered and bound to the call — see
+    :func:`_salvage_loose_sibling_params`.
     """
     if not isinstance(text, str) or "<tool" not in text.lower():
         return
@@ -515,6 +559,20 @@ def iter_tool_calls(
         types = (param_types_by_tool or {}).get(tool_name) or {}
         parsed = parse_tool_call(opener, inner_body, types)
         if parsed:
+            # ── Loose sibling parameter recovery ──
+            # Only when the in-block parse yielded nothing AND the tool
+            # declares parameters: scan the text between this close tag and
+            # the next opening tag (or end of text). Bound by declared names,
+            # never by arbitrary prose tags.
+            if not parsed.get("parameters") and types:
+                next_open = _TOOL_OPEN_RE.search(text, close_match.end())
+                tail_end = next_open.start() if next_open else len(text)
+                tail = text[close_match.end():tail_end]
+                recovered = _salvage_loose_sibling_params(
+                    tool_name, tail, types
+                )
+                if recovered:
+                    parsed["parameters"] = recovered
             yield parsed
         cursor = close_match.end()
 

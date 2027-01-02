@@ -226,19 +226,157 @@ def _resolve_safe_path(file_name: str) -> Path:
     return target_path
 
 
+def _looks_like_aider_patch(content: str) -> bool:
+    """True when ``content`` carries an Aider SEARCH/REPLACE sentinel pair."""
+    if not content:
+        return False
+    has_search = re.search(r'^\s*<{5,10}\s*SEARCH\b', content, re.MULTILINE | re.IGNORECASE)
+    has_replace = re.search(r'^\s*>{5,10}\s*REPLACE\b', content, re.MULTILINE | re.IGNORECASE)
+    return bool(has_search and has_replace)
+
+
+def _looks_like_truncated_content(content: str, file_name: str) -> Optional[str]:
+    """Return a human-readable diagnosis when ``content`` looks TRUNCATED.
+
+    Small models routinely hit their output-token ceiling mid-tool-call, so
+    the ``content`` string arrives with an unterminated string literal or a
+    body that cuts off mid-line — and the write silently succeeds, leaving an
+    un-parseable file on disk. The model then wastes many rounds re-diagnosing
+    the corruption. Detect the classic tells and hand back an actionable error
+    so the model immediately re-emits the payload (ideally in smaller chunks).
+
+    The heuristics are CONSEVATIVE — we only fire on shapes that are almost
+    always genuinely truncated, never on a valid complete payload:
+
+    * Python files: an ODD number of triple-quoted / triple-single-quoted
+      delimiters (``\"\"\"`` / ``'''``) means an unterminated string literal.
+    * A JSON-ish payload ending without a matching closing brace and the last
+      non-whitespace byte is not a plausible terminator, for JSON/data files.
+    * A very long payload that ends MID-LINE (no trailing ``\\n``) AND whose
+      last line looks like an incomplete construct (open paren, open brace,
+      dangling ``->``/`=`/`,`/``,`` — Rust/C-like code).
+
+    Returns ``None`` for anything that does not look truncated.
+    """
+    if not content:
+        return None
+    ext = Path(file_name).suffix.lower()
+
+    # 1) Unbalanced triple-quoted Python strings (thin-air pattern from the
+    #    rebuild_ui.py failure: `HEAD = r'''...` never closed).
+    if ext in (".py", ".pyw") or content.lstrip().startswith(('"""', "'''")):
+        for delim in ('"""', "'''"):
+            # Count only delimiters NOT inside the other kind of quote;
+            # the blunt parity check is still an excellent tell.
+            if content.count(delim) % 2 == 1:
+                return (
+                    f"Refused to write '{file_name}': the content carries an "
+                    f"UNTERMINATED {delim} string literal — this is the "
+                    f"signature of a payload that was truncated (typically "
+                    f"hitting the model output-token limit mid-tool-call). "
+                    f"Re-emit the COMPLETE file (prefer smaller/2-step writes "
+                    f"or a SEARCH/REPLACE patch against the existing file)."
+                )
+
+    # 2) JSON / JSONC payload with the outer braces never closed.
+    if ext in (".json", ".jsonc"):
+        stripped = content.rstrip()
+        if stripped.startswith("{") and not stripped.endswith("}"):
+            return (
+                f"Refused to write '{file_name}': the JSON payload never "
+                f"closes its outer '}}' — the content looks truncated. "
+                f"Re-emit a complete JSON document."
+            )
+        if stripped.startswith("[") and not stripped.endswith("]"):
+            return (
+                f"Refused to write '{file_name}': the JSON payload never "
+                f"closes its outer ']' — the content looks truncated. "
+                f"Re-emit a complete JSON array."
+            )
+
+    # 3) Large source payloads that cut off mid-line.
+    if len(content) >= 2000 and not content.endswith(("\n", "\r\n")):
+        tail = content.rsplit("\n", 1)[-1].rstrip()
+        if tail and tail[-1] in ",({[.=+-*/:>":
+            return (
+                f"Refused to write '{file_name}': the content is {len(content):,} chars "
+                f"and ends mid-line (…{tail[-40:]!r}) — a payload this shape is "
+                f"almost always truncated by the output-token limit. Re-emit the "
+                f"complete file (or write it in 2 smaller chunks: create then append)."
+            )
+    return None
+
+
 def tool_write_file(file_name: str, content: str) -> Dict[str, Any]:
     """
     Write content to a file in the workspace. Creates parent directories if they do not exist.
 
+    Supports two modes:
+      * FULL WRITE — ``content`` is the complete new file body.
+      * AIDER PATCH — when ``content`` contains ``<<<<<<< SEARCH`` / ``=======`` /
+        ``>>>>>>> REPLACE`` block(s), they are applied as SEARCH/REPLACE hunks
+        against the EXISTING file (the file must already exist). Multiple hunks
+        are allowed. This lets you edit a file without re-emitting the whole thing.
+
     Args:
-        file_name (str): The path of the file to write.
-        content (str): The content to write into the file.
+        file_name (str): The path of the file to write or patch.
+        content (str): Full file content, OR an Aider SEARCH/REPLACE patch block.
     """
     try:
+        # Reject payloads that clearly arrived truncated BEFORE touching disk —
+        # saves the model from having to re-read a corrupted file next round.
+        truncation_error = _looks_like_truncated_content(content, file_name)
+        if truncation_error:
+            return {"success": False, "error": truncation_error, "truncated": True}
+
         target_path = _resolve_safe_path(file_name)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         # Re-verify containment after parent creation (defense in depth).
         _assert_within_base(target_path.resolve(), Path.cwd().resolve(), file_name)
+
+        if _looks_like_aider_patch(content):
+            if not target_path.is_file():
+                return {
+                    "success": False,
+                    "error": (
+                        f"Cannot apply a SEARCH/REPLACE patch to '{file_name}': the file "
+                        f"does not exist yet. To create a new file, send its FULL content "
+                        f"without SEARCH/REPLACE markers."
+                    ),
+                }
+            original = target_path.read_text(encoding="utf-8", errors="ignore")
+            from lollms_client.lollms_artefact.lollms_artefact import ArtefactManager
+            result = ArtefactManager.apply_aider_patch_ex(original, content)
+            if not result.get("success"):
+                return {
+                    "success": False,
+                    "error": (
+                        result.get("user_message")
+                        or result.get("error")
+                        or "SEARCH/REPLACE patch failed."
+                    ),
+                    "reprompt": result.get("reprompt"),
+                    "failed_hunks": result.get("failed_hunks", []),
+                }
+            target_path.write_text(result["content"], encoding="utf-8")
+            applied = result.get("applied_hunks", 0)
+            failed = result.get("failed_hunks", [])
+            if failed:
+                return {
+                    "success": True,
+                    "output": (
+                        f"Patched '{file_name}' — {applied} hunk(s) applied, "
+                        f"{len(failed)} hunk(s) FAILED (partial)."
+                    ),
+                    "partial": True,
+                    "failed_hunks": failed,
+                    "reprompt": result.get("reprompt"),
+                }
+            return {
+                "success": True,
+                "output": f"Patched '{file_name}' — {applied} hunk(s) applied.",
+            }
+
         target_path.write_text(content, encoding="utf-8")
         return {"success": True, "output": f"File '{file_name}' written successfully."}
     except PermissionError as pe:
@@ -281,27 +419,45 @@ def tool_read_file(file_name: str, start_line: Optional[int] = None, end_line: O
         content = target_path.read_text(encoding="utf-8", errors="ignore")
 
         # Optional line-range slice (1-based, inclusive).
+        #
+        # IMPORTANT: models routinely pass an out-of-range or inverted window
+        # (e.g. the file was truncated on disk, so `end_line=1060` lives past
+        # line 242, and `start_line=1030` ends up > the clamped `e`). We must
+        # NOT bounce the call with "Invalid range" — that wastes a round and
+        # usually triggers a follow-up shell call just to count lines. Clamp
+        # defensively: past-EOF start → read the tail window, inverted range
+        # → normalise to a bounded window from `s`, mirroring inspect_text.
         if start_line is not None or end_line is not None:
             lines = content.splitlines()
+            total = len(lines)
             try:
                 s = int(start_line) if start_line is not None else 1
             except (TypeError, ValueError):
                 s = 1
             try:
-                e = int(end_line) if end_line is not None else len(lines)
+                e = int(end_line) if end_line is not None else total
             except (TypeError, ValueError):
-                e = len(lines)
+                e = total
             s = max(1, s)
-            e = min(len(lines), e)
+            if total <= 0:
+                return {"success": True, "output": "", "start_line": 0,
+                        "end_line": 0, "total_lines": 0}
+            # start past EOF → anchor a bounded window at the last lines so
+            # the caller still gets *something* useful (and learns the length).
+            if s > total:
+                s = max(1, total - 49)
+            # clamp end into [s, total]; if a caller sent inverted bounds
+            # (end < start) ignore end and open the standard 50-line window.
+            e = min(total, e)
             if e < s:
-                return {"success": False, "error": f"Invalid range: start_line={start_line} > end_line={end_line}."}
+                e = min(total, s + 49)
             sliced = "\n".join(f"{n}: {lines[n - 1]}" for n in range(s, e + 1))
             return {
                 "success": True,
                 "output": sliced,
                 "start_line": s,
                 "end_line": e,
-                "total_lines": len(lines),
+                "total_lines": total,
             }
 
         return {"success": True, "output": content}

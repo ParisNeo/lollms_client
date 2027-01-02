@@ -7552,14 +7552,22 @@ JSON:"""
         self._token_cache[cache_key] = count
         return count
 
-    def _calculate_context_telemetry(self, stable_prompt: str, history: List[Dict], ws_ctx: str, virtual_history: List) -> Dict[str, int]:
-        """Calculates token consumption per context segment using cached token counts."""
+    def _calculate_context_telemetry(self, stable_prompt: str, history: List[Dict], ws_ctx: str, virtual_history: List, native_tools_schema: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
+        """Calculates token consumption per context segment using cached token counts.
+
+        ``native_tools_schema`` (the JSON ``tools`` array actually forwarded to the
+        provider) is charged to a ``native_tools`` bucket. It lives OUTSIDE the
+        prompt text, so omitting it under-reported fill and let an oversized
+        prompt slip past the compaction gate (e.g. a 286k-token prompt with 57
+        tools looked ~50% full against a 256k window).
+        """
         telemetry = {
             "system_prompt": 0,
             "history": 0,
             "workspace_tree": 0,
             "loaded_contents": 0,
             "virtual_history": 0,
+            "native_tools": 0,
             "total": 0
         }
         if not self.lollms_client:
@@ -7570,6 +7578,14 @@ JSON:"""
 
             for msg in history:
                 telemetry["history"] += self._count_tokens_cached(msg.get("content", ""))
+
+            if native_tools_schema:
+                try:
+                    telemetry["native_tools"] = self._count_tokens_cached(
+                        json.dumps(native_tools_schema, ensure_ascii=False)
+                    )
+                except Exception:
+                    telemetry["native_tools"] = 0
 
             if ws_ctx:
                 if "## Fully Loaded File Contents [C]" in ws_ctx:
@@ -9989,9 +10005,19 @@ JSON:"""
             return ""
 
         profile_path = getattr(self, '_user_profile_path', None)
-        path_hint = (
-            f" (file: {profile_path})" if profile_path is not None else ""
-        )
+        # Never leak an absolute filesystem path into the prompt — show the
+        # workspace-relative tail (`.lollms/lollms_code/USER.md`) so the block
+        # stays portable and privacy-safe.
+        if profile_path is not None:
+            try:
+                from pathlib import Path as _P
+                _pp = _P(str(profile_path))
+                _tail = "/".join(_pp.parts[-3:]) if len(_pp.parts) >= 3 else _pp.name
+                path_hint = f" (file: {_tail})"
+            except Exception:
+                path_hint = ""
+        else:
+            path_hint = ""
         return (
             "\n=== USER PROFILE (PERSISTENT, MUTABLE)" + path_hint + " ===\n"
             "This is what you have LEARNED so far about the user across sessions in THIS project. "
@@ -10226,7 +10252,7 @@ JSON:"""
             operating_protocol = (
                 "\n=== AUTHORITATIVE OPERATING PROTOCOL ===\n"
                 "1. **ACTION FIRST (NO PREAMBLE)**: When performing a task, output the action tag (`<tool>`, `<artifact>`, `<unlock_file>`) as your FIRST tokens. Never write prose checklists explaining what you plan to do.\n"
-                "2. **TERMINATION CONTRACT (<done/>)**: Conclude completed tasks with `<done/>` on a new line. On casual greetings (e.g. 'hi'), reply conversationally and finish with `<done/>`.\n"
+                "2. **TERMINATION CONTRACT (<done/>)**: Conclude completed tasks with `<done/>` on a new line. On casual greetings (e.g. 'hi'), reply conversationally and finish with `<done/>`. This is ENFORCED — every finished turn must end with `<done/>`.\n"
                 "3. **PASSIVE MEMORY BOUNDARY**: Memories provide passive background facts only. Your active objective is determined exclusively by the latest user message.\n"
                 "4. **SURGICAL PATCHES**: For existing files, use Aider SEARCH/REPLACE patches with exact verbatim lines.\n"
                 "5. **SCRATCHPAD DISCOVERY LOGGING (MANDATORY)**: After every tool call that returns new information, append a concise 1-2 line summary of the key finding to your scratchpad using `<scratchpad_append>`. Old tool outputs are progressively compacted out of your history; the scratchpad is the only durable record of what you discovered.\n"
@@ -10343,6 +10369,23 @@ JSON:"""
                 "Do NOT emit `<tool>` XML tags — the runtime handles invocation.\n"
             )
             cap_lines.append("=== END CAPABILITIES ===\n")
+            # Shared tool-handling doctrine — same rules as the discussion path
+            # so the model is not given a LESS capable contract on the higher-
+            # level agentic API. Kept verbatim and short.
+            cap_lines.append("=== PRIORITY POLICY ===")
+            cap_lines.append("1. ALWAYS prefer <artifact> over <lollms_inline>. Widgets = brief demos only. Games/apps MUST be artifacts.")
+            cap_lines.append("2. NEVER use <lollms_form> to delay work. Implement with sensible defaults.")
+            cap_lines.append("3. Target files matching the user request domain.")
+            cap_lines.append("")
+            cap_lines.append("=== TOOL FAILURE RECOVERY PROTOCOL (MANDATORY) ===")
+            cap_lines.append("When a tool call returns an error or fails, you MUST adapt — never repeat blindly:")
+            cap_lines.append("1. **NEVER RETRY AN IDENTICAL CALL**: Calling the same tool with the exact same parameters that just failed is FORBIDDEN. It will fail again and wastes a round.")
+            cap_lines.append("2. **ANALYZE BEFORE RETRYING**: Read the error message carefully. Identify the cause (wrong name, missing project, unloaded resource, malformed syntax) and fix THAT specific cause in your next call.")
+            cap_lines.append("3. **SWITCH STRATEGY**: If the same goal fails twice with corrected parameters, switch to a DIFFERENT tool or approach entirely (e.g. if a file read fails because the path is wrong, use tool_list_files to find the exact path, or operate on the workspace file directly).")
+            cap_lines.append("4. **ESCALATE AFTER 2 FAILURES**: After two consecutive failed attempts on the same goal, STOP and report the blocker to the user with what you tried and what you need from them. Do not loop.")
+            cap_lines.append("5. **VERIFY RESOURCE IDENTIFIERS**: Before calling a tool that takes a project/file/resource name, confirm the identifier exists (use a listing tool first if unsure).")
+            cap_lines.append("=== END TOOL FAILURE RECOVERY PROTOCOL ===")
+            cap_lines.append("")
             tool_desc = "\n".join(cap_lines)
             ASCIIColors.debug(
                 f"[{self.name}] Native tool calling active — rendering capability hint "
@@ -10959,7 +11002,7 @@ JSON:"""
         max_reasoning_steps: Optional[int] = None,
         temperature: float = 0.7,
         n_predict: Optional[int] = None,
-        enable_artefacts: bool = True,
+        enable_artefacts: bool = False,
         use_internal_history: bool = True,
         enable_workspace_tools: bool = True,
         enable_shell: bool = False,
@@ -11542,7 +11585,20 @@ JSON:"""
             base_conversation = []
             
 
-        telemetry = self._calculate_context_telemetry(stable_system_prompt, base_conversation, ws_ctx or "", [])
+        # Native tool schema (forwarded to the provider as ``tools``) lives
+        # outside the prompt text; compute it once so every telemetry pass below
+        # charges its tokens (otherwise a 50+ tool turn under-reports fill).
+        _telemetry_native_schema = None
+        try:
+            if _native_tools_enabled and active_tools:
+                _telemetry_native_schema = self.lollms_client.llm.tools_specs_to_openai_schema(active_tools)
+        except Exception:
+            _telemetry_native_schema = None
+
+        telemetry = self._calculate_context_telemetry(
+            stable_system_prompt, base_conversation, ws_ctx or "", [],
+            native_tools_schema=_telemetry_native_schema,
+        )
         telemetry_block = self._build_telemetry_block(telemetry)
 
         if telemetry.get("total", 0) > 0 and telemetry.get("fill_percentage", 0) > 90.0:
@@ -11563,7 +11619,10 @@ JSON:"""
                         self._execute_context_visibility("lock_file", "\n".join(loaded_files))
                         object.__setattr__(self, '_last_ws_sync_time', 0.0)
                         ws_ctx = self._build_workspace_context_block()
-                        telemetry = self._calculate_context_telemetry(stable_system_prompt, base_conversation, ws_ctx or "", [])
+                        telemetry = self._calculate_context_telemetry(
+                            stable_system_prompt, base_conversation, ws_ctx or "", [],
+                            native_tools_schema=_telemetry_native_schema,
+                        )
                         telemetry_block = self._build_telemetry_block(telemetry)
                 except Exception as emergency_err:
                     ASCIIColors.warning(f"[{self.name}] Emergency context recovery failed: {emergency_err}")
@@ -11803,7 +11862,8 @@ JSON:"""
             pre_gen_telemetry = self._calculate_context_telemetry(
                 stable_system_prompt, base_conversation,
                 self._build_workspace_context_block() if hasattr(self, '_build_workspace_context_block') else "",
-                virtual_history
+                virtual_history,
+                native_tools_schema=_telemetry_native_schema,
             )
             pre_gen_fill = pre_gen_telemetry.get("fill_percentage", 0.0)
 
@@ -11914,7 +11974,8 @@ JSON:"""
                 # Re-calculate workspace context block and telemetry after compaction
                 ws_ctx = self._build_workspace_context_block() if hasattr(self, '_build_workspace_context_block') else ""
                 pre_gen_telemetry = self._calculate_context_telemetry(
-                    stable_system_prompt, base_conversation, ws_ctx, virtual_history
+                    stable_system_prompt, base_conversation, ws_ctx, virtual_history,
+                    native_tools_schema=_telemetry_native_schema,
                 )
                 pre_gen_fill = pre_gen_telemetry.get("fill_percentage", 0.0)
                 ASCIIColors.info(f"[{self.name}] ✅ Post-compaction context fill: {pre_gen_fill:.1f}% ({pre_gen_telemetry.get('total', 0):,} tokens).")
@@ -14320,8 +14381,17 @@ JSON:"""
                 if raw_round_text.strip():
                     virtual_history.append(SimpleNamespace(sender_type="assistant", content=ss.get_clean_text()))
 
-            if not text_is_repetitive and stripped_round_text:
-                object.__setattr__(self, '_consecutive_stall_count', 0)
+            # NOTE: the consecutive-stall counter is deliberately NOT reset on
+            # prose-only rounds here. It used to reset whenever `stripped_round_text`
+            # was non-empty, which undid the increment the mid-task interceptor had
+            # just applied (it runs above this line) — so a model that kept emitting
+            # "I'll write the module now" reset the counter every single stall and the
+            # escalation (>=4 → hard break) never fired. Observed in the acrobat_clone
+            # session: consecutive stuck at 1 for rounds 10/18/21/23, then the loop
+            # ended at round 26 with no work done. A healthy round is always followed
+            # by accruing an action (the `elif` block above resets the counter). A
+            # round that WOULD have been healthy without an action is exactly the
+            # stall case the counter exists to detect.
 
             ctx_health = self._calculate_context_fill(stable_system_prompt, base_conversation, virtual_history, raw_round_text)
 

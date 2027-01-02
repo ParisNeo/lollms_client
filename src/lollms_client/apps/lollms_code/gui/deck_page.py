@@ -486,16 +486,23 @@ def _render_workspace_card(ws: Dict[str, Any], prefs: GuiPrefs, on_change) -> No
 
 
 def _open_workspace(ws: Dict[str, Any], prefs: GuiPrefs) -> None:
-    p = str(Path(ws["path"]).resolve())
-    if not Path(p).exists():
-        ui.notify(f"Directory does not exist: {p}", type="negative")
-        return
+    import logging as _logging
+    _log = _logging.getLogger("lollms_code.gui")
+    try:
+        p = str(Path(ws["path"]).resolve())
+        _log.info(f"[LOLLMS_DEBUG] _open_workspace -> {p}")
+        if not Path(p).exists():
+            ui.notify(f"Directory does not exist: {p}", type="negative")
+            return
 
-    prefs.workspace_path = p
-    ws["last_opened"] = datetime.now().isoformat()
-    prefs.save()
-    ui.notify(f"Opening workspace '{ws.get('name')}'...", type="positive")
-    ui.navigate.to("/chat")
+        prefs.workspace_path = p
+        ws["last_opened"] = datetime.now().isoformat()
+        prefs.save()
+        ui.notify(f"Opening workspace '{ws.get('name')}'...", type="positive")
+        ui.navigate.to("/chat")
+    except Exception:
+        _log.exception("[LOLLMS_DEBUG] _open_workspace FAILED")
+        raise
 
 
 def _open_edit_dialog(ws: Dict[str, Any], prefs: GuiPrefs, on_change) -> None:

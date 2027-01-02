@@ -1140,6 +1140,39 @@ class LollmsLLMBinding(LollmsBaseBinding):
     # so every binding surfaces the SAME diagnostic for the SAME root cause.
     _TOOL_SERVER_ERROR_SIGNATURES: List[Tuple[str, str]] = [
         (
+            "maximum context length",
+            (
+                "The request EXCEEDS the model's context window (prompt too "
+                "long). This is NOT a tool-calling misconfiguration. Fixes:\n"
+                "  • Reduce the prompt size: trim/compact the conversation "
+                "history, drop old tool results, or reduce the number of "
+                "mounted tools/toolsets for this turn.\n"
+                "  • Verify the model's real context length: some endpoints "
+                "cap input at a smaller value than advertised.\n"
+                "  • Lower `n_predict` if it is reserving output tokens out of "
+                "the same window.\n"
+                "  • Consider RAG/summarisation of long artefacts instead of "
+                "sending them verbatim."
+            ),
+        ),
+        (
+            "context_length_exceeded",
+            (
+                "The request EXCEEDS the model's context window (prompt too "
+                "long). Trim the conversation history, reduce mounted tools/"
+                "toolsets, or lower `n_predict`. This is a size limit, not a "
+                "tool-calling capability problem."
+            ),
+        ),
+        (
+            "input_tokens",
+            (
+                "The request EXCEEDS the model's maximum input tokens. "
+                "Reduce the prompt size (shorter history / fewer tools) or "
+                "use a model with a larger context window."
+            ),
+        ),
+        (
             '"auto" tool choice requires --enable-auto-tool-choice',
             (
                 "vLLM was launched WITHOUT tool-calling support. "
@@ -1180,6 +1213,54 @@ class LollmsLLMBinding(LollmsBaseBinding):
                 "  2. The model's chat template does not expose the tools "
                 "array (llama.cpp / Ollama need a tool-capable template).\n"
                 "Check the server log for the actual tool-parsing messages."
+            ),
+        ),
+        (
+            "image",
+            (
+                "The server rejected the IMAGE content in the request even "
+                "though the profile is marked vision-capable. This is a "
+                "SERVER-SIDE multimodal misconfiguration, not a client payload "
+                "shape problem. Check:\n"
+                "  1. vLLM: the server was launched with the multimodal flags "
+                "(e.g. `--limit-mm-per-prompt image=1` and the correct "
+                "`--chat-template` / `--mm-processor-kwargs` for the VL model; "
+                "remote repo must be fetched with `--allowed-local-media-path` "
+                "if using data URLs).\n"
+                "  2. The chat template must accept `content` as a list of "
+                "`{\"type\":\"image_url\",\"image_url\":{\"url\":...}}` blocks "
+                "— some templates only accept image parts when `tools` is "
+                "absent. Try disabling tool calling for image turns.\n"
+                "  3. The data URL mime/format must be one the model accepts "
+                "(PNG/JPEG); very large base64 payloads may exceed a size cap."
+            ),
+        ),
+        (
+            "vision",
+            (
+                "The server reported a vision/multimodal capability error. "
+                "Confirm the endpoint actually routes this model as a VL model "
+                "(vLLM `--chat-template` + multimodal flags, or the upstream "
+                "provider's vision endpoint) and that `tools` is not combined "
+                "with image input on a template that forbids it."
+            ),
+        ),
+        (
+            "multimodal",
+            (
+                "The server rejected the multimodal payload. Verify the "
+                "endpoint's multimodal support (chat template, multimodal "
+                "launch flags, and whether `tools` may be combined with "
+                "image input)."
+            ),
+        ),
+        (
+            "unsupported content type",
+            (
+                "The server rejected a content block type. Image/video parts "
+                "must use `image_url`/`video_url` blocks; some templates "
+                "reject them entirely and need the endpoint's vision mode "
+                "enabled."
             ),
         ),
     ]

@@ -10811,7 +10811,7 @@ class ChatMixin:
         enable_powerbi:               bool = False,
         enable_outlook:               bool = False,
         enable_office_files:          bool = False,
-        enable_artefacts:             bool = True,
+        enable_artefacts:             bool = False,
         enable_memory:                bool = False,
         enable_episodic_memory:       bool = False,  # 🆕 NEW: Control episodic memory saving
         enable_auto_dream:            bool = False,
@@ -10835,7 +10835,7 @@ class ChatMixin:
         
         enable_code_execution:        bool = False,
         dynamic_effort:               bool = False,
-        enforce_end_tag:              bool = False,
+        enforce_end_tag:              bool = True,
         builtin_tools_activation_list: Optional[List[str]] = None,
         compact_workspace_tree:       bool = False,
 
@@ -11446,9 +11446,21 @@ class ChatMixin:
             if handle_instructions:
                 extra_instructions += handle_instructions
 
-        # Memory Instructions (only if memory is enabled AND memory manager exists)
+        # Memory Instructions (only if memory is enabled AND memory manager exists).
+        # Also append the shared tiered-memory doctrine (global / personality /
+        # project scopes + <finding> semantics) so the discussion path teaches the
+        # SAME memory contract as LollmsPersonality.chat(), instead of leaving the
+        # model with two different memory models depending on the call site.
         if enable_memory and _mm:
             extra_instructions += _mm.build_system_instructions()
+        if enable_memory:
+            try:
+                from lollms_client.lollms_tiered_memory import build_finding_instructions as _bfi
+                _tiered_block = _bfi()
+                if _tiered_block and "PERSISTENT TIERED MEMORY" not in extra_instructions:
+                    extra_instructions += _tiered_block
+            except Exception:
+                pass
 
         # Dynamic Reasoning Effort Instructions
         if dynamic_effort:
@@ -13912,10 +13924,50 @@ class ChatMixin:
                     gen_kwargs["reasoning_effort"] = active_reasoning_effort
                     gen_kwargs["think"] = active_think_flag
 
-            # ── 📊 CONTEXT FILL TELEMETRY & AUTO-COMPACTION GATE (CACHED O(1) LOOKUP) ──
+            # ── CONTEXT FILL TELEMETRY & AUTO-COMPACTION GATE (CACHED O(1) LOOKUP) ──
+            # Count the WHOLE assembled context via get_context_status (the single
+            # source of truth: system prompt + data zone + artefacts + memory +
+            # personality overlay + NATIVE TOOL SCHEMA + tool-protocol overhead).
+            # The previous loop only summed message TEXT, so a turn with dozens of
+            # mounted tools (whose JSON schema is charged to the model but never
+            # appeared in `messages_list`) under-reported fill — e.g. a 286k-token
+            # prompt vs a 256k window looked ~50% full, so neither compaction gate
+            # fired and the server answered with a 400 context overflow. Fall back
+            # to the message-text sum only if the status call itself fails.
             try:
                 total_tokens = 0
+                _status_ok = False
                 if self.lollmsClient:
+                    try:
+                        _ctx_status = self.get_context_status(
+                            branch_tip_id=current_branch_tip,
+                            personality=getattr(self, "_active_personality", None),
+                            native_tools_schema=native_tools_schema,
+                        )
+                        _ct = _ctx_status.get("current_tokens") if isinstance(_ctx_status, dict) else None
+                        if isinstance(_ct, (int, float)) and _ct > 0:
+                            total_tokens = int(_ct)
+                            _status_ok = True
+                        # get_context_status walks the PERSISTED branch only and
+                        # has no knowledge of this turn's in-flight
+                        # ``virtual_history`` (the accumulated tool results that
+                        # ``export()`` merges into the live request). Without
+                        # adding its tokens the fill check is blind to the very
+                        # payload that overflows the window — a heavy tool turn
+                        # reported 25% (64k) while the real request was 286k.
+                        if virtual_history:
+                            for _vh in virtual_history:
+                                _vh_content = (
+                                    _vh.get("content", "")
+                                    if isinstance(_vh, dict)
+                                    else getattr(_vh, "content", "")
+                                )
+                                if _vh_content:
+                                    total_tokens += self._count_msg_tokens_cached(str(_vh_content))
+                    except Exception as _cs_exc:
+                        _dbg(f"[Context] get_context_status failed, using text sum: {_cs_exc}")
+
+                if not _status_ok and self.lollmsClient:
                     for msg in messages_list:
                         content = msg.get("content", "") if isinstance(msg, dict) else ""
                         if isinstance(content, str):
@@ -13932,6 +13984,22 @@ class ChatMixin:
                 if max_ctx > 1:
                     fill_pct = (total_tokens / max_ctx) * 100.0
                     _dbg(f"[Context] Round {round_count} fill: {total_tokens}/{max_ctx} tokens ({fill_pct:.1f}%)")
+                    # [LOLLMS_DEBUG] TEMP diagnostic — always on so the operator
+                    # can see the real fill, the tool count, and whether the
+                    # virtual_history gate would allow compaction. Remove once
+                    # the compaction-gate behaviour is confirmed.
+                    try:
+                        ASCIIColors.info(
+                            f"[LOLLMS_DEBUG][ContextFill] round={round_count} "
+                            f"total_tokens={total_tokens} max_ctx={max_ctx} "
+                            f"fill_pct={fill_pct:.1f} status_ok={_status_ok} "
+                            f"n_tools={len(native_tools_schema or [])} "
+                            f"len_virtual_history={len(virtual_history)} "
+                            f"compaction_threshold={thresh_pct:.0f} "
+                            f"history_gate_open={len(virtual_history) > 4}"
+                        )
+                    except Exception:
+                        pass
 
                     norm_thresh = context_compaction_threshold if context_compaction_threshold <= 1.0 else context_compaction_threshold / 100.0
                     thresh_pct = norm_thresh * 100.0
@@ -14145,6 +14213,45 @@ class ChatMixin:
                         _native_call_kwargs["max_tool_rounds"] = _MAX_TOOL_ROUNDS_CEILING
                     else:
                         _native_call_kwargs["max_tool_rounds"] = int(resolved_max_rounds)
+                # ── ALWAYS-ON CONTEXT FILL DIAGNOSTIC ────────────────────
+                # Surfaces a persistent under-count (e.g. gate sees 64k while
+                # the real request is 286k). Prints the SIX numbers needed to
+                # locate the missing zone. Cheap: memoised token counts.
+                try:
+                    _diag_msg_tokens = 0
+                    for _dm in messages_list or []:
+                        _dc = _dm.get("content", "") if isinstance(_dm, dict) else ""
+                        if isinstance(_dc, str):
+                            _diag_msg_tokens += self._count_msg_tokens_cached(_dc)
+                        elif isinstance(_dc, list):
+                            for _dp in _dc:
+                                if isinstance(_dp, dict) and _dp.get("type") == "text":
+                                    _diag_msg_tokens += self._count_msg_tokens_cached(_dp.get("text", ""))
+                    _diag_vh_tokens = 0
+                    for _dh in (virtual_history or []):
+                        _dhc = _dh.get("content", "") if isinstance(_dh, dict) else getattr(_dh, "content", "")
+                        if _dhc:
+                            _diag_vh_tokens += self._count_msg_tokens_cached(str(_dhc))
+                    _diag_tools_tokens = 0
+                    if native_tools_schema:
+                        try:
+                            _diag_tools_tokens = self._count_msg_tokens_cached(
+                                json.dumps(native_tools_schema, ensure_ascii=False)
+                            )
+                        except Exception:
+                            _diag_tools_tokens = 0
+                    ASCIIColors.info(
+                        f"[LOLLMS_DEBUG][ContextFill] round={round_count} "
+                        f"status_total={total_tokens} messages_list={_diag_msg_tokens} "
+                        f"virtual_history={_diag_vh_tokens} tools={_diag_tools_tokens} "
+                        f"max_ctx={max_ctx} "
+                        f"status_fill_pct={((total_tokens / max_ctx) * 100.0) if max_ctx else 0.0:.1f} "
+                        f"real_fill_pct={((( _diag_msg_tokens + _diag_tools_tokens) / max_ctx) * 100.0) if max_ctx else 0.0:.1f} "
+                        f"n_tools={len(native_tools_schema or [])} len_vh={len(virtual_history or [])}"
+                    )
+                except Exception as _diag_err:
+                    ASCIIColors.info(f"[LOLLMS_DEBUG][ContextFill] diag failed: {_diag_err}")
+
                 gen_res = self.lollmsClient.generate_from_messages(
                     messages=messages_list,
                     images=round_images if round_images else None,
@@ -17164,6 +17271,15 @@ class ChatMixin:
                                 f"   c) Provide your final analysis answer.\n"
                                 f"   Do NOT run another SQL query unless you need genuinely different data.\n"
                             )
+                            if tool_name == "tool_execute_python_data_query":
+                                next_step_guidance += (
+                                    "6b. 🚧 **DATA-QUERY TOOL BOUNDARY**: `tool_execute_python_data_query` "
+                                    "is ONLY for querying structured DATA (CSV/XLSX/JSON/SQLite/SQL). "
+                                    "It is NOT a file reader or editor — never use it to read or edit "
+                                    "source code, config, docs, HTML/CSS/JS or any project file. "
+                                    "For those, use `tool_read_file` / `tool_list_files` / "
+                                    "`tool_write_file` / the document tools.\n"
+                                )
                         elif tool_name in ("tool_execute_python_code", "tool_execute_python_file", "tool_create_and_execute_python_file"):
                             next_step_guidance = (
                                 f"6. 🐍 **CODE EXECUTION & FILE ORIENTATION**: Three complementary tools exist:\n"

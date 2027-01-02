@@ -540,8 +540,30 @@ class LollmsBinding(LollmsLLMBinding):
         self.default_completion_format = kwargs.get(
             "default_completion_format", ELF_COMPLETION_FORMAT.Chat
         )
-        self.glm_image_embedding = kwargs.get("glm_image_embedding", False)
-        self.video_enabled = kwargs.get("video_enabled", False)
+        # ---- MODEL-LEVEL capability defaults (fallback only) --------------
+        # ``glm_image_embedding``, ``video_enabled`` and
+        # ``supported_reasoning_efforts`` are MODEL parameters: they describe a
+        # specific model's modality / reasoning capabilities and belong in the
+        # model profile (``model_input_parameters`` of description.yaml),
+        # NOT in the binding's server-level config (``global_input_parameters``).
+        # ``lollms_core`` applies the profile values right after the binding
+        # is built via ``setattr(binding, "glm_image_embedding", ...)`` etc.
+        #
+        # We still read them here so that a binding constructed DIRECTLY
+        # (standalone script / docs example, no profile layer) has sane
+        # defaults and never raises AttributeError — but the binding's YAML
+        # no longer advertises them, so the configuration UI routes them to
+        # the model profile where they belong.
+        self.glm_image_embedding = bool(kwargs.get("glm_image_embedding", False))
+        self.vision_enabled = bool(kwargs.get("vision_enabled", False))
+        self.video_enabled = bool(kwargs.get("video_enabled", False))
+        # ``supported_reasoning_efforts``: same story — model capability, not
+        # server capability. Kept as a fallback for direct construction.
+        # Records the exception from the most recent streamed-tools
+        # non-stream fallback so the caller can classify a known, actionable
+        # rejection (e.g. a context-window overflow) instead of silently
+        # reporting an empty tool round.
+        self._last_fallback_error: Optional[Exception] = None
 
         raw_efforts = kwargs.get("supported_reasoning_efforts")
         if isinstance(raw_efforts, str) and raw_efforts.strip():
@@ -2463,6 +2485,12 @@ class LollmsBinding(LollmsLLMBinding):
         Returns ``(content, native_tool_calls, reasoning)`` on success, or
         ``None`` when the retry was rejected/raised and the caller must fall
         back to its own empty handling. Never raises.
+
+        On failure the exception is recorded on ``self._last_fallback_error``
+        so the caller can classify a KNOWN, actionable rejection (notably a
+        context-window overflow) and surface it instead of silently returning
+        an empty tool round — which would otherwise be mis-reported as a
+        tool-calling misconfiguration.
         """
         retry_params = dict(params)
         retry_params["stream"] = False
@@ -2481,8 +2509,10 @@ class LollmsBinding(LollmsLLMBinding):
                     '', content, flags=re.IGNORECASE,
                 ).strip()
 
+            self._last_fallback_error = None
             return content, native_calls, reasoning
         except Exception as e:
+            self._last_fallback_error = e
             ASCIIColors.warning(
                 f"[LollmsBinding._non_stream_fallback_for_streamed_tools] "
                 f"Retry rejected: {e}"
@@ -2881,6 +2911,18 @@ class LollmsBinding(LollmsLLMBinding):
         if extra_kwargs.get("extra_body") and isinstance(extra_kwargs["extra_body"], dict):
             params.setdefault("extra_body", {}).update(extra_kwargs["extra_body"])
 
+        # Declare vision capability on the wire when the profile asserts it.
+        # Some LoLLMs / OpenAI-compatible servers resolve per-model capability
+        # from their own registry ("text-only family" match) and ignore the
+        # client profile — an explicit per-request hint is the only lever a
+        # client has. Compliant servers silently ignore unknown extra_body
+        # fields, so this is a free shot at overriding a stale server-side
+        # classification (e.g. a brand-new DeepSeek-VL variant the server
+        # still buckets under its text-only family).
+        if getattr(self, "vision_enabled", False):
+            _eb = params.setdefault("extra_body", {})
+            _eb.setdefault("vision_enabled", True)
+
         if self.check_is_vllm():
             extra_body = params.setdefault("extra_body", {})
             effective_top_k = top_k if top_k is not None else extra_kwargs.get("top_k")
@@ -2915,6 +2957,38 @@ class LollmsBinding(LollmsLLMBinding):
                 completion = self.client.chat.completions.create(**params)
             except Exception as ex:
                 trace_exception(ex)
+                # Surface the server's actual error body — a bare traceback
+                # hides the 400 reason (e.g. malformed multimodal payload).
+                _err_body = getattr(ex, "body", None)
+                _err_text = str(ex)
+                _err_lower = (_err_text + " " + str(_err_body)).lower()
+                ASCIIColors.warning(
+                    f"[LollmsBinding._generate_one_round] Model call failed "
+                    f"({type(ex).__name__}): {_err_text}"
+                )
+                if _err_body is not None:
+                    ASCIIColors.warning(
+                        f"[LollmsBinding._generate_one_round] Server error body: {_err_body}"
+                    )
+
+                # Does this payload carry image/video content blocks?
+                _has_media = any(
+                    isinstance(m, dict) and isinstance(m.get("content"), list) and any(
+                        isinstance(p, dict) and p.get("type") in (
+                            "image_url", "input_image", "video_url", "input_video", "video",
+                        )
+                        for p in m["content"]
+                    )
+                    for m in openai_messages
+                )
+                _media_rejected = isinstance(ex, openai.BadRequestError) and (
+                    _has_media
+                    or any(k in _err_lower for k in (
+                        "image", "vision", "multimodal", "media",
+                        "content type", "content_type", "unsupported content",
+                    ))
+                )
+
                 if (
                     isinstance(ex, openai.NotFoundError)
                     and "Function" in str(ex)
@@ -2927,6 +3001,219 @@ class LollmsBinding(LollmsLLMBinding):
                     params.pop("tools", None)
                     params.pop("tool_choice", None)
                     completion = self.client.chat.completions.create(**params)
+                elif _media_rejected:
+                    # The remote endpoint rejected a MULTIMODAL payload. The
+                    # profile may well be vision-capable (e.g. DeepSeekV4.1Flash
+                    # with vision_enabled=True) — the most common server-side
+                    # causes are (a) an order-sensitive VL chat template that
+                    # wants the image block BEFORE the text, and (b) a template
+                    # that forbids combining image parts with `tools`.
+                    #
+                    # Hardening ladder (each step re-issues ONE request, so at
+                    # most three attempts total):
+                    #   1. Reorder media inside each content array (image-first
+                    #      when glm_image_embedding is off, text-first when on)
+                    #      — fixes order-sensitive templates.
+                    #   2. If tools were sent, retry with the tools dropped —
+                    #      fixes templates that reject tools+image together.
+                    #   3. As a LAST resort strip media to text-only so the
+                    #      agent keeps working — with a loud warning that the
+                    #      server, not the client, rejected a vision payload.
+                    def _reorder_media(
+                        msgs: List[Dict[str, Any]], image_first: bool
+                    ) -> List[Dict[str, Any]]:
+                        out: List[Dict[str, Any]] = []
+                        for m in msgs:
+                            if not isinstance(m, dict):
+                                out.append(m)
+                                continue
+                            c = m.get("content")
+                            if not isinstance(c, list):
+                                out.append(m)
+                                continue
+                            texts = [
+                                p for p in c
+                                if isinstance(p, dict) and p.get("type") == "text"
+                            ]
+                            media = [
+                                p for p in c
+                                if isinstance(p, dict) and p.get("type") not in (None, "text")
+                            ]
+                            if not media:
+                                out.append(m)
+                                continue
+                            nm = dict(m)
+                            nm["content"] = (media + texts) if image_first else (texts + media)
+                            out.append(nm)
+                        return out
+
+                    # A definitive capability verdict from the server (the model
+                    # simply cannot take images) is NOT a payload-shape problem:
+                    # reordering blocks or dropping tools cannot fix it. Detect it
+                    # and skip straight to the text-only fallback — avoids 3 futile
+                    # calls and a misleading "declared vision-capable" note.
+                    _capability_rejected = any(k in _err_lower for k in (
+                        "not vision-capable", "not vision capable",
+                        "text-only family", "text only family",
+                        "does not support image", "does not support vision",
+                        "doesn't support images", "model is text-only",
+                        "no vision support",
+                    ))
+
+                    # The client profile may assert vision support even though
+                    # the server's own registry classified the model text-only
+                    # (e.g. a brand-new DeepSeek-VL variant the server still
+                    # buckets under its "DeepSeek-text" family). When the user
+                    # explicitly declared ``vision_enabled=True`` on the profile
+                    # we must TRUST that assertion: run the full hardening ladder
+                    # (reorder → drop tools → media-as-URI text) before conceding
+                    # and silently stripping the image. Only a client that did
+                    # NOT declare vision falls straight through to the text-only
+                    # fallback on a server capability verdict.
+                    _client_declares_vision = bool(getattr(self, "vision_enabled", False))
+                    _fast_reject = _capability_rejected and not _client_declares_vision
+                    if _capability_rejected and _client_declares_vision:
+                        ASCIIColors.warning(
+                            "[LollmsBinding._generate_one_round] The server "
+                            "classified this model as text-only, but the client "
+                            "profile declares vision_enabled=True. Honouring the "
+                            "client declaration and trying the full multimodal "
+                            "hardening ladder (reorder → drop tools → media-as-URI)."
+                        )
+
+                    _retry_ok = False
+                    #  Step 1: reorder media (toggle the text/media order) 
+                    try:
+                        if _fast_reject:
+                            raise RuntimeError("server rejected model as non-vision")
+                        _reordered = _reorder_media(
+                            params.get("messages", []),
+                            image_first=not self.glm_image_embedding,
+                        )
+                        ASCIIColors.warning(
+                            "[LollmsBinding._generate_one_round] Server rejected "
+                            "the multimodal payload; retrying with the media "
+                            "block reordered "
+                            f"({'image-first' if not self.glm_image_embedding else 'text-first'})."
+                        )
+                        completion = self.client.chat.completions.create(
+                            **{**params, "messages": _reordered}
+                        )
+                        _retry_ok = True
+                    except Exception as _order_ex:
+                        _order_lower = str(_order_ex).lower()
+
+                        #  Step 2: image+tools incompatibility → drop tools 
+                        if params.get("tools") and _has_media and not _fast_reject:
+                            try:
+                                ASCIIColors.warning(
+                                    "[LollmsBinding._generate_one_round] Reordered "
+                                    "media retry also failed; retrying WITHOUT the "
+                                    "tools array (some VL chat templates forbid "
+                                    "tools + image together)."
+                                )
+                                _no_tools_params = dict(params)
+                                _no_tools_params.pop("tools", None)
+                                _no_tools_params.pop("tool_choice", None)
+                                completion = self.client.chat.completions.create(
+                                    **_no_tools_params
+                                )
+                                _retry_ok = True
+                            except Exception as _nt_ex:
+                                _order_lower = str(_nt_ex).lower()
+
+                        #  Step 3: last resort — strip media to text-only 
+                        if not _retry_ok:
+                            _stripped_messages: List[Dict[str, Any]] = []
+                            _dropped_media = 0
+                            for _m in params.get("messages", []):
+                                if not isinstance(_m, dict):
+                                    _stripped_messages.append(_m)
+                                    continue
+                                _c = _m.get("content")
+                                if isinstance(_c, list):
+                                    _texts = [
+                                        p.get("text", "") for p in _c
+                                        if isinstance(p, dict) and p.get("type") == "text"
+                                    ]
+                                    _media_here = sum(
+                                        1 for p in _c
+                                        if isinstance(p, dict) and p.get("type") in (
+                                            "image_url", "input_image",
+                                            "video_url", "input_video", "video",
+                                        )
+                                    )
+                                    _dropped_media += _media_here
+                                    _joined = "\n".join(t for t in _texts if t and t.strip())
+                                    if _media_here:
+                                        if _capability_rejected:
+                                            _note = (
+                                                f"[{_media_here} media attachment(s) omitted — "
+                                                f"the SERVER reports this model is text-only / "
+                                                f"not vision-capable. If the model does support "
+                                                f"vision, declare it as vision-capable in the "
+                                                f"server's model profile/registry — the client "
+                                                f"already sent a valid multimodal payload"
+                                                + (
+                                                    " and tried the full hardening ladder "
+                                                    "(media reorder → drop tools → media-as-URI)."
+                                                    if _client_declares_vision else "."
+                                                )
+                                                + "]"
+                                            )
+                                        else:
+                                            _note = (
+                                                f"[{_media_here} media attachment(s) omitted — "
+                                                f"the server rejected the image payload. The "
+                                                f"likely cause is a SERVER-side multimodal "
+                                                f"misconfig (chat template / multimodal launch "
+                                                f"flag), not the client.]"
+                                            )
+                                        _joined = (_joined + "\n" + _note) if _joined else _note
+                                    _new_m = dict(_m)
+                                    _new_m["content"] = _joined
+                                    _stripped_messages.append(_new_m)
+                                else:
+                                    _stripped_messages.append(_m)
+                            if _dropped_media:
+                                if _capability_rejected:
+                                    _ladder_note = (
+                                        " (the client profile asserts vision_enabled=True "
+                                        "and the full hardening ladder was tried)"
+                                        if _client_declares_vision else ""
+                                    )
+                                    ASCIIColors.warning(
+                                        f"[LollmsBinding._generate_one_round] The "
+                                        f"SERVER reports this model is NOT vision-"
+                                        f"capable — falling back to TEXT-ONLY "
+                                        f"(dropped {_dropped_media} media block(s))"
+                                        f"{_ladder_note}. "
+                                        f"If the model DOES support vision, declare "
+                                        f"it as vision-capable in the server's model "
+                                        f"profile/registry (the client payload is "
+                                        f"valid). Server error body was: "
+                                        f"{(_err_body if _err_body is not None else _err_text)}"
+                                    )
+                                else:
+                                    ASCIIColors.warning(
+                                        f"[LollmsBinding._generate_one_round] Server "
+                                        f"still rejected the multimodal payload after "
+                                        f"reorder/tools retries; falling back to "
+                                        f"TEXT-ONLY (dropped {_dropped_media} media "
+                                        f"block(s)). Check the SERVER's multimodal "
+                                        f"configuration (chat template, vLLM "
+                                        f"`--limit-mm-per-prompt`, or tools+image "
+                                        f"template support)."
+                                    )
+                                params["messages"] = _stripped_messages
+                            else:
+                                if "max_tokens" in params:
+                                    params["max_completion_tokens"] = params.pop("max_tokens")
+                                params.pop("top_p", None)
+                                params.pop("frequency_penalty", None)
+                                params.pop("presence_penalty", None)
+                                params.pop("reasoning_effort", None)
+                            completion = self.client.chat.completions.create(**params)
                 else:
                     if "max_tokens" in params:
                         params["max_completion_tokens"] = params.pop("max_tokens")
@@ -2952,24 +3239,61 @@ class LollmsBinding(LollmsLLMBinding):
                         streaming_callback, suppress_thinking=attempt_deactivated
                     )
                     accumulated: Dict[int, Dict[str, Any]] = {}
-                    for chunk in completion:
-                        if self.is_cancelled():
-                            break
-                        if not chunk.choices:
-                            continue
-                        delta = chunk.choices[0].delta
-                        reasoning = extract_reasoning(delta)
-                        content = getattr(delta, "content", "") or ""
-                        delta_tool_calls = getattr(delta, "tool_calls", None)
-                        if delta_tool_calls:
-                            accumulate_streamed_tool_deltas(accumulated, delta_tool_calls)
-                        if reasoning:
-                            if not handler.process_reasoning(reasoning):
+                    # ── Stream-drain guard (empty-tools APIError) ────────────
+                    # The OpenAI SDK raises ``APIError("Model returned an
+                    # empty response with tools enabled...")`` from the
+                    # streaming iterator itself (during the drain), NOT from
+                    # ``create()``. Left unguarded it bubbles to the outer
+                    # ``except Exception`` and returns a fatal error dict —
+                    # even though a plain non-streaming retry of the exact
+                    # same payload frequently succeeds. Catch it HERE so the
+                    # non-stream fallback ladder at the bottom of this block
+                    # can recover (native tool_calls, plain content, or
+                    # reasoning-only) instead of aborting the whole turn.
+                    stream_drain_error: Optional[Exception] = None
+                    try:
+                        for chunk in completion:
+                            if self.is_cancelled():
                                 break
-                            continue
-                        if content:
-                            if not handler.process_content(content):
-                                break
+                            if not chunk.choices:
+                                continue
+                            delta = chunk.choices[0].delta
+                            reasoning = extract_reasoning(delta)
+                            content = getattr(delta, "content", "") or ""
+                            delta_tool_calls = getattr(delta, "tool_calls", None)
+                            if delta_tool_calls:
+                                accumulate_streamed_tool_deltas(accumulated, delta_tool_calls)
+                            if reasoning:
+                                if not handler.process_reasoning(reasoning):
+                                    break
+                                continue
+                            if content:
+                                if not handler.process_content(content):
+                                    break
+                    except Exception as _drain_ex:
+                        # Only the "empty response with tools enabled" family
+                        # is a server-side condition we can recover from by
+                        # re-issuing the request non-streamed. Any other drain
+                        # error (network, auth, rate limit) must still bubble.
+                        _drain_lower = str(_drain_ex).lower()
+                        _is_empty_tools = (
+                            isinstance(_drain_ex, openai.APIError)
+                            and "empty response" in _drain_lower
+                            and "tools" in _drain_lower
+                        )
+                        if _is_empty_tools:
+                            ASCIIColors.warning(
+                                "[LollmsBinding._generate_one_round] Server "
+                                "raised an empty-response APIError while "
+                                "draining a streamed+tools round "
+                                f"({type(_drain_ex).__name__}: {_drain_ex}). "
+                                "This is a SERVER-side condition (the model "
+                                "did not emit tool_calls in the stream). "
+                                "Attempting the non-streaming recovery ladder."
+                            )
+                            stream_drain_error = _drain_ex
+                        else:
+                            raise
 
                     if sanitized_tools and not accumulated and not handler.output.strip():
                         try:
@@ -2982,6 +3306,57 @@ class LollmsBinding(LollmsLLMBinding):
                                 f"non-stream retry failed: {fb_err}"
                             )
                             retry_fallback = None
+
+                        # ── Surface an actionable retry rejection ────────
+                        # The retry helper returns ``None`` and records the
+                        # exception on ``_last_fallback_error``. When that
+                        # rejection is a KNOWN, remediable condition — most
+                        # importantly a CONTEXT-WINDOW OVERFLOW (e.g. "maximum
+                        # context length is 256000 ... prompt contains 286373
+                        # input tokens") — return a structured error dict with
+                        # the remediation hint. Without this the round falls
+                        # through to ``("", None)`` and the tool loop prints a
+                        # misleading "the server must be configured to emit
+                        # native tool_calls" diagnostic for what is really an
+                        # oversized prompt.
+                        _fb_err_obj = getattr(self, "_last_fallback_error", None)
+                        if retry_fallback is None and _fb_err_obj is not None:
+                            _fb_hint = self._classify_tool_server_error(_fb_err_obj)
+                            if _fb_hint:
+                                _fb_lower = str(_fb_err_obj).lower()
+                                if any(
+                                    _k in _fb_lower for _k in (
+                                        "maximum context length",
+                                        "context_length_exceeded",
+                                        "input_tokens",
+                                        "too many tokens",
+                                        "token limit",
+                                    )
+                                ):
+                                    err_msg = (
+                                        "The request exceeded the model's "
+                                        f"context window: {_fb_err_obj}\n\n"
+                                        f"{_fb_hint}"
+                                    )
+                                    ASCIIColors.warning(
+                                        "[LollmsBinding._generate_one_round] "
+                                        "Streamed+tools round rejected due to "
+                                        "context overflow; surfacing an "
+                                        "actionable error instead of an empty "
+                                        "tool round."
+                                    )
+                                    if streaming_callback:
+                                        emit_callback_safe(
+                                            streaming_callback, err_msg,
+                                            MSG_TYPE.MSG_TYPE_EXCEPTION, {},
+                                        )
+                                    return {
+                                        "status": "error",
+                                        "message": err_msg,
+                                        "server_body": getattr(
+                                            _fb_err_obj, "body", None
+                                        ),
+                                    }, None
 
                         if retry_fallback is not None:
                             (retry_content, retry_native_calls,
@@ -3070,6 +3445,60 @@ class LollmsBinding(LollmsLLMBinding):
                                     "tool round was empty AND non-streaming "
                                     "retry produced reasoning only (no tool_calls). "
                                     "Bailing out of the tool round."
+                                )
+
+                        # ── 4. Last-resort: stream WITHOUT tools ─────────────
+                        # Some servers refuse ONLY the (stream=true + tools)
+                        # combination, while stream=true without tools works.
+                        # When the non-streaming retry also came back empty, do
+                        # one streamed retry with the tools array dropped so the
+                        # agent still gets the model's plain answer this round.
+                        # No tool_calls can come back here — the caller's tool
+                        # loop sees ("", None)-equivalent content and closes.
+                        if not accumulated and not handler.output.strip():
+                            try:
+                                _nt_params = dict(params)
+                                _nt_params.pop("tools", None)
+                                _nt_params.pop("tool_choice", None)
+                                _nt_stream = self.client.chat.completions.create(
+                                    **_nt_params
+                                )
+                                _nt_handler = _StreamThinkingHandler(
+                                    streaming_callback,
+                                    suppress_thinking=attempt_deactivated,
+                                )
+                                for _chunk in _nt_stream:
+                                    if self.is_cancelled():
+                                        break
+                                    if not _chunk.choices:
+                                        continue
+                                    _d = _chunk.choices[0].delta
+                                    _r = extract_reasoning(_d)
+                                    _c = getattr(_d, "content", "") or ""
+                                    if _r:
+                                        if not _nt_handler.process_reasoning(_r):
+                                            break
+                                        continue
+                                    if _c:
+                                        if not _nt_handler.process_content(_c):
+                                            break
+                                _nt_text = self._finalize_stream_output(
+                                    _nt_handler, streaming_callback
+                                )
+                                if _nt_text.strip():
+                                    ASCIIColors.warning(
+                                        "[LollmsBinding._generate_one_round] "
+                                        "Streamed+tools round was rejected; a "
+                                        "streamed retry WITHOUT tools produced "
+                                        "plain content. Accepting it (no tool "
+                                        "calls this round)."
+                                    )
+                                    return _nt_text, None
+                            except Exception as _nt_err:
+                                ASCIIColors.warning(
+                                    "[LollmsBinding._generate_one_round] "
+                                    "Toolless streamed retry failed: "
+                                    f"{_nt_err}"
                                 )
 
                         return "", None

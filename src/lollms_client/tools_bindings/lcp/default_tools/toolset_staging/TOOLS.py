@@ -219,7 +219,7 @@ def _list_workspace_toolsets(workspace: Path) -> List[Dict[str, Any]]:
       * the staging toolset itself (never an edit target),
       * hidden folders RELATIVE to the workspace (absolute dot-prefixed
         ancestors are fine — workspaces often live under e.g.
-        ``~/.aitiana/tmp/...``).
+        ``~/.lollms_drone/tmp/...``).
     """
     candidates: List[Dict[str, Any]] = []
     seen: set = set()

@@ -19,11 +19,6 @@ global_input_parameters:
     description: "Whether to verify the SSL certificate of the Ollama server. Defaults to true."
     mandatory: false
     default: true
-  - name: n_threads
-    type: int
-    description: "Number of threads."
-    mandatory: false
-    default: -1
 
 model_input_parameters:
   - name: temperature
@@ -71,6 +66,11 @@ model_input_parameters:
     description: "The name of the model to use from the Ollama server (e.g., 'llama3:8b')."
     mandatory: true
     default: "llama3:latest"
+  - name: n_threads
+    type: int
+    description: "Number of CPU threads to use when running this model (passed as options.num_thread to the Ollama API; -1 = let Ollama decide)."
+    mandatory: false
+    default: -1
 commands:
   - name: pull_model
     title: Pull Model

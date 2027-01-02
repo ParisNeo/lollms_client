@@ -31,6 +31,8 @@ _SCOPE_LABELS = {
     "project": "Project memory",
     "global": "User memory",
     "personality": "Personality memory",
+    "report": "Worker Report",
+    "note": "Note",
 }
 
 _OPEN_TAG = "<finding"
@@ -51,9 +53,25 @@ class Finding:
         return _SCOPE_LABELS.get(self.scope, f"{self.scope.title()} memory")
 
     @property
+    def icon(self) -> str:
+        return {"report": "📋", "note": "🗒️"}.get(self.scope, "🧠")
+
+    @property
     def title(self) -> str:
         tag_badge = " ".join(f"#{t.lstrip('#')}" for t in self.tags)
-        return f"🧠 {self.label}" + (f"  ·  {tag_badge}" if tag_badge else "")
+        return f"{self.icon} {self.label}" + (f"  ·  {tag_badge}" if tag_badge else "")
+
+
+def render_report_panel(body: str, printer: Optional[Callable[[str], None]] = None) -> None:
+    """Render a streamed ``<report>…</report>`` block as its own panel.
+
+    Reports are a distinct signature from memory findings: a structured worker
+    hand-off, printed visibly (never swallowed) with a 📋 Report border.
+    """
+    render_finding_panel(
+        Finding(body=(body or "").strip(), scope="report", tags=("report",)),
+        printer=printer,
+    )
 
 
 def parse_finding(attrs: str, body: str) -> Finding:
@@ -308,5 +326,6 @@ __all__ = [
     "FindingStreamFilter",
     "parse_finding",
     "render_finding_panel",
+    "render_report_panel",
     "emit_segments",
 ]

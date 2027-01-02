@@ -137,7 +137,7 @@ symmetrically to `extra_skills_dirs`. If you wire a skill root that lives
 editor = LollmsPersonality.from_handbag(
     handbag_path=Path("skills_editor_handbag"),
     lollms_client=client,
-    extra_skills_dirs=[EXTERNAL_SKILLS_ROOT],   # e.g. ~/.aitiana_studio/skills
+    extra_skills_dirs=[EXTERNAL_SKILLS_ROOT],   
     extra_tools=[SKILL_EDITOR_TOOLSET],
     workspace_path=WORKSPACE,                    # unrelated to EXTERNAL_SKILLS_ROOT
 )

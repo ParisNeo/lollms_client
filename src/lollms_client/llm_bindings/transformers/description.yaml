@@ -14,26 +14,6 @@ global_input_parameters:
     description: "Max models in VRAM/RAM."
     mandatory: false
     default: 1
-  - name: device
-    type: str
-    description: "Hardware device ('auto', 'cuda', 'cpu', 'mps')."
-    mandatory: false
-    default: "auto"
-  - name: quantize
-    type: str
-    description: "Inference quantization ('4bit', '8bit', false)."
-    mandatory: false
-    default: false
-  - name: trust_remote_code
-    type: bool
-    description: "Trust remote code (required for some models like Phi/Qwen)."
-    mandatory: false
-    default: false
-  - name: use_flash_attention_2
-    type: bool
-    description: "Enable Flash Attention 2 (Requires CUDA and flash-attn installed)."
-    mandatory: false
-    default: false
   - name: embedding_model_name
     type: str
     description: "Model used for generating embeddings."
@@ -85,6 +65,26 @@ model_input_parameters:
     description: "Default model to load. Can be a HF ID (e.g. 'meta-llama/Llama-2-7b') or a folder name in your local models path."
     mandatory: false
     default: ""
+  - name: device
+    type: str
+    description: "Hardware device for this model ('auto', 'cuda', 'cpu', 'mps')."
+    mandatory: false
+    default: "auto"
+  - name: quantize
+    type: str
+    description: "Inference quantization for this model ('4bit', '8bit', false)."
+    mandatory: false
+    default: false
+  - name: trust_remote_code
+    type: bool
+    description: "Trust remote code when loading this model (required for some models like Phi/Qwen)."
+    mandatory: false
+    default: false
+  - name: use_flash_attention_2
+    type: bool
+    description: "Enable Flash Attention 2 for this model (requires CUDA and flash-attn installed)."
+    mandatory: false
+    default: false
 commands:
   - name: pull_model
     title: Pull Model

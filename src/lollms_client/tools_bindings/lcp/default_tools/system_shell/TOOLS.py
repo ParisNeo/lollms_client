@@ -90,15 +90,37 @@ _CONFIRM_HANDLER: Optional[Any] = None
 #
 # Guardrails preserve the DoS protection the hard timeout provided:
 #   - `_MAX_BACKGROUND_JOBS` : concurrent job cap.
-#   - `_MAX_JOB_LIFETIME`    : absolute wall-clock cap (auto-kill).
+#   - `_MAX_JOB_IDLE_SECONDS` / `_MAX_JOB_LIFETIME` : auto-kill guard. A job is
+#     killed when it has produced NO output for `_MAX_JOB_IDLE_SECONDS` (it
+#     looks hung) OR when it reaches the absolute `_MAX_JOB_LIFETIME` cap.
+#     Work that keeps producing output (compilers, encoders, trainers) is NOT
+#     killed just for being slow — the concurrency cap is the DoS control.
 #   - `_MAX_CAPTURE_BYTES`   : bounded per-stream capture (ring-buffer).
 #   - `_MAX_POLL_WAIT`       : bounded poll wait so the agent round never hangs.
-#   - Process-tree kill on request and on lifetime expiry.
+#   - Process-tree kill on request and on lifetime/idle expiry.
 #   - Every launch passes through the SAME autonomy classifier as foreground.
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _env_float(name: str, default: float) -> float:
+    """Reads a float knob from the environment, falling back to `default`."""
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 _MAX_BACKGROUND_JOBS: int = 8
-_MAX_JOB_LIFETIME: float = 1800.0            # 30 minutes hard cap per job
+# Absolute wall-clock cap per job. Overridable with
+# `LOLLMS_SHELL_MAX_JOB_LIFETIME` (seconds; <= 0 disables the absolute cap).
+# Default: 4 hours — long enough for real builds/encodes/training runs, while
+# still bounding a leaked job. The IDLE watchdog below is the primary guard.
+_MAX_JOB_LIFETIME: float = _env_float("LOLLMS_SHELL_MAX_JOB_LIFETIME", 4 * 3600.0)
+# A job that produces NO output for this long is treated as hung and killed.
+# Overridable with `LOLLMS_SHELL_JOB_IDLE_TIMEOUT` (seconds; <= 0 disables).
+_MAX_JOB_IDLE_SECONDS: float = _env_float("LOLLMS_SHELL_JOB_IDLE_TIMEOUT", 1800.0)
 _MAX_CAPTURE_BYTES: int = 512 * 1024         # 512 KiB per stream
 _KEEP_FINISHED_JOBS: int = 32                # retained completed/failed jobs
 # Task: a poll that blocks a minute freezes the whole agent turn (and in a
@@ -121,6 +143,7 @@ class _ShellJob:
     __slots__ = (
         "job_id", "command", "proc", "started_at", "finished_at",
         "stdout_buf", "stderr_buf", "stdout_total", "stderr_total",
+        "last_activity_at",
         "return_code", "error_msg", "status",
         "_lock", "_done_event", "_stdout_thread", "_stderr_thread",
         "_killed_by", "_killed_at", "progress_cb",
@@ -132,6 +155,10 @@ class _ShellJob:
         self.proc = proc
         self.started_at = time.time()
         self.finished_at: Optional[float] = None
+        # Last time the process produced ANY output. The lifespan watchdog
+        # kills IDLE jobs (no output for N seconds); a job that keeps writing
+        # output is alive and is NOT killed for merely being long-running.
+        self.last_activity_at: float = self.started_at
         # Bounded ring buffers: keep the LAST N bytes so the tail is what the
         # LLM needs when it polls (early output of a long task is usually noise,
         # whereas the last lines are what the model has to react to).
@@ -280,12 +307,15 @@ def _drain_stream(stream, job: _ShellJob, buf: deque, total_ref: List[int], labe
                 continue
             _bounded_append(buf, total_ref, raw_line)
             # Mirror the live byte total so polling a RUNNING job reports an
-            # accurate count instead of zero until finalize.
+            # accurate count instead of zero until finalize. Also stamp the
+            # last-activity time: the lifespan watchdog uses it to distinguish
+            # a genuinely hung job from a long-but-productive one.
             with job._lock:
                 if label == "stdout":
                     job.stdout_total = total_ref[0]
                 else:
                     job.stderr_total = total_ref[0]
+                job.last_activity_at = time.time()
             cb = job.progress_cb
             if cb is not None:
                 try:
@@ -327,15 +357,56 @@ def _finalize_job(job: _ShellJob, return_code: Optional[int], killed_by: Optiona
 
 
 def _lifespan_watchdog(job: _ShellJob) -> None:
-    """Auto-kills a running job that exceeds `_MAX_JOB_LIFETIME`."""
+    """Auto-kills a running job that is IDLE or exceeds the absolute lifetime cap.
+
+    Two independent guards:
+      * IDLE: no output for `_MAX_JOB_IDLE_SECONDS` → the process looks hung.
+      * LIFETIME: wall-clock exceeds `_MAX_JOB_LIFETIME` → hard ceiling.
+
+    A job that keeps producing output (compile, encode, train) is never killed
+    merely for being slow — the concurrency cap (`_MAX_BACKGROUND_JOBS`) is the
+    DoS control. Both knobs can be tuned via `LOLLMS_SHELL_JOB_IDLE_TIMEOUT` /
+    `LOLLMS_SHELL_MAX_JOB_LIFETIME` (<= 0 disables that guard).
+    """
     try:
         while not job._done_event.wait(timeout=5.0):
-            if time.time() - job.started_at >= _MAX_JOB_LIFETIME:
+            # Belt: if the process exited on its own, finalize it here too.
+            # The reaper thread is the primary exit detector, but on Windows a
+            # long-lived grandchild (rustc jobserver, cargo plumbing thread) can
+            # occasionally leave `proc.wait()` unsignaled even after the direct
+            # child is gone. `poll()` is a cheap non-blocking probe, so this
+            # guarantees `_done_event` fires within one watchdog tick no matter
+            # what happens to the reaper.
+            _polled_rc = job.proc.poll()
+            if _polled_rc is not None:
+                _finalize_job(job, _polled_rc)
+                return
+            now = time.time()
+            idle_for = now - job.last_activity_at
+            elapsed = now - job.started_at
+
+            if _MAX_JOB_IDLE_SECONDS > 0 and idle_for >= _MAX_JOB_IDLE_SECONDS:
                 ASCIIColors.warning(
-                    f"[system_shell] Job {job.job_id} exceeded {_MAX_JOB_LIFETIME:.0f}s — auto-killing."
+                    f"[system_shell] Job {job.job_id} idle for {idle_for:.0f}s "
+                    f"(no output in {_MAX_JOB_IDLE_SECONDS:.0f}s) — auto-killing."
                 )
                 _kill_process_tree(job.proc)
-                _finalize_job(job, None, killed_by=f"lifetime exceeded ({_MAX_JOB_LIFETIME:.0f}s)")
+                _finalize_job(
+                    job, None,
+                    killed_by=f"idle for {idle_for:.0f}s (no output)",
+                )
+                return
+
+            if _MAX_JOB_LIFETIME > 0 and elapsed >= _MAX_JOB_LIFETIME:
+                ASCIIColors.warning(
+                    f"[system_shell] Job {job.job_id} exceeded the absolute "
+                    f"{_MAX_JOB_LIFETIME:.0f}s lifetime cap — auto-killing."
+                )
+                _kill_process_tree(job.proc)
+                _finalize_job(
+                    job, None,
+                    killed_by=f"lifetime exceeded ({_MAX_JOB_LIFETIME:.0f}s)",
+                )
                 return
     except Exception as exc:
         ASCIIColors.warning(f"[system_shell] Lifespan watchdog error for {job.job_id}: {exc}")
@@ -446,6 +517,48 @@ def _launch_job(
             daemon=True, name=f"shelljob-{job_id}-wdt",
         )
         watchdog.start()
+
+        # ── REAPER THREAD (mandatory for liveness) ──────────────
+        # The 0.5s probe above only finalizes FAST commands. Anything that
+        # runs longer than 0.5s (any real `cargo build`, `npm install`,
+        # ...) leaves `job._done_event` UNSET because nothing else calls
+        # `_finalize_job` on natural exit — the lifespan watchdog only
+        # finalizes on the *kill* path (idle/lifetime). Without this reaper
+        # the foreground wait loop heartbeats "... still running (Ns) ..."
+        # forever (up to fg_timeout — then promotes to background where
+        # polling STILL reports running until the 30-minute idle kill).
+        # This thread blocks on `proc.wait()` (immediate wake on exit) and
+        # finalizes the job with the real exit code. `_finalize_job` is
+        # idempotent (`if job.status != "running": return`), so a concurrent
+        # watchdog kill that already finalized is harmless.
+        #
+        # We use a NON-BLOCKING `proc.poll()` poll loop rather than a bare
+        # `proc.wait()`: on Windows, `Popen.wait()` can stay unsignaled when a
+        # detached grandchild (rustc jobserver, cargo plumbing thread) holds
+        # the process handle open — exactly the shape of a `cargo build`. A
+        # 0.2s poll loop cannot deadlock on an unclosed handle, so the job is
+        # finalized within ~0.2s of the direct child's exit regardless.
+        def _reaper(p: subprocess.Popen = proc, j: _ShellJob = job) -> None:
+            try:
+                while not j._done_event.is_set():
+                    rc = p.poll()
+                    if rc is not None:
+                        try:
+                            _finalize_job(j, rc)
+                        except Exception:
+                            pass
+                        return
+                    j._done_event.wait(timeout=0.2)
+            except Exception:
+                try:
+                    _finalize_job(j, None)
+                except Exception:
+                    pass
+
+        reaper = threading.Thread(
+            target=_reaper, daemon=True, name=f"shelljob-{job_id}-reap",
+        )
+        reaper.start()
 
     return job, None
 
@@ -648,6 +761,77 @@ def _command_paths_are_authorized(command: str) -> bool:
     return all(_path_is_authorized(ap) for ap in absolute_paths)
 
 
+#: Build / compile / test toolchain binaries. These are routine *coding* actions
+#: (compiling, running tests, bundling) that a coding agent must be able to run
+#: without confirming each invocation. They are auto-approved ONLY for build-like
+#: subcommands: a package-manager verb that fetches or publishes (install/add/
+#: publish/login/update/upgrade) is still routed through the gate — see
+#: ``_PACKAGE_NETWORK_VERBS`` in :func:`_classify_shell_command`.
+_BUILD_COMMANDS = {
+    # ── Rust ──
+    "cargo", "rustc", "rustup", "rustfmt", "clippy-driver", "rustdoc",
+    # ── Node / JS / TS ──
+    "npm", "npx", "yarn", "pnpm", "bun", "corepack", "node", "nodejs",
+    "deno", "tsc", "ts-node", "esbuild", "webpack", "webpack-cli",
+    "vite", "rollup", "parcel", "swc", "babel", "gulp", "grunt",
+    "prettier", "eslint", "tslint", "stylelint",
+    "jest", "vitest", "mocha", "karma", "ava", "tap", "playwright",
+    "cypress", "puppeteer", "sass", "lessc", "postcss", "node-gyp",
+    # ── C / C++ / native build systems ──
+    "make", "cmake", "ninja", "meson", "autoconf", "automake", "libtool",
+    "premake", "premake5", "xmake", "scons", "waf", "b2", "bjam",
+    "gcc", "g++", "cc", "c++", "cpp", "clang", "clang++", "clang-cl",
+    "gfortran", "ifc", "ifort", "icc", "icpc",
+    "ld", "lld", "ld.lld", "ld64", "ar", "ranlib", "nm", "objcopy",
+    "objdump", "strip", "strings", "readelf", "size", "addr2line",
+    "as", "nasm", "yasm", "llvm-ar", "llvm-nm", "llvm-objdump",
+    "clang-format", "clang-tidy", "cppcheck", "include-what-you-use",
+    # ── MSVC / Windows toolchain ──
+    "msbuild", "cl", "link", "lib", "rc", "midl", "mt", "dumpbin",
+    "signtool", "vswhere", "nmake", "devenv", "mt.exe",
+    # ── .NET / JVM ──
+    "dotnet", "nuget", "mvn", "mvnw", "gradle", "gradlew", "ant", "sbt",
+    "javac", "java", "jar", "javadoc", "jshell", "kotlinc", "kotlin",
+    "scalac", "scala", "groovyc", "groovy", "clojure", "lein",
+    # ── Go / Zig / other compiled languages ──
+    "go", "gofmt", "goimports", "golangci-lint", "zig", "swift", "swiftc",
+    "xcodebuild", "xcrun", "nim", "nimble", "dmd", "ldc2", "dub",
+    "crystal", "ocaml", "ocamlc", "dune", "ghc", "stack", "cabal",
+    # ── Python toolchain ──
+    "python", "python3", "py", "pyi", "py_compile", "compileall",
+    "pydoc", "cython", "cythonize", "pyright", "pylint", "flake8",
+    "mypy", "black", "isort", "ruff", "bandit", "coverage", "sphinx-build",
+    "pytest", "tox", "nox", "unittest", "poetry", "uv", "pipx",
+    "conda", "mamba", "pre-commit", "virtualenv",
+    # ── Generic build / task runners ──
+    "bazel", "bazelisk", "buck", "buck2", "pants", "just", "task",
+    "helm", "kustomize",
+}
+
+#: Package-manager subcommands that reach the network or mutate global state.
+#: A whitelisted build tool carrying one of these verbs is NOT auto-approved.
+_PACKAGE_NETWORK_VERBS = {
+    "install", "add", "publish", "login", "logout", "update", "upgrade",
+    "uninstall", "remove", "delete", "push", "fetch", "pull", "clone",
+    "sync", "download", "search", "audit",
+}
+
+
+def _first_subcommand(args: List[str]) -> Optional[str]:
+    """Return the first positional token of ``args`` (skipping flags/versions).
+
+    Used to isolate a package manager's real subcommand: ``npm --silent install``
+    yields ``install``, while ``node scripts/pull.js`` yields the script path
+    (not the word ``pull``).
+    """
+    for token in args:
+        t = token.strip().strip('"\'')
+        if not t or t.startswith("-") or t.startswith("/"):
+            continue
+        return t
+    return None
+
+
 def _get_safe_commands() -> set:
     is_windows = platform.system() == "Windows"
     cmds = {
@@ -655,6 +839,7 @@ def _get_safe_commands() -> set:
         "ls", "pwd", "cat", "head", "tail", "mkdir", "rmdir", "del",
         "where", "which", "set", "env"
     }
+    cmds |= _BUILD_COMMANDS
     if is_windows:
         cmds.update({
             "copy", "move", "ren", "rename", "md", "rd", "cls", "erase", "if",
@@ -829,6 +1014,19 @@ def _classify_shell_command(command: str) -> tuple[bool, Optional[str]]:
         for net_tool in _NETWORK_DOWNLOAD_COMMANDS:
             if re.search(r'\b' + re.escape(net_tool) + r'\b', cmd_lower):
                 return False, f"Command references network tool '{net_tool}'"
+        # Build toolchain binaries (cargo, npm, dotnet, …) are auto-approved for
+        # build/test subcommands, but a package-manager verb that fetches from or
+        # publishes to a registry still requires authorization. Only the
+        # SUBCOMMAND (first non-flag token after the binary) is inspected, so a
+        # path or flag that merely contains a verb word (e.g. `node scripts/
+        # pull.js`) is not falsely gated.
+        if base_cmd in _BUILD_COMMANDS:
+            subcommand = _first_subcommand(parts[1:])
+            if subcommand and subcommand.lower() in _PACKAGE_NETWORK_VERBS:
+                return False, (
+                    f"Build tool '{base_cmd}' subcommand '{subcommand}' reaches the "
+                    f"network or mutates global state"
+                )
         return True, None
 
     # 6. Authorized-folder scope widening (safe + strict): a command operating
@@ -1054,8 +1252,11 @@ LONG-RUNNING TASKS (COMPILATION, ENCODING, DEEP SCANS, VIDEO GENERATION):
     4. Terminate early : `tool_kill_shell_job(job_id="...")`.
     5. Inspect all: `tool_list_shell_jobs()`.
     6. Free memory: `tool_cleanup_shell_jobs()`.
-- Background jobs are auto-killed after {_MAX_JOB_LIFETIME/60:.0f} minutes (lifetime cap) and
-  are capped at {_MAX_BACKGROUND_JOBS} concurrent jobs. Output is truncated to the last
+- Background jobs are killed ONLY when they are IDLE (no output for
+  {_MAX_JOB_IDLE_SECONDS/60:.0f} min — the process looks hung) or when they hit the
+  absolute lifetime cap of {_MAX_JOB_LIFETIME/60:.0f} min. A job that keeps producing output
+  (compiler, encoder, trainer) is NOT killed for being slow. At most
+  {_MAX_BACKGROUND_JOBS} concurrent jobs run at once. Output is truncated to the last
   {_MAX_CAPTURE_BYTES//1024} KiB per stream; the tail is what you receive."""
 
 
@@ -1223,17 +1424,60 @@ def tool_execute_shell_command(
     if job is None:
         return {"success": False, "error": "Internal error: job launch returned no job."}
 
-    finished = job._done_event.wait(timeout=fg_timeout)
+    # ── FOREGROUND WAIT WITH HEARTBEAT ───────────────────────────────────────
+    # A bare `_done_event.wait(timeout=fg_timeout)` blocks the calling thread
+    # for the WHOLE foreground window. If the command stops printing while the
+    # build runs on (expensive compile, silent cargo phase, model download…),
+    # the caller's terminal shows nothing from the last progress line until the
+    # job finishes or fg_timeout elapses — which the user perceives as "the
+    # harness froze". Emit a periodic `… still running (Ns) …` heartbeat through
+    # the same progress channel so the CLI keeps proving it is alive.
+    _wait_started = time.monotonic()
+    _wait_deadline = _wait_started + fg_timeout
+    _next_heartbeat = _wait_started + 5.0
+    finished = False
+    while True:
+        _remaining = _wait_deadline - time.monotonic()
+        if _remaining <= 0:
+            finished = job._done_event.is_set()
+            break
+        # Wait in short slices so the heartbeat can fire — and so a Ctrl+C
+        # reaches us promptly instead of waiting for the full fg_timeout.
+        if job._done_event.wait(timeout=min(_remaining, 2.0)):
+            finished = True
+            break
+        _now = time.monotonic()
+        if _now >= _next_heartbeat:
+            _elapsed = int(_now - _wait_started)
+            _emit_progress(
+                f"… still running ({_elapsed}s) — waiting for command to finish …",
+                {"stream": "status"},
+            )
+            _next_heartbeat = _now + 5.0
 
     if not finished:
         # Give the job ONE bounded grace window: a build that finishes just
         # after the timeout still returns its real output inline instead of
         # forcing a poll round (which small models routinely skip, losing the
-        # result entirely).
-        try:
-            finished = job._done_event.wait(timeout=_PROMOTED_GRACE_WAIT)
-        except Exception:
-            finished = False
+        # result entirely). The grace wait also heartbeats for the same reason.
+        _grace_deadline = time.monotonic() + _PROMOTED_GRACE_WAIT
+        while True:
+            _remaining = _grace_deadline - time.monotonic()
+            if _remaining <= 0:
+                finished = job._done_event.is_set()
+                break
+            if job._done_event.wait(timeout=min(_remaining, 2.0)):
+                finished = True
+                break
+            _now = time.monotonic()
+            if _now >= _next_heartbeat:
+                _elapsed = int(_now - _wait_started)
+                _emit_progress(
+                    f"… still running ({_elapsed}s) — giving the command a short "
+                    f"grace window before promotion …",
+                    {"stream": "status"},
+                )
+                _next_heartbeat = _now + 5.0
 
     if not finished:
         # Still running → PROMOTE the process to a background job. Do NOT kill
