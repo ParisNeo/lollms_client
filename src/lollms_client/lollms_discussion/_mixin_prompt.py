@@ -86,6 +86,7 @@ Your initial effort setting is DEACTIVATED (none).
 When a task is simple, routine, or purely conversational, remain at effort="none" for fast execution.
 If you encounter complex logic, difficult bugs, multi-step algorithmic planning, or architectural decisions, you can adjust your thinking effort for the NEXT round by emitting:
 <effort level="none|low|medium|high"/>
+<effort level="0-100"/>  <!-- a numeric level 0-100 is also accepted, e.g. <effort level="70"/> -->
 - level="none": Turn off reasoning/thinking for fast execution, simple lookups, or final responses.
 - level="low": Light reasoning for moderate checks.
 - level="medium": Standard deep reasoning for non-trivial logic.

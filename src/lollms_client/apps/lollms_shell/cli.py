@@ -54,7 +54,6 @@ from lollms_client.lollms_types import EventMode, MSG_TYPE
 from lollms_client.apps.lollms_shell.persistent_shell import (
     PersistentShellSession,
 )
-from lollms_client.apps.lollms_shell.clipboard_image import grab_clipboard_image
 
 APP_NAME = "lollms_shell"
 APP_VERSION = "1.0.0"
@@ -186,6 +185,44 @@ class _quiet_startup:
         sys.stdout = self._orig_out
         sys.stderr = self._orig_err
         return False
+
+
+def _install_quiet_log_handler() -> None:
+    """Route library logs through a filter that drops internal chatter.
+
+    The LCP dispatcher's per-call warnings and the personality banners would
+    otherwise leak into the shell output. `LOLLMS_VERBOSE=1` restores them.
+    """
+    if os.environ.get("LOLLMS_VERBOSE", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    try:
+        from ascii_colors import ASCIIColors
+    except Exception:
+        return
+
+    noisy = (
+        "[LCP", "[App Builder]", "[Personality", "[AgentStreamState]",
+        "[Handbag", "[SkillsManager",
+    )
+
+    class _QuietHandler:
+        def handle(self, level, message, timestamp, exc_info=None, logger_name="root", **kwargs):
+            text = str(message or "")
+            if text.startswith(noisy):
+                return
+            try:
+                print(text)
+            except Exception:
+                pass
+
+        def close(self):
+            return None
+
+    try:
+        ASCIIColors.clear_handlers()
+        ASCIIColors.add_handler(_QuietHandler())
+    except Exception:
+        pass
 
 
 def _silence_empty_rag_warning() -> None:
@@ -884,6 +921,156 @@ def _build_shell_prompt(session: Optional["PersistentShellSession"] = None) -> s
 
     return f"🤖 {prefix}{body}"
 
+def _ansi_enabled() -> bool:
+    """True when the terminal can render ANSI colour (VT-guarded on Windows).
+
+    On a legacy Windows console that cannot process VT sequences, emitting SGR
+    codes makes the console REPAINT lines (visible as duplicated output). When
+    the guard says no, the shell prints plain text instead.
+    """
+    import os as _os
+    import sys as _sys
+    if _os.environ.get("NO_COLOR"):
+        return False
+    if _os.environ.get("FORCE_COLOR"):
+        return True
+    if not (_sys.stdout and getattr(_sys.stdout, "isatty", lambda: False)()):
+        return False
+    if _sys.platform.startswith("win"):
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if not k32.GetConsoleMode(ctypes.c_void_p(h), ctypes.byref(mode)):
+                return False
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+            if mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+                return True
+            return bool(k32.SetConsoleMode(
+                ctypes.c_void_p(h),
+                mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            ))
+        except Exception:
+            return False
+    return True
+
+
+def _paint(text: str, *styles: str) -> str:
+    """Wrap ``text`` in ANSI SGR codes for the given simple style names."""
+    if not _ansi_enabled():
+        return text
+    codes = {
+        "bold": "1", "dim": "2", "italic": "3", "underline": "4",
+        "red": "31", "green": "32", "yellow": "33", "blue": "34",
+        "magenta": "35", "cyan": "36", "white": "37",
+        "bright_red": "91", "bright_green": "92", "bright_yellow": "93",
+        "bright_blue": "94", "bright_magenta": "95", "bright_cyan": "96",
+        "bright_white": "97",
+    }
+    seq = ";".join(c for c in (codes.get(s.strip().lower()) for s in styles) if c)
+    if not seq:
+        return text
+    return f"\x1b[{seq}m{text}\x1b[0m"
+
+
+#: Partial XML tool-call fragments that must never reach the terminal — they
+#: arrive mid-stream, so a "line starts with <" test is not enough.
+_SHELL_MARKUP_FRAGMENT_RE = re.compile(
+    r"</?[A-Za-z_][A-Za-z0-9_.-]*\s*>?"          # <tag>, </tag, <tag attr>,
+    r"|</?[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*\"?"     # <tag attr=
+    r"|_[A-Za-z][A-Za-z0-9_.-]*>"                 # mangled `_name>` fragment
+    r"|^>\s*\S+.*>$"                              # `>cargo build …>`
+    r"|^</?\s*$"                                  # bare `<`, `</`
+    r"|<round|<processing|</processing|</artifact|<artifact",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_markup_fragment(text: str) -> bool:
+    """True when `text` is (part of) an XML tool-call / markup tag."""
+    if not text:
+        return True
+    if text.startswith("```"):
+        return True
+    return bool(_SHELL_MARKUP_FRAGMENT_RE.search(text))
+
+
+#: State for the daemon stdin reader that lets the user steer a running turn.
+_midturn_stop: Optional[threading.Event] = None
+_midturn_thread: Optional[threading.Thread] = None
+
+
+def _start_midturn_reader(personality: LollmsPersonality) -> None:
+    """Read stdin on a background thread while the agent works.
+
+    Typed lines are queued via ``personality.inject_user_message(...)`` and
+    delivered to the model on the next round of the current turn. Mirrors the
+    app-builder's mid-turn steering.
+    """
+    global _midturn_stop, _midturn_thread
+    stop = threading.Event()
+    _midturn_stop = stop
+
+    def _reader() -> None:
+        while not stop.is_set():
+            try:
+                line = input()
+            except (EOFError, KeyboardInterrupt):
+                return
+            except Exception:
+                return
+            text = str(line).strip()
+            if not text:
+                continue
+            try:
+                personality.inject_user_message(text)
+            except Exception:
+                pass
+            try:
+                ASCIIColors.magenta(f"  ↳ queued for next round: {text}")
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_reader, name="lollms-shell-stdin", daemon=True)
+    _midturn_thread = thread
+    thread.start()
+
+
+def _stop_midturn_reader() -> None:
+    global _midturn_stop, _midturn_thread
+    stop, _midturn_stop = _midturn_stop, None
+    if stop is not None:
+        stop.set()
+    _midturn_thread = None
+
+
+def _render_turn_diagnostics(result: dict, started_at: float) -> None:
+    """Print the compact end-of-turn summary (same voice as app-builder)."""
+    rounds = int(result.get("rounds", 0) or 0)
+    tool_calls = result.get("tool_calls") or []
+    elapsed = max(0.0, time.monotonic() - started_at)
+    parts = [f"{rounds} round(s)", f"{len(tool_calls)} tool call(s)", f"{elapsed:.1f}s"]
+
+    health = result.get("context_health")
+    if isinstance(health, dict) and health.get("max_tokens"):
+        used = health.get("used_tokens", 0)
+        max_tokens = health.get("max_tokens", 0)
+        pct = health.get("fill_percentage")
+        if pct is None and max_tokens:
+            pct = round(used / max_tokens * 100, 1)
+        parts.append(f"context {used:,}/{max_tokens:,} ({pct}%)")
+
+    summary = "  ·  ".join(parts)
+    try:
+        ASCIIColors.rich_print(f"[dim]  ⏱  {summary}[/dim]")
+    except Exception:
+        try:
+            _write_stdout(f"  ⏱  {summary}\n")
+        except Exception:
+            pass
+
+
 def _print_panel(
     content: str,
     title: Optional[str] = None,
@@ -921,43 +1108,65 @@ def _render_startup_banner(
     personality: LollmsPersonality,
     session: Optional["PersistentShellSession"] = None,
 ):
-    """One-shot startup block: identifies shell, env, model, disk, cwd, mode."""
+    """One-shot startup block: sober key/value list (same voice as app-builder)."""
     venv = _active_venv(session)
     shell = _active_shell()
 
-    lines = [f"[cyan]Shell:[/cyan]  {shell}"]
+    rows: list[tuple[str, str]] = []
+    rows.append(("Shell", shell))
     if venv:
         try:
-            venv_display = Path(venv).relative_to(Path.home())
-            venv_display = f"~{os.sep}{venv_display}"
+            venv_display = f"~{os.sep}{Path(venv).relative_to(Path.home())}"
         except ValueError:
             venv_display = venv
-        lines.append(f"[cyan]Env:[/cyan]    [green]{venv_display}[/green]")
-    else:
-        lines.append("[cyan]Env:[/cyan]    [dim](no virtualenv active)[/dim]")
-    lines.append(
-        f"[cyan]Model:[/cyan]  {config.active_model_name} "
-        f"[dim]({config.active_binding_name})[/dim]"
+        rows.append(("Env", venv_display))
+    else:rows.append(("Env", "(no virtualenv active)"))
+    rows.append(("Model", f"{config.active_model_name} ({config.active_binding_name})"))
+    persona_name = getattr(personality, "name", None) or "Shell Agent"
+
+    rows.append(
+        (
+            "Agent",
+            f"{persona_name} (personality bound to {config.active_model_name})",
+        )
     )
+
 
     free_b, total_b = _disk_free_for(Path.cwd())
     if free_b is not None and total_b:
         used = total_b - free_b
         pct = (used / total_b) * 100.0
-        lines.append(
-            f"[cyan]Disk:[/cyan]   {_human_bytes(used)} used / {_human_bytes(total_b)} "
-            f"({pct:.0f}%)"
+        rows.append(
+            ("Disk", f"{_human_bytes(used)} used / {_human_bytes(total_b)} ({pct:.0f}%)")
         )
-    lines.append(f"[cyan]CWD:[/cyan]    {_cwd_for_prompt()}")
-    lines.append(
-        f"[cyan]Mode:[/cyan]   shell={config.shell_autonomy_level.upper()} "
-        f"(doctrinal confirmation on destructive commands)"
+    rows.append(("CWD", _cwd_for_prompt()))
+    rows.append(
+        ("Mode", f"shell={config.shell_autonomy_level.upper()} (destructive commands need approval)")
     )
 
-    _print_panel(
-        "\n".join(lines),
-        title=f"[bold green]🐚 lollms_shell v{APP_VERSION}[/bold green]",
-        border_style="green",
+    width = max((len(k) for k, _ in rows), default=8)
+    body = [f"  {k.ljust(width)} : {v}" for k, v in rows]
+
+    if _ansi_enabled():
+        try:
+            rule = _paint("=" * 64, "cyan")
+            title = _paint("  lollms_shell - interactive session", "bold", "cyan")
+            body = [
+                f"  {_paint(k.ljust(width), 'cyan')} : {v}" for k, v in rows
+            ]
+            hint = f"  Type {_paint('/help', 'yellow')} for commands, {_paint('/exit', 'yellow')} to leave."
+            _write_stdout("\n".join([rule, title, rule, *body, rule, hint, rule]) + "\n")
+            return
+        except Exception:
+            pass
+
+    rule = "=" * 64
+    _write_stdout(
+        "\n".join(
+            [rule, "  lollms_shell - interactive session", rule, *body, rule,
+             "  Type /help for commands, /exit to leave.", rule]
+        )
+        + "\n"
     )
 
 
@@ -1368,6 +1577,18 @@ def _make_confirm_handler(config: ShellAgentConfig):
          `privileged.PrivilegeVault.unlock`, stored only in the vault, and
          never returned, logged, or placed in the model's context.
     """
+    #: The gate can fire twice for the same call; never print the running line
+    #: twice in a row for the same command.
+    _last_approved: list[str] = [""]
+
+    def _announce_running(subject: str) -> None:
+        if not subject or subject == _last_approved[0]:
+            return
+        _last_approved[0] = subject
+        ASCIIColors.rich_print(
+            f"  [bright_black]·[/bright_black] [cyan]running[/cyan] [bold]{subject}[/bold]"
+        )
+
     def _handler(*args, **kwargs) -> tuple[str, str]:
         request: dict = {}
         if len(args) >= 1 and isinstance(args[0], dict):
@@ -1382,8 +1603,11 @@ def _make_confirm_handler(config: ShellAgentConfig):
         if request.get("elevated"):
             return _authorize_elevated(request, config)
 
-        # In full_access, non-destructive commands flow through silently.
+        # In full_access, non-destructive commands flow through silently —
+        # but print one compact "running <cmd>" line so a long build is
+        # visibly running instead of silence.
         if config.shell_autonomy_level == "full_access" and not _looks_destructive(command):
+            _announce_running(" ".join(str(command).split())[:120])
             return "allow", ""
 
         # Non-interactive: refuse anything that would have prompted.
@@ -1408,6 +1632,7 @@ def _make_confirm_handler(config: ShellAgentConfig):
                 print()
                 return "reject", "Execution cancelled by user."
             if choice in ("y", "yes"):
+                _announce_running(" ".join(str(command).split())[:120])
                 return "allow", ""
             if choice in ("", "n", "no"):
                 return "reject", "User declined execution."
@@ -2365,6 +2590,16 @@ class ShellStreamRenderer:
         self.config = config
         self._status: Optional[_StatusLine] = None
         self._scrubber = _ToolCallScrubber()
+        # `<finding>` memory tags stream inside the prose — render them as
+        # panels instead of leaking raw XML (shared filter module).
+        from lollms_client.apps.finding_panel import FindingStreamFilter
+
+        self._finding_filter = FindingStreamFilter()
+        # `<finding>` memory tags stream inside the prose — render them as
+        # panels instead of leaking raw XML (shared filter module).
+        from lollms_client.apps.finding_panel import FindingStreamFilter
+
+        self._finding_filter = FindingStreamFilter()
         # The label of the tool call currently in flight, held back so a second
         # TOOL_START for the SAME call (the upstream emits a bare one, then a
         # richer one carrying the command) replaces it instead of stacking a
@@ -2400,6 +2635,37 @@ class ShellStreamRenderer:
         """The single write path: clears the status line, then prints."""
         self._stop_status()
         _write_stdout(text + end)
+
+    # ── `<finding>` memory-tag panels ────────────────────────────────────
+
+    def _emit_with_findings(self, text: str) -> None:
+        """Render streamed prose, turning closed `<finding>` tags into panels."""
+        from lollms_client.apps.finding_panel import emit_segments
+
+        emit_segments(
+            self._finding_filter.feed(text),
+            emit_text=_write_stdout,
+            emit_finding=self._render_finding,
+        )
+
+    def _flush_findings(self) -> None:
+        """Release any half-written finding tag as plain text."""
+        from lollms_client.apps.finding_panel import emit_segments
+
+        emit_segments(
+            self._finding_filter.flush(),
+            emit_text=_write_stdout,
+            emit_finding=self._render_finding,
+        )
+
+    def _render_finding(self, finding) -> None:
+        """Print one parsed `<finding>` block as a panel."""
+        from lollms_client.apps.finding_panel import render_finding_panel
+
+        self._stop_status()
+        _write_stdout("\n")
+        render_finding_panel(finding)
+        _write_stdout("\n")
 
     def _flush_start(self, tally_only: bool = False) -> None:
         """Prints the deferred tool-call line, once, then clears it.
@@ -2590,6 +2856,8 @@ class ShellStreamRenderer:
             if msg_type != MSG_TYPE.MSG_TYPE_CHUNK:
                 # Any non-chunk event hands the terminal back: the status line
                 # must be gone before the event's own output is printed.
+                if self._is(msg_type, MSG_TYPE.MSG_TYPE_ROUND_END):
+                    self._flush_findings()
                 self._stop_status()
                 self._render_event(msg_type, meta)
                 return True
@@ -2602,7 +2870,29 @@ class ShellStreamRenderer:
 
             visible = self._scrubber.feed(chunk)
             if visible:
-                _write_stdout(visible)
+                # `<finding>` memory tags are handled by the finding filter
+                # (they render as panels) — feed them through BEFORE the markup
+                # guard, which would otherwise swallow the tag as machine XML.
+                _low = visible.lower()
+                _may_be_finding = (
+                    self._finding_filter.has_pending
+                    or "<find" in _low
+                    or "</find" in _low
+                )
+                if _may_be_finding:
+                    self._emit_with_findings(visible)
+                    return True
+                # Belt-and-braces: the scrubber does not catch every partial
+                # XML fragment (a mangled `_name>` or a `>cmd>` split across
+                # chunk boundaries slips through). Drop such lines entirely
+                # so machine syntax never reaches the terminal.
+                kept = [
+                    part for part in visible.splitlines(keepends=True)
+                    if not _looks_like_markup_fragment(part.strip())
+                ]
+                visible = "".join(kept)
+                if visible:
+                    self._emit_with_findings(visible)
         except Exception as exc:
             self._stop_status()
             if self.config.debug:
@@ -2614,123 +2904,13 @@ class ShellStreamRenderer:
 
 # ── ATTACHED IMAGES (clipboard / file) ─────────────────────────────────────
 
-class _AttachedImages:
-    """Images staged for the NEXT prompt only.
-
-    Deliberately single-shot: after a turn is sent the list is cleared, so a
-    screenshot pasted for one question is never silently re-sent with every
-    later question (which would burn vision tokens and confuse the model).
-    """
-
-    def __init__(self) -> None:
-        self._paths: list[Path] = []
-
-    def __bool__(self) -> bool:
-        return bool(self._paths)
-
-    def __len__(self) -> int:
-        return len(self._paths)
-
-    def paths(self) -> list[Path]:
-        return list(self._paths)
-
-    def add(self, path: Path) -> bool:
-        """Stages `path`; returns False when it is already staged."""
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
-        if resolved in self._paths:
-            return False
-        self._paths.append(resolved)
-        return True
-
-    def clear(self) -> None:
-        self._paths.clear()
-
-    def describe(self) -> str:
-        """Short badge shown in the prompt, e.g. `[1 image] `."""
-        if not self._paths:
-            return ""
-        noun = "image" if len(self._paths) == 1 else "images"
-        return f"[{len(self._paths)} {noun}] "
-
-
-def _stage_clipboard_image(attached: _AttachedImages) -> bool:
-    """Grabs the clipboard image and stages it. Prints the outcome."""
-    result = grab_clipboard_image()
-    if result:
-        added = attached.add(result.image_path)
-        name = result.image_path.name
-        size_note = ""
-        try:
-            size_note = f" ({_human_bytes(result.image_path.stat().st_size)})"
-        except OSError:
-            pass
-        if added:
-            ASCIIColors.green(
-                f"  ✓ {result.source} attached: {name}{size_note} "
-                f"— it will be sent with your next message ({len(attached)} staged)."
-            )
-        else:
-            ASCIIColors.info(f"  • {name} is already staged.")
-        return True
-    if result.is_empty:
-        ASCIIColors.yellow(
-            "  • The clipboard holds no image.\n"
-            "    Take a screenshot first:  Win+Shift+S  (Snipping Tool) or  PrtScn,\n"
-            "    or copy an image file in Explorer, then run /paste again."
-        )
-        return False
-    ASCIIColors.red(f"  ✗ Could not read the clipboard: {result.error}")
-    return False
-
-
-def _stage_image_file(attached: _AttachedImages, raw_path: str) -> bool:
-    """Stages an explicit image file path."""
-    candidate = Path(raw_path).expanduser()
-    try:
-        if not candidate.is_file():
-            ASCIIColors.red(f"  ✗ No such file: {candidate}")
-            return False
-    except OSError as exc:
-        ASCIIColors.red(f"  ✗ Cannot access {candidate}: {exc}")
-        return False
-    suffix = candidate.suffix.lower()
-    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}:
-        ASCIIColors.red(
-            f"  ✗ '{suffix or candidate.name}' is not a supported image "
-            f"(png, jpg, jpeg, webp, gif, bmp, tif)."
-        )
-        return False
-    if attached.add(candidate):
-        ASCIIColors.green(
-            f"  ✓ Attached {candidate.name} "
-            f"— it will be sent with your next message ({len(attached)} staged)."
-        )
-    else:
-        ASCIIColors.info(f"  • {candidate.name} is already staged.")
-    return True
-
-
-def _model_supports_vision(client: LollmsClient) -> bool:
-    """Best-effort probe: can the active binding consume image blocks?
-
-    Prefers the authoritative ``has_vision_capability()`` accessor (which
-    honours the active model profile's declared vision flag); raw attribute
-    probes are OR-ed fallbacks only.
-    """
-    try:
-        if hasattr(client, "has_vision_capability"):
-            if bool(client.has_vision_capability()):
-                return True
-        if hasattr(client, "llm") and getattr(client.llm, "supports_vision", False):
-            return bool(client.llm.supports_vision)
-        if getattr(client, "supports_vision", False):
-            return bool(client.supports_vision)
-    except Exception:
-        return False
-    return False
+# Image staging is shared with every other CLI drone — see
+# `lollms_client.apps.drone_images` (single source of truth for `/paste`).
+from lollms_client.apps.drone_images import (  # noqa: E402  (late, next to use)
+    AttachedImages as _AttachedImages,
+    model_supports_vision as _model_supports_vision,
+    try_handle_paste,
+)
 
 
 def run_interactive(
@@ -2739,6 +2919,7 @@ def run_interactive(
     config: ShellAgentConfig,
     session: "PersistentShellSession",
 ) -> int:
+    _install_quiet_log_handler()
     _render_startup_banner(config, personality, session=session)
     ASCIIColors.rich_print(
         "[dim]Ask me to do something in your shell (e.g. 'list the files here', "
@@ -2794,19 +2975,7 @@ def run_interactive(
             except Exception as e:
                 ASCIIColors.red(f"  ✗ Reset failed: {e}")
             continue
-        if user_input.lower() in ("/paste", "/paste-image"):
-            _stage_clipboard_image(attached)
-            continue
-        if user_input.lower().startswith("/paste "):
-            _stage_image_file(attached, user_input[len("/paste "):].strip())
-            continue
-        if user_input.lower() in ("/paste-clear", "/unpaste"):
-            if attached:
-                count = len(attached)
-                attached.clear()
-                ASCIIColors.info(f"  ✓ Cleared {count} staged image(s).")
-            else:
-                ASCIIColors.info("  • No images staged.")
+        if try_handle_paste(user_input, attached):
             continue
         if user_input.lower() in ("/sudo", "/elevate"):
             _handle_sudo_command(config)
@@ -2818,7 +2987,9 @@ def run_interactive(
             _show_help()
             continue
 
-        sys.stdout.write("\n🤖 Shell Agent\n")
+        sys.stdout.write("\n👨‍💻 Shell Agent\n")
+        started_at = time.monotonic()
+        _start_midturn_reader(personality)
 
         try:
             result = personality.chat(
@@ -2848,15 +3019,16 @@ def run_interactive(
             if hasattr(client, "cancel"):
                 client.cancel()
             renderer._stop_status()
-            ASCIIColors.yellow("\n\n⚠️  Cancelled.")
+            ASCIIColors.yellow("\n\n⏹  Cancelled.")
             continue
         except (RuntimeError, ValueError, OSError, ConnectionError) as e:
             renderer._stop_status()
             if config.debug:
                 trace_exception(e)
-            ASCIIColors.red(f"\n💥 Error: {e}")
+            ASCIIColors.red(f"\n✗ Error: {e}")
             continue
         finally:
+            _stop_midturn_reader()
             # A tool that crashed without emitting TOOL_END must never leave the
             # status line spinning forever — this is the hard guarantee.
             renderer._stop_status()
@@ -2873,10 +3045,7 @@ def run_interactive(
                 "screenshots."
             )
 
-        elapsed = result.get("rounds", 0)
-        ASCIIColors.rich_print(
-            f"[dim]⏱️  {elapsed} round(s) | tools: {len(result.get('tool_calls', []))}[/dim]"
-        )
+        _render_turn_diagnostics(result, started_at)
 
 
 def _handle_sudo_command(config: ShellAgentConfig) -> None:

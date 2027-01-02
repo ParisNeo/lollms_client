@@ -954,7 +954,51 @@ def _compute_trusted_read_roots() -> frozenset:
                 pass
     except Exception:
         pass
+    roots.update(_dependency_cache_read_roots())
     return frozenset(roots)
+
+
+def _dependency_cache_read_roots() -> "set[Path]":
+    """Well-known **read-only** package caches (cargo, pip, npm, go, nuget, maven).
+
+    Reading these is the same class of operation as reading the interpreter's
+    own installation: the agent inspects a third-party library's source to use
+    it correctly. They are caches, never the operator's documents - writes are
+    still blocked (only `allow_trusted_read` consults this set).
+    """
+    home = Path.home()
+    candidates = [
+        # Rust / Cargo
+        home / ".cargo" / "registry",
+        home / ".cargo" / "git",
+        # Python / pip / uv
+        home / ".cache" / "pip",
+        home / ".cache" / "uv",
+        home / "AppData" / "Local" / "pip" / "cache",
+        home / "AppData" / "Local" / "uv" / "cache",
+        # Node / npm / yarn / pnpm
+        home / ".npm",
+        home / ".cache" / "npm",
+        home / "AppData" / "Local" / "npm-cache",
+        home / "AppData" / "npm-cache",
+        home / ".cache" / "yarn",
+        home / ".pnpm-store",
+        # Go module cache
+        home / "go" / "pkg" / "mod",
+        # .NET NuGet
+        home / ".nuget" / "packages",
+        # Java Maven / Gradle
+        home / ".m2" / "repository",
+        home / ".gradle" / "caches",
+    ]
+    roots: "set[Path]" = set()
+    for candidate in candidates:
+        try:
+            if candidate.is_dir():
+                roots.add(candidate.resolve())
+        except Exception:
+            pass
+    return roots
 
 
 _TRUSTED_READ_ROOTS: frozenset = _compute_trusted_read_roots()

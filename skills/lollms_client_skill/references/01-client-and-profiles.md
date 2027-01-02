@@ -121,9 +121,33 @@ input — set it from your verified auth layer only.
 - `client.get_model_details()` — active model metadata.
 - `client.get_ctx_size()` — the context window size of the active model.
 
+## Profile → binding resolution rules (learned the hard way)
+
+A model profile points at a **binding profile** through `binding_profile_name`
+(preferred) or the legacy `binding_alias`. Readers must accept either.
+
+1. **`binding_profile_name` is a key in `llm_binding_profiles`.** If the key
+   exists there → that binding profile's `binding_name` is used.
+2. **`binding_alias` may accidentally name ANOTHER *profile*** (a common
+   mistake: `deepseek: {binding_alias: qwen_3_8_27b_q3}`). The config resolver
+   (`lollms_config_cli_env._extract_profiles_from_env`) then inherits the
+   sibling's `binding_name`. This is only valid when the pairing makes sense.
+3. **Nonsensical pairing is REFUSED.** If the inherited binding is a LOCAL
+   `llama_cpp*` binding but the model name is not a `.gguf/.ggml/.bin` file
+   (i.e. a remote model name like `DeepSeekV4.1Flash`), the resolver refuses it,
+   rebounds the profile to a REMOTE binding when one exists, and **persists the
+   correction** into the effective YAML (`_autoheal_profile_binding_alias`,
+   honouring `$LOLLMS_CONFIG_FILE`). Without that guard the harness would ask
+   llama.cpp to load a remote model name and crash with `Model not found`.
+4. **Switching is per-profile.** `client.switch_model(alias)` rebuilds the LLM
+   binding from that profile — switching from a local binding to a remote one
+   works, and an explicitly disabled model is refused (see the multi-agent
+   `enabled` flag below).
+
 ## Deep References
 
 - `src/lollms_client/lollms_core.py` (`LollmsClient.__init__`, `_register_binding_profiles`, `switch_model`)
+- `src/lollms_client/lollms_config_cli_env.py` (`_extract_profiles_from_env`, `_autoheal_profile_binding_alias`)
 - `docs/UNIVERSAL_MODEL_PROFILES.md`
 - `docs/BINDING_CUSTOM_MODEL_CONFIG.md`
 - `docs/BINDING_COMMANDS.md`

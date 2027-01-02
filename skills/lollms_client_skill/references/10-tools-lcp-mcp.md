@@ -146,9 +146,52 @@ default profile is set — e.g. `tool_text_to_speech` requires a TTS binding,
 - Tool results are model input — do not inject secrets or untrusted HTML into
   the model's next prompt verbatim.
 
+## Built-in LCP tool libraries (shipped in `default_tools/`)
+
+Mount with `client.tools.mount_tool_library("<name>")` (or `…_if_absent`):
+
+| Library | Gate flag | Tools |
+|---|---|---|
+| `models_tools` | `enable_auto_model_selection` | `tool_list_models`, `tool_switch_model`, `tool_spawn_child_agent`, `tool_get_child_agent_result` |
+| `personality_tools` | `enable_auto_personality_select` | `tool_list_personalities`, `tool_select_personality` |
+| `system_shell` | `enable_shell_execution` | `tool_execute_shell_command`, `tool_poll_shell_job`, `tool_get_shell_job_result`, … |
+| `dev_tools`, `workspace_tools`, `skill_editor`, `skill_maker`, `tool_maker`, … | see `default_tools/` | inspected per folder |
+
+**Host-injected context is NOT magic.** The LCP dispatcher injects exactly ONE
+keyword into tool calls: `lollms_client_instance`. A tool that needs the
+session's config/personality reads the host-attached runtime handle:
+
+```python
+client._lollms_code_runtime = {"config": config, "personality": personality}
+```
+
+`personality_tools` does that — it lists installed personalities through
+`ZooManager.list_installed_items("personalities")` and switches via
+`ZooManager.activate_persona_in_session(...)`, mutating
+`runtime["personality"]` so the next round runs on the new persona.
+
+## Stream vs panel: tool blocks are NEVER printed raw
+
+`<tool name="…">…</tool>` payloads are rendered by the tool panel, not the
+prose stream. Anything that streams model output must funnel it through a
+stateful block filter (`lollms_agentic.harness.ReportStreamFilter`, which hides
+both `<report>` and `<tool>` blocks) **and flush its lookahead tail at
+end-of-round** — the filter holds back `len("<report") - 1` trailing chars while
+it checks for an opener; skipping the flush silently drops the last characters
+of every round.
+
+## Error notices: model-facing text ≠ console text
+
+When a guard rejects a malformed tool call (e.g. missing required parameters),
+the FULL corrective text (with a `<tool name="…"><a>…</a></tool>` example) goes
+into the tool result returned to the model. The console gets a **compact
+one-liner** (`<tool>: missing required parameter(s) a, b`) — dumping the whole
+instruction floods/crops the terminal (its XML renders as escaped markup).
+
 ## Deep References
 
 - `docs/TOOLCALLING_FORMAT.md`
+- `src/lollms_client/tools_bindings/lcp/default_tools/` (one folder per library)
 - `docs/BINDING_MODALITY_TOOLS.md`
 - `docs/lcp/00_OVERVIEW.md` … `docs/lcp/11_APP_CONFIG_AND_SECRETS_GUIDE.md`
 - `docs/lcp_tool_resource_access.md`

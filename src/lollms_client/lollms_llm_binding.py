@@ -374,10 +374,97 @@ class LollmsLLMBinding(LollmsBaseBinding):
             })
         return schema
 
+    # ── Unified 0-100 effort scale ───────────────────────────────────────────
+    # Callers may express reasoning effort as a single integer 0-100 (0 = off,
+    # 100 = maximum). These pure helpers normalize that numeric scale to the
+    # canonical effort vocabulary and back, and are the ONE place that defines
+    # the banded mapping. Bindings then project the resulting token onto each
+    # model's declared ``supported_reasoning_efforts`` via
+    # :meth:`translate_reasoning_effort`, so a 0-100 request travels across
+    # every model regardless of the tiers it exposes.
+
+    EFFORT_SCALE_MAX = 100
+
+    @staticmethod
+    def effort_score_to_string(score: Optional[Union[int, float]]) -> Optional[str]:
+        """Map a 0-100 effort score onto the canonical effort vocabulary.
+
+        Bands: 0 -> ``"none"``; 1-19 -> ``"minimal"``; 20-39 -> ``"low"``;
+        40-69 -> ``"medium"``; 70-94 -> ``"high"``; 95-100 -> ``"max"``.
+        ``None``/non-numeric returns ``None`` unchanged.
+        """
+        if score is None or isinstance(score, bool):
+            return None
+        try:
+            value = float(score)
+        except (TypeError, ValueError):
+            return None
+        value = max(0.0, min(float(LollmsLLMBinding.EFFORT_SCALE_MAX), value))
+        if value <= 0:
+            return "none"
+        if value < 20:
+            return "minimal"
+        if value < 40:
+            return "low"
+        if value < 70:
+            return "medium"
+        if value < 95:
+            return "high"
+        return "max"
+
+    @staticmethod
+    def effort_string_to_score(effort: Optional[Union[str, bool]]) -> Optional[float]:
+        """Inverse of :meth:`effort_score_to_string` for the canonical anchors.
+
+        Returns the representative 0-100 score for a known effort token (e.g.
+        ``"high"`` -> 85), or ``None`` when the token is unknown/disabled. This
+        is a convenience for round-tripping and diagnostics; the forward map is
+        the source of truth.
+        """
+        if effort is None:
+            return None
+        if isinstance(effort, bool):
+            return 85.0 if effort else 0.0
+        token = str(effort).strip().lower()
+        anchors = {
+            "none": 0.0, "off": 0.0, "false": 0.0, "disabled": 0.0,
+            "minimal": 10.0, "min": 10.0,
+            "low": 30.0,
+            "medium": 60.0, "med": 60.0, "default": 60.0,
+            "high": 85.0, "on": 85.0, "true": 85.0,
+            "max": 100.0, "maximum": 100.0, "extreme": 100.0,
+        }
+        return anchors.get(token)
+
+    @staticmethod
+    def coerce_effort_value(value: Any) -> Optional[Union[int, str]]:
+        """Normalize an incoming effort value to either a 0-100 int or a token.
+
+        - ``None`` -> ``None``.
+        - ``bool`` -> ``"high"`` / ``None`` (legacy think flag).
+        - numeric (int/float, or a numeric string) -> clamped 0-100 ``int``.
+        - any other string -> stripped lowercase token (validated downstream).
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return "high" if value else None
+        if isinstance(value, (int, float)):
+            return max(0, min(LollmsLLMBinding.EFFORT_SCALE_MAX, int(round(value))))
+        text = str(value).strip()
+        if not text:
+            return None
+        # Numeric string (e.g. "60", "75.5") -> clamp to 0-100 int.
+        try:
+            numeric = float(text)
+        except (TypeError, ValueError):
+            return text.lower()
+        return max(0, min(LollmsLLMBinding.EFFORT_SCALE_MAX, int(round(numeric))))
+
     @staticmethod
     def normalize_reasoning_effort(
         think: Optional[bool],
-        reasoning_effort: Optional[Union[str, bool]],
+        reasoning_effort: Optional[Union[str, bool, int, float]],
     ) -> Optional[str]:
         """
         Resolve the effective reasoning effort.
@@ -386,22 +473,26 @@ class LollmsLLMBinding(LollmsBaseBinding):
           - If think is not True: thought is completely deactivated (returns None).
           - If think is True: inspects the effort parameter. If effort is None or
             in ("none", "off", "disabled", "false", "0", ""), thought is completely
-            deactivated (returns None). Otherwise returns the valid normalized effort string.
+            deactivated (returns None). A 0-100 integer is mapped through
+            :meth:`effort_score_to_string`. Otherwise returns the valid normalized
+            effort string.
         """
         if think is not True:
             return None
 
-        if reasoning_effort is None:
+        coerced = LollmsLLMBinding.coerce_effort_value(reasoning_effort)
+        if coerced is None:
             return None
 
-        if isinstance(reasoning_effort, bool):
-            return "high" if reasoning_effort else None
+        if isinstance(coerced, int):
+            token = LollmsLLMBinding.effort_score_to_string(coerced)
+            return None if token in (None, "none") else token
 
-        effort = str(reasoning_effort).strip().lower()
+        effort = str(coerced).strip().lower()
         if effort in ("none", "off", "disabled", "false", "0", ""):
             return None
 
-        valid = {"low", "medium", "high", "max"}
+        valid = {"minimal", "low", "medium", "high", "max"}
         if effort in valid:
             return effort
 
@@ -427,15 +518,20 @@ class LollmsLLMBinding(LollmsBaseBinding):
         if think is False:
             return None
 
-        if reasoning_effort is None or reasoning_effort is False:
+        # Accept a unified 0-100 integer on the numeric scale. A score of 0 is
+        # the disabled tier (mapped to "none"), otherwise the score is banded
+        # into the canonical effort vocabulary before projecting to the model.
+        coerced_effort = LollmsLLMBinding.coerce_effort_value(reasoning_effort)
+        if isinstance(coerced_effort, int):
+            band = LollmsLLMBinding.effort_score_to_string(coerced_effort)
+            raw_str = band if band is not None else "medium"
+        elif coerced_effort is None:
             if think is True:
                 raw_str = "high"
             else:
                 return None
-        elif reasoning_effort is True:
-            raw_str = "high"
         else:
-            raw_str = str(reasoning_effort).strip().lower()
+            raw_str = str(coerced_effort).strip().lower()
 
         disabled_literals = {"none", "off", "disabled", "false", "0", ""}
         if raw_str in disabled_literals:
@@ -890,21 +986,15 @@ class LollmsLLMBinding(LollmsBaseBinding):
         else:
             self.forced_ctx_size = None
 
-    def get_ctx_size(self, model_name: Optional[str] = None) -> Optional[int]:
-        # Layer 1: Forced Context Size
-        if self.forced_ctx_size is not None:
-            return self.forced_ctx_size
+    def _resolve_known_ctx_size(self, model_name: Optional[str] = None) -> Optional[int]:
+        """Resolve the context size from the hardcoded table + default fallback.
 
-        # Layer 2: Binding-specific implementation
-        if hasattr(self, "_get_ctx_size") and callable(self._get_ctx_size):
-            try:
-                binding_ctx = self._get_ctx_size(model_name=model_name)
-                if binding_ctx is not None:
-                    return binding_ctx
-            except Exception as e:
-                ASCIIColors.warning(f"[{self.binding_name}] _get_ctx_size failed: {e}")
-
-        # Layer 3: Hardcoded List
+        This is Base Layers 3 and 4 of :meth:`get_ctx_size` without Layer 1
+        (forced size) or Layer 2 (the binding ``_get_ctx_size`` hook). It exists
+        so a binding's ``_get_ctx_size`` can fall back to the table WITHOUT
+        calling ``super().get_ctx_size()`` — which would re-enter the hook and
+        recurse infinitely (the ``maximum recursion depth exceeded`` warning).
+        """
         if model_name is None:
             model_name = self.model_name
 
@@ -950,12 +1040,29 @@ class LollmsLLMBinding(LollmsBaseBinding):
                 )
                 return context_size
 
-        # Layer 4: Default Fallback
+        # Default Fallback
         ASCIIColors.warning(
             f"Context size not found for model '{model_name}', "
             f"falling back to default: {self.default_ctx_size}"
         )
         return self.default_ctx_size
+
+    def get_ctx_size(self, model_name: Optional[str] = None) -> Optional[int]:
+        # Layer 1: Forced Context Size
+        if self.forced_ctx_size is not None:
+            return self.forced_ctx_size
+
+        # Layer 2: Binding-specific implementation
+        if hasattr(self, "_get_ctx_size") and callable(self._get_ctx_size):
+            try:
+                binding_ctx = self._get_ctx_size(model_name=model_name)
+                if binding_ctx is not None:
+                    return binding_ctx
+            except Exception as e:
+                ASCIIColors.warning(f"[{self.binding_name}] _get_ctx_size failed: {e}")
+
+        # Layer 3 + 4: Hardcoded List → Default Fallback
+        return self._resolve_known_ctx_size(model_name)
 
 
     @abstractmethod

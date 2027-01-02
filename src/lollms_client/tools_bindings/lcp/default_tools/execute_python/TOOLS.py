@@ -3098,7 +3098,14 @@ def _run_python_source(
                 "output": _sanitize_host_paths(_window_output(raw_output)),
                 "stderr": _sanitize_host_paths(_window_output(raw_error)),
             }
-        ASCIIColors.error(f"❌ Execution Failed (child):\n{child_traceback}")
+        # One compact console line only — the full traceback goes back to the
+        # agent inside the result's `error` field; dumping it here floods the
+        # user's stream with text the model already receives.
+        _last_line = next(
+            (ln.strip() for ln in reversed(child_traceback.splitlines()) if ln.strip()),
+            "unknown error",
+        )
+        ASCIIColors.error(f"❌ Execution Failed: {_last_line[:200]}")
         return {
             "success": False,
             "error": f"Execution Error:\n{_sanitize_host_paths(annotated_traceback)}",

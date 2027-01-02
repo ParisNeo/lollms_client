@@ -16,11 +16,16 @@ from .worker import WorkerAgent
 
 _PLAN_OPEN_RE = re.compile(r'<plan\b[^>]*>', re.IGNORECASE)
 _PLAN_CLOSE_RE = re.compile(r'</plan>', re.IGNORECASE)
-_DELEGATE_OPEN_RE = re.compile(r'<delegate\b[^>]*>', re.IGNORECASE)
+_DELEGATE_OPEN_RE = re.compile(r'<delegate\b([^>]*)>', re.IGNORECASE)
 _DELEGATE_CLOSE_RE = re.compile(r'</delegate>', re.IGNORECASE)
 _TASK_RE = re.compile(r'<task>(.*?)</task>', re.DOTALL | re.IGNORECASE)
 _CONTEXT_FILES_RE = re.compile(
     r'<context_files>(.*?)</context_files>', re.DOTALL | re.IGNORECASE
+)
+# `<delegate effort="high">` / `<delegate effort="70">` — the orchestrator may
+# pin a worker's reasoning effort per delegation (0-100 numeric or a token).
+_DELEGATE_EFFORT_RE = re.compile(
+    r'\beffort\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE
 )
 _VERIFY_RE = re.compile(
     r'<verify\b[^>]*step\s*=\s*["\']?(\d+)["\']?[^>]*>(.*?)</verify>',
@@ -71,6 +76,7 @@ class OrchestratorAgent:
         event_mode: Any = None,
         max_worker_rounds: int = 8,
         discussion: Any = None,
+        reasoning_effort: Optional[Any] = None,
     ):
         self.context = context or discussion
         self.discussion = self.context
@@ -78,6 +84,10 @@ class OrchestratorAgent:
         self.callback = callback
         self.event_mode = event_mode
         self.max_worker_rounds = max_worker_rounds
+        # Run-level default reasoning effort (0-100 int or a token). The
+        # orchestrator's own generation and every spawned worker inherit it
+        # unless a ``<delegate effort="…">`` overrides it per step.
+        self.reasoning_effort = reasoning_effort
 
         self.worker_factory = worker_factory or (
             lambda: WorkerAgent(
@@ -250,8 +260,20 @@ class OrchestratorAgent:
             return None
         return AgenticPlan(goal="user_request", steps=steps)
 
-    def _parse_delegate(self, text: str) -> Optional[Tuple[str, List[str]]]:
-        block = self._extract_block(text, _DELEGATE_OPEN_RE, _DELEGATE_CLOSE_RE)
+    def _parse_delegate(self, text: str) -> Optional[Tuple[str, List[str], Optional[str]]]:
+        """Parse a ``<delegate>`` block → ``(task, context_files, effort)``.
+
+        ``effort`` comes from the opener attribute (``<delegate effort="70">``
+        or ``effort="high"``) and overrides the orchestrator's default effort
+        for that single worker; ``None`` means "use the default".
+        """
+        open_match = _DELEGATE_OPEN_RE.search(text)
+        if not open_match:
+            return None
+        opener_attrs = open_match.group(1) or ""
+        rest = text[open_match.end():]
+        close_match = _DELEGATE_CLOSE_RE.search(rest)
+        block = rest[:close_match.start()].strip() if close_match else rest.strip()
         if not block:
             return None
         task_match = _TASK_RE.search(block)
@@ -266,7 +288,12 @@ class OrchestratorAgent:
                 cleaned = line.strip().strip('`').strip()
                 if cleaned and cleaned not in files:
                     files.append(cleaned)
-        return task, files[:_MAX_CONTEXT_FILES]
+
+        effort_attr: Optional[str] = None
+        effort_match = _DELEGATE_EFFORT_RE.search(opener_attrs)
+        if effort_match:
+            effort_attr = effort_match.group(1).strip() or None
+        return task, files[:_MAX_CONTEXT_FILES], effort_attr
 
     def _parse_verify(self, text: str) -> Optional[Tuple[int, str]]:
         match = _VERIFY_RE.search(text)
@@ -277,11 +304,17 @@ class OrchestratorAgent:
     # ───────────────────────────── worker spawn ────────────────────────────
 
     def _spawn_worker(
-        self, task: str, context_files: List[str], step: Optional[PlanStep]
+        self,
+        task: str,
+        context_files: List[str],
+        step: Optional[PlanStep],
+        effort: Optional[Any] = None,
     ) -> Dict[str, Any]:
         self.worker_counter += 1
         worker_index = self.worker_counter
         worker = self.worker_factory()
+
+        effective_effort = effort if effort is not None else self.reasoning_effort
 
         self._emit(MSG_TYPE.MSG_TYPE_WORKER_SPAWN_START, {
             "round_id": step.index if step else 0,
@@ -289,9 +322,14 @@ class OrchestratorAgent:
             "task": task[:500],
             "context_files": context_files,
             "max_rounds": self.max_worker_rounds,
+            "reasoning_effort": effective_effort,
         })
 
-        result = worker.run(task=task, context_files=context_files)
+        result = worker.run(
+            task=task,
+            context_files=context_files,
+            reasoning_effort=effective_effort,
+        )
 
         self._emit(MSG_TYPE.MSG_TYPE_WORKER_SPAWN_END, {
             "round_id": step.index if step else 0,
@@ -379,9 +417,11 @@ class OrchestratorAgent:
 
             delegation = self._parse_delegate(text)
             if delegation is not None:
-                task, context_files = delegation
+                task, context_files, delegate_effort = delegation
                 step = self.plan.next_pending() if self.plan else None
-                result = self._spawn_worker(task, context_files, step)
+                result = self._spawn_worker(
+                    task, context_files, step, effort=delegate_effort
+                )
                 worker_turn_info.append({
                     "task": task,
                     "files": result.get("files", []),
@@ -491,11 +531,17 @@ class OrchestratorAgent:
     def _generate(self, messages: List[Dict[str, str]]) -> Optional[str]:
         client = getattr(self.context, "lollmsClient", None) or getattr(self.context, "lollms_client", None)
         try:
-            return client.generate_from_messages(
-                messages=messages,
-                stream=False,
-                streaming_callback=None,
-            )
+            gen_kwargs: Dict[str, Any] = {
+                "messages": messages,
+                "stream": False,
+                "streaming_callback": None,
+            }
+            # Propagate the run-level effort to the orchestrator's own turns so
+            # planning/verification consume the same compute budget the caller
+            # chose for the run.
+            if self.reasoning_effort is not None:
+                gen_kwargs["reasoning_effort"] = self.reasoning_effort
+            return client.generate_from_messages(**gen_kwargs)
         except Exception as ex:
             trace_exception(ex)
             return None

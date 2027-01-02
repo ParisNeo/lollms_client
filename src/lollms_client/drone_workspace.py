@@ -16,8 +16,8 @@ skills — that is **not** always visible to the model: files start unloaded and
 are pulled into context on demand (progressive disclosure).
 
 Legacy folders (``.lollms_code``, ``.lollms-bot``, ``.lollms-shell``,
-``.lollms_forge``, ``.lollms_app_builder``) are recognised and migrated in
-place by :func:`migrate_legacy_drone_dirs` so no existing project loses state.
+``.lollms_forge``) are recognised and migrated in place by
+:func:`migrate_legacy_drone_dirs` so no existing project loses state.
 """
 
 from __future__ import annotations
@@ -37,16 +37,15 @@ LEGACY_DRONE_DIRS: Dict[str, str] = {
     ".lollms-bot": "lollms_bot",
     ".lollms-shell": "lollms_shell",
     ".lollms_forge": "lollms_forge",
-    ".lollms_app_builder": "lollms_app_builder",
 }
 
 #: Drone ids that own a per-project workspace.
+#: (The retired `lollms_app_builder` drone was folded into `lollms_code`.)
 DRONE_IDS = (
     "lollms_code",
     "lollms_shell",
     "lollms_bot",
     "lollms_forge",
-    "lollms_app_builder",
 )
 
 

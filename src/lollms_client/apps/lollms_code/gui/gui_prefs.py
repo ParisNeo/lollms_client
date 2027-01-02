@@ -50,11 +50,29 @@ class GuiPrefs:
     max_sub_agent_depth: int = 2
     max_sub_agents_per_turn: int = 3
     enable_model_switching: bool = False
+    #: When True the agent gets the personality-selection tools so it can pick
+    #: a more suitable handbag/persona for the task at hand.
+    enable_auto_personality_select: bool = False
+    #: Shell interpreter used by the shell tool: auto | cmd | powershell | pwsh | bash | sh
+    shell_kind: str = "auto"
     enable_skill_creation: bool = True
     enable_skill_loading: bool = True
     enable_memory: bool = True
     skills_mode: str = "loadable"
     debug: bool = False
+
+    # --- Multi-Agent Collaboration Mode ---
+    enable_multi_agent_mode: bool = False
+    ma_harness_model: str = ""
+    ma_orchestrator_model: str = ""
+    ma_max_rounds: int = 12
+    ma_worker_rounds: int = 6
+    ma_max_agents: int = 6
+    ma_max_total_rounds: int = 80
+    ma_enable_findings_index: bool = True
+    ma_enable_internet_enrichment: bool = False
+    ma_ranking_config_path: str = ""
+
 
     # --- Paths & Workspaces ---
     workspace_path: str = str(Path.cwd())

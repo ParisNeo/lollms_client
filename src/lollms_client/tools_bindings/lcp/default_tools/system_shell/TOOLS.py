@@ -8,16 +8,63 @@ import threading
 import subprocess
 import platform
 import shlex
+import locale
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
 from ascii_colors import ASCIIColors
 
 TOOL_LIBRARY_NAME = "System Shell"
-TOOL_LIBRARY_DESC = "Executes shell commands (bash, cmd, powershell) with adjustable autonomy levels for environment management and tooling. Supports long-running background jobs with polling."
+TOOL_LIBRARY_DESC = (
+    "Executes shell commands (bash, cmd, powershell) with adjustable autonomy levels "
+    "for environment management and tooling. Supports long-running background jobs with "
+    "polling, plus process inspection: list OS processes, check liveness, wait for a "
+    "process or job to finish, read its output and kill it."
+)
 TOOL_LIBRARY_ICON = "⚙️"
 
 AUTONOMY_LEVEL: str = "safe"
+
+#: Which shell interpreter executes commands:
+#:   "auto"       — cmd.exe on Windows, /bin/sh elsewhere (the historic default)
+#:   "cmd"        — Windows Command Prompt
+#:   "powershell" — Windows PowerShell (powershell.exe)
+#:   "pwsh"       — PowerShell 7+ (pwsh)
+#:   "bash"       | "sh" — POSIX shells
+SHELL_KIND: str = "auto"
+
+
+def _resolve_shell_config(shell: Optional[str]) -> str:
+    """Normalizes a configured shell name, falling back to 'auto'."""
+    s = str(shell or "auto").strip().lower()
+    return s if s in ("auto", "cmd", "powershell", "pwsh", "bash", "sh") else "auto"
+
+
+def _active_shell_name() -> str:
+    """The shell the commands will actually run in (resolved from SHELL_KIND)."""
+    kind = _resolve_shell_config(SHELL_KIND)
+    if kind != "auto":
+        return kind
+    return "cmd" if platform.system() == "Windows" else "sh"
+
+
+def _launch_spec(command: str) -> Tuple[Any, bool]:
+    """Builds the Popen command for the active shell.
+
+    Returns ``(argv_or_string, shell_flag)``. ``cmd`` keeps the historic
+    ``shell=True`` (COMSPEC) path; PowerShell / bash are invoked explicitly so
+    the agent's PowerShell or POSIX syntax is actually executed by that shell.
+    """
+    kind = _active_shell_name()
+    if kind == "cmd":
+        return command, True
+    if kind == "powershell":
+        return ["powershell", "-NoLogo", "-NoProfile", "-Command", command], False
+    if kind == "pwsh":
+        return ["pwsh", "-NoLogo", "-NoProfile", "-Command", command], False
+    if kind in ("bash", "sh"):
+        return [kind, "-c", command], False
+    return command, True
 
 # Operator-declared AUTHORIZED FOLDERS: absolute, resolved directory paths that
 # widen the shell sandbox scope in ``safe`` and ``strict`` autonomy (the gate
@@ -54,9 +101,18 @@ _MAX_BACKGROUND_JOBS: int = 8
 _MAX_JOB_LIFETIME: float = 1800.0            # 30 minutes hard cap per job
 _MAX_CAPTURE_BYTES: int = 512 * 1024         # 512 KiB per stream
 _KEEP_FINISHED_JOBS: int = 32                # retained completed/failed jobs
-_MAX_POLL_WAIT: float = 60.0                 # cap on tool_poll_shell_job wait
-_FOREGROUND_DEFAULT_TIMEOUT: float = 120.0
+# Task: a poll that blocks a minute freezes the whole agent turn (and in a
+# multi-agent worker it stalls the entire round — the model appears stuck
+# between tool calls). Keep the cap low so a poll returns promptly with the
+# job's current status; the model can always poll again in the next step.
+_MAX_POLL_WAIT: float = 8.0                 # cap on tool_poll_shell_job wait
+_FOREGROUND_DEFAULT_TIMEOUT: float = 420.0
 _FOREGROUND_MAX_TIMEOUT: float = 600.0       # 10 minutes absolute foreground cap
+#: When a foreground wait expires, wait this much longer before handing the
+#: job back as a background handle. Most builds finish this soon after the
+#: timeout — returning the real output inline beats forcing a poll round (which
+#: small models routinely skip, losing the result).
+_PROMOTED_GRACE_WAIT: float = 30.0
 
 
 class _ShellJob:
@@ -177,12 +233,51 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
                 pass
 
 
+def _console_encoding() -> str:
+    """Best guess for the OS console code page (cp850 on a French Windows…)."""
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            cp = int(ctypes.windll.kernel32.GetOEMCP())
+            if cp:
+                return f"cp{cp}"
+        except Exception:
+            pass
+    try:
+        enc = locale.getpreferredencoding(False)
+        if enc:
+            return enc
+    except Exception:
+        pass
+    return "cp1252"
+
+
+_CONSOLE_ENCODING = _console_encoding()
+
+
+def _decode_console(raw: bytes) -> str:
+    """Decode a child-process line so BOTH UTF-8 tools (git/python) and legacy
+    console tools (cmd.exe, ``dir``, ``copy`` in the OEM code page) come out
+    correct instead of mojibake (``copiï¿½``)."""
+    if not raw:
+        return ""
+    for enc in ("utf-8", _CONSOLE_ENCODING, "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _drain_stream(stream, job: _ShellJob, buf: deque, total_ref: List[int], label: str) -> None:
     """Background reader: pumps one stream into the job's bounded buffer."""
     try:
-        for raw_line in iter(stream.readline, ""):
-            if not raw_line:
+        for raw in iter(stream.readline, b""):
+            if not raw:
                 break
+            raw_line = _decode_console(raw)
+            if not raw_line:
+                continue
             _bounded_append(buf, total_ref, raw_line)
             # Mirror the live byte total so polling a RUNNING job reports an
             # accurate count instead of zero until finalize.
@@ -289,17 +384,19 @@ def _launch_job(
             # New session → own process group → tree-killable via killpg.
             popen_kwargs["start_new_session"] = True
 
+        # Binary pipes + per-line decoding (_decode_console) so Windows console
+        # tools (cmd.exe / dir / copy in the OEM code page) and UTF-8 tools both
+        # render correctly instead of mojibake such as "copiï¿½(s)".
+        # The command is executed by the CONFIGURED shell (see SHELL_KIND).
+        launch_target, use_shell = _launch_spec(command)
         proc = subprocess.Popen(
-            command,
-            shell=True,
+            launch_target,
+            shell=use_shell,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             cwd=os.getcwd(),
             env=env,
-            bufsize=1,
+            bufsize=0,
             creationflags=creationflags,
             **popen_kwargs,
         )
@@ -367,7 +464,7 @@ def _start_background_job(command: str, env: Dict[str, str]) -> Dict[str, Any]:
         f"✅ Background job launched: {job.job_id}\n"
         f"Command: {command}\n"
         f"Status: {resp['status']}\n\n"
-        f"Poll with: `tool_poll_shell_job(job_id=\"{job.job_id}\", wait_seconds=30)`"
+        f"Poll with: `tool_poll_shell_job(job_id=\"{job.job_id}\", wait_seconds=2)`"
     )
     return resp
 
@@ -469,8 +566,10 @@ def set_authorized_folders(folders: Optional[Any]) -> frozenset:
 
 
 def init_tools_library(config: dict|None = None) -> None:
-    global AUTONOMY_LEVEL, _CONFIRM_HANDLER
+    global AUTONOMY_LEVEL, _CONFIRM_HANDLER, SHELL_KIND
     if config and isinstance(config, dict):
+        SHELL_KIND = _resolve_shell_config(config.get("shell") or config.get("shell_kind"))
+        ASCIIColors.debug(f"[System Shell] Host configured shell: {SHELL_KIND} (active: {_active_shell_name()})")
         autonomy = config.get("autonomy_level", "safe").lower().strip()
         if autonomy in ("strict", "safe", "full_access"):
             AUTONOMY_LEVEL = autonomy
@@ -594,6 +693,44 @@ _POSIX_ON_WINDOWS_MAP: Dict[str, Tuple[str, str]] = {
     "awk":    ("(no direct equivalent)",             "PowerShell or Python - not available in cmd.exe"),
     "clear":  ("cls",                                "Clear-Host"),
 }
+
+
+#: A pipe into an interactive pager, which waits for a keypress and hangs the
+#: shell tool. `2>&1 | more` is the classic offender from models on Windows.
+_PAGER_PIPE_RE = re.compile(
+    r"\s*\|\s*(?:more|less|most)\b(?:\s|$|\")", re.IGNORECASE
+)
+
+
+def _strip_pager_pipe(command: str) -> tuple[str, bool]:
+    """Remove a trailing pipe into a blocking pager (``| more`` / ``| less`` / …).
+
+    Returns ``(clean_command, was_modified)``. A pager would block the shell
+    until a keypress — and this tool already captures and bounds the output —
+    so stripping it is always safe and turns a wasted round into a real run
+    instead of a hard failure the model has to re-issue by hand.
+    """
+    if not command or not _PAGER_PIPE_RE.search(command):
+        return command, False
+    # Strip every pager pipe (usually just the trailing one), leaving the rest
+    # of the pipeline intact: `cargo build 2>&1 | more` → `cargo build 2>&1`.
+    cleaned = _PAGER_PIPE_RE.sub("", command).rstrip()
+    # A dangling pipe left behind (e.g. `cmd1 | more | more`) is removed too.
+    cleaned = re.sub(r"\s*\|\s*$", "", cleaned).rstrip()
+    return cleaned, cleaned != command
+
+
+def _pager_pipe_hint(command: str) -> Optional[str]:
+    """Actionable re-emit hint when ``command`` pipes into a blocking pager."""
+    if not command or not _PAGER_PIPE_RE.search(command):
+        return None
+    return (
+        "The command pipes its output into an interactive pager (more / less / most), "
+        "which WAITS for a keypress and hangs the shell — nothing is returned. "
+        "This tool already captures and bounds the output, so no pager is needed. "
+        "Re-issue the command WITHOUT the pager, e.g. `cargo build 2>&1` "
+        "instead of `cargo build 2>&1 | more`."
+    )
 
 
 def _windows_posix_command_hint(command: str, is_windows: bool) -> Optional[str]:
@@ -820,7 +957,8 @@ def tool_execute_shell_command_prompt() -> str:
 
     safe_cmds_str = ", ".join(sorted(_get_safe_commands()))
 
-    if is_windows:
+    active_shell = _active_shell_name()
+    if is_windows and active_shell == "cmd":
         shell_info = f"""CURRENT SHELL ENVIRONMENT:
 - Operating System: {os_name} {os_release} ({os_arch})
 - Underlying Shell: cmd.exe (Windows Command Prompt, invoked via %COMSPEC% with shell=True).
@@ -841,10 +979,28 @@ MANDATORY WINDOWS CMD.EXE SYNTAX RULES:
    - Or Python check: `python -c "import os; print('DELETED' if not os.path.exists('<filename>') else 'EXISTS')"`
    - ⚠️ DO NOT use `dir <filename>` to check if a file was deleted! In cmd.exe, running `dir` on a non-existent file exits with code 1 ('File Not Found' / 'Fichier introuvable'), which marks the tool execution as FAILED.
 7. PATH SEPARATORS: Use backslashes '\\' or forward slashes '/' (backslashes are safest for cmd.exe built-in commands like `del`, `dir`, `type`)."""
+    elif active_shell in ("powershell", "pwsh"):
+        shell_info = f"""CURRENT SHELL ENVIRONMENT:
+- Operating System: {os_name} {os_release} ({os_arch})
+- Underlying Shell: {'Windows PowerShell (powershell.exe)' if active_shell == 'powershell' else 'PowerShell 7+ (pwsh)'}.
+  ⚠️ NOT cmd.exe, NOT bash! Use PowerShell cmdlets, not cmd built-ins.
+- Working Directory (CWD): {cwd}
+- Python Executable: {py_exec} (call as 'python')
+- Autonomy Mode: {AUTONOMY_LEVEL.upper()}
+
+POWERSHELL SYNTAX RULES:
+1. LISTING FILES: `Get-ChildItem` or `ls` (alias).
+2. VIEWING CONTENT: `Get-Content <file>` (or `type` alias).
+3. DELETING: `Remove-Item <file>`; folders: `Remove-Item -Recurse -Force <dir>`.
+4. COPY / MOVE: `Copy-Item`, `Move-Item`.
+5. EXISTENCE: `Test-Path <file>`.
+6. COMMAND CHAINING: use `;` or `&&` (PowerShell 7+). Prefer `&&` only on pwsh.
+7. ENV VARS: `$env:PATH` (not `%PATH%`).
+8. PATH SEPARATORS: '\\' or '/' (safe)."""
     else:
         shell_info = f"""CURRENT SHELL ENVIRONMENT:
 - Operating System: {os_name} {os_release} ({os_arch})
-- Underlying Shell: /bin/sh or bash (POSIX shell with shell=True).
+- Underlying Shell: {active_shell} (POSIX shell invoked via `{active_shell} -c`).
 - Working Directory (CWD): {cwd}
 - Python Executable: {py_exec} (call as 'python3' or 'python')
 - Autonomy Mode: {AUTONOMY_LEVEL.upper()}
@@ -891,7 +1047,7 @@ LONG-RUNNING TASKS (COMPILATION, ENCODING, DEEP SCANS, VIDEO GENERATION):
   large scans, downloads, model training, package installs, media renders), use BACKGROUND MODE:
     1. Launch: `tool_execute_shell_command(command="...", background=true)`
        → returns a `job_id` immediately.
-    2. Poll periodically: `tool_poll_shell_job(job_id="...", wait_seconds=30)`
+    2. Poll periodically: `tool_poll_shell_job(job_id="...", wait_seconds=2)`
        → blocks at most `wait_seconds` (cap {_MAX_POLL_WAIT:.0f}s), returns
        status + output tail. Repeat until status is `completed`/`failed`/`killed`.
     3. Retrieve result: `tool_get_shell_job_result(job_id="...")` (final tail).
@@ -945,6 +1101,23 @@ def tool_execute_shell_command(
             "output": _posix_hint,
             "error": _posix_hint,
         }
+
+    # ── Pre-flight interactive-pager SANITIZER ────────────────────────
+    # A command piped into `more` / `less` / `most` BLOCKS: the pager waits for
+    # a keypress once a screen fills, so the shell tool hangs until timeout and
+    # the model (seeing no result) retries the same command in a loop. The tool
+    # ALREADY captures and bounds the output — a pager is never needed — so we
+    # strip it and RUN the command instead of failing and wasting a round.
+    pager_note = ""
+    command, _pager_stripped = _strip_pager_pipe(command)
+    if _pager_stripped:
+        pager_note = (
+            "ℹ️ AUTO-ADJUSTED: the command piped into an interactive pager "
+            "(more / less / most), which would block the shell forever. The "
+            "pager was removed and the command was executed as-is — this tool "
+            "already captures and bounds the output.\n"
+            f"   Executed: $ {command}\n"
+        )
 
     # ── Foreground timeout resolution (bounded) ──────────────────────────────
     fg_timeout = _FOREGROUND_DEFAULT_TIMEOUT
@@ -1023,7 +1196,10 @@ def tool_execute_shell_command(
 
     # ── Background branch ────────────────────────────────────────────────────
     if background:
-        return _start_background_job(command, base_env)
+        bg_payload = _start_background_job(command, base_env)
+        if pager_note and isinstance(bg_payload, dict):
+            bg_payload["output"] = pager_note + str(bg_payload.get("output", ""))
+        return bg_payload
 
     # ── Foreground branch — runs as a job, self-promotes on timeout ───────────
     # Foreground execution uses the SAME supervised-job machinery as background
@@ -1050,21 +1226,36 @@ def tool_execute_shell_command(
     finished = job._done_event.wait(timeout=fg_timeout)
 
     if not finished:
-        # Timed out → PROMOTE the still-running process to a background job.
-        # Do NOT kill it: the caller polls job_id and recovers the result.
+        # Give the job ONE bounded grace window: a build that finishes just
+        # after the timeout still returns its real output inline instead of
+        # forcing a poll round (which small models routinely skip, losing the
+        # result entirely).
+        try:
+            finished = job._done_event.wait(timeout=_PROMOTED_GRACE_WAIT)
+        except Exception:
+            finished = False
+
+    if not finished:
+        # Still running → PROMOTE the process to a background job. Do NOT kill
+        # it: the caller polls job_id and recovers the result.
         payload = _job_status_payload(job, include_tail=True)
         payload["success"] = True
         payload["mode"] = "background"
         payload["auto_promoted"] = True
         payload["adopted_from"] = "foreground_timeout"
         payload["timeout_seconds"] = fg_timeout
+        payload["waiting_for_result"] = True
         payload["output"] = (
-            f"⏳ Foreground wait exceeded {fg_timeout:.0f}s — the command is still "
-            f"running and has been promoted to background job '{job.job_id}'. "
-            f"Its work is NOT lost.\n"
+            f"⏳ Foreground wait exceeded {fg_timeout:.0f}s — the command is STILL "
+            f"running and has been promoted to background job '{job.job_id}'.\n"
             f"Command: {command}\n\n"
-            f"Poll with: `tool_poll_shell_job(job_id=\"{job.job_id}\", wait_seconds=30)` "
-            f"until status is 'completed'/'failed'/'killed'."
+            f"❌ RESULT NOT YET AVAILABLE — you have NOT seen this command's "
+            f"output. Do NOT report success/failure for it.\n"
+            f"➡️ Your NEXT action MUST be:\n"
+            f"    tool_poll_shell_job(job_id=\"{job.job_id}\", wait_seconds=2)\n"
+            f"Call it repeatedly until the returned status is 'completed' / "
+            f"'failed' / 'killed', then read the output with "
+            f"tool_get_shell_job_result(job_id=\"{job.job_id}\")."
         )
         return payload
 
@@ -1093,7 +1284,7 @@ def tool_execute_shell_command(
     return {
         "success": retcode == 0,
         "command": command,
-        "output": f"{cmd_banner}{raw_stdout}",
+        "output": f"{pager_note}{cmd_banner}{raw_stdout}",
         "stderr": err_raw,
         "error": error_msg,
         "return_code": retcode,
@@ -1106,7 +1297,7 @@ def tool_execute_shell_command(
 # Background job control tools
 # ──────────────────────────────────────────────────────────────────────────────
 
-def tool_poll_shell_job(job_id: str, wait_seconds: float = 30.0) -> Dict[str, Any]:
+def tool_poll_shell_job(job_id: str, wait_seconds: float = 2.0) -> Dict[str, Any]:
     """
     Polls a background shell job. Blocks up to `wait_seconds` (capped at
     `_MAX_POLL_WAIT`) waiting for the job to complete, then returns the current
@@ -1115,13 +1306,14 @@ def tool_poll_shell_job(job_id: str, wait_seconds: float = 30.0) -> Dict[str, An
 
     Args:
         job_id (str): The ID returned by `tool_execute_shell_command(background=true)`.
-        wait_seconds (float): Maximum blocking seconds for this poll (default 30,
-            capped at 60). Use 0 for a non-blocking status check.
+        wait_seconds (float): Maximum blocking seconds for this poll (default 2,
+            capped at 8 — the tool call blocks the agent turn while it waits).
+            Use 0 for an instant non-blocking status check.
     """
     try:
-        wait_s = float(wait_seconds) if wait_seconds is not None else 30.0
+        wait_s = float(wait_seconds) if wait_seconds is not None else 2.0
     except (TypeError, ValueError):
-        wait_s = 30.0
+        wait_s = 2.0
     if wait_s < 0:
         wait_s = 0.0
     if wait_s > _MAX_POLL_WAIT:
@@ -1223,6 +1415,250 @@ def tool_kill_shell_job(job_id: str) -> Dict[str, Any]:
     payload["success"] = True
     payload["output"] = f"🛑 Job '{job_id}' terminated."
     return payload
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Cross-platform liveness probe for a PID (never raises)."""
+    try:
+        if platform.system() == "Windows":
+            # os.kill(pid, 0) works on Windows too (raises OSError if gone).
+            os.kill(pid, 0)
+            return True
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True            # exists, just owned by someone else
+    except OSError:
+        return False
+
+
+def _list_os_processes(name_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return running OS processes as dicts (pid, name).
+
+    Uses ``psutil`` when available, else falls back to ``tasklist`` (Windows)
+    or ``ps`` (POSIX). Never raises — returns an empty list on failure.
+    """
+    needle = (name_filter or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+
+    try:
+        import psutil  # type: ignore
+
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                info = proc.info
+                pname = str(info.get("name") or "")
+                if needle and needle not in pname.lower():
+                    continue
+                out.append({"pid": info.get("pid"), "name": pname})
+            except Exception:
+                continue
+        out.sort(key=lambda p: (str(p.get("name") or "").lower(), p.get("pid") or 0))
+        return out
+    except Exception:
+        pass
+
+    try:
+        if platform.system() == "Windows":
+            proc = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in (proc.stdout or "").splitlines():
+                parts = [p.strip('"') for p in line.split('","')]
+                if len(parts) < 2:
+                    continue
+                pname = parts[0].strip('"')
+                pid_raw = parts[1].strip('"').strip()
+                if needle and needle not in pname.lower():
+                    continue
+                try:
+                    out.append({"pid": int(pid_raw), "name": pname})
+                except ValueError:
+                    continue
+        else:
+            proc = subprocess.run(
+                ["ps", "-eo", "pid,comm"],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in (proc.stdout or "").splitlines()[1:]:
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                pname = parts[1]
+                if needle and needle not in pname.lower():
+                    continue
+                out.append({"pid": pid, "name": pname})
+    except Exception:
+        return []
+
+    return out
+
+
+def tool_list_processes(name_filter: str = "", limit: int = 80) -> Dict[str, Any]:
+    """
+    Lists running OS processes (optionally filtered by a substring of the
+    process name), plus the background shell jobs tracked by this toolset.
+
+    Use it to check what is still running — e.g. a compiler, a dev server, a
+    test runner — after launching something in the background.
+
+    Args:
+        name_filter (str): Optional case-insensitive substring of the process name (e.g. "cargo").
+        limit (int): Maximum number of process entries to return (default 80).
+    """
+    try:
+        lim = max(1, int(limit))
+    except (TypeError, ValueError):
+        lim = 80
+    procs = _list_os_processes(name_filter or None)
+
+    with _JOBS_LOCK:
+        job_snapshot = list(_JOBS.values())
+    jobs = []
+    for job in job_snapshot:
+        if job is None:
+            continue
+        with job._lock:
+            jobs.append({
+                "job_id": job.job_id,
+                "command": job.command,
+                "status": job.status,
+                "return_code": job.return_code,
+                "elapsed_seconds": round((job.finished_at or time.time()) - job.started_at, 2),
+            })
+
+    return {
+        "success": True,
+        "process_count": len(procs),
+        "processes": procs[:lim],
+        "truncated": len(procs) > lim,
+        "background_jobs": jobs,
+        "output": (
+            f"{len(procs)} process(es) matching {name_filter!r}."
+            if name_filter else f"{len(procs)} process(es) running."
+        ),
+    }
+
+
+def tool_check_process(pid: int = 0, job_id: str = "") -> Dict[str, Any]:
+    """
+    Reports whether a process is alive — by `pid` or by a background `job_id`.
+
+    Args:
+        pid (int): OS process ID to probe (optional if `job_id` is given).
+        job_id (str): Background shell job ID to inspect (optional if `pid` is given).
+    """
+    if job_id:
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+        if job is None:
+            return {"success": False, "error": f"Unknown job_id '{job_id}'."}
+        payload = _job_status_payload(job, include_tail=True)
+        payload["success"] = True
+        return payload
+
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return {"success": False, "error": "Give a numeric `pid` or a `job_id`."}
+    if pid_int <= 0:
+        return {"success": False, "error": f"Invalid pid: {pid}"}
+
+    alive = _is_pid_alive(pid_int)
+    name = ""
+    if alive:
+        for proc in _list_os_processes():
+            if proc.get("pid") == pid_int:
+                name = str(proc.get("name") or "")
+                break
+    return {
+        "success": True,
+        "pid": pid_int,
+        "alive": alive,
+        "name": name,
+        "output": f"PID {pid_int} is {'alive' if alive else 'not running'}"
+                  + (f" ({name})." if name else "."),
+    }
+
+
+def tool_wait_for_process(
+    pid: int = 0,
+    job_id: str = "",
+    wait_seconds: float = 2.0,
+    poll_interval: float = 0.5,
+) -> Dict[str, Any]:
+    """
+    Waits until a process exits (or a background job finishes), or until the
+    timeout elapses. Returns whether it finished, its elapsed time, and — for
+    a job — the tail of its output.
+
+    Args:
+        pid (int): OS process ID to wait for (optional if `job_id` is given).
+        job_id (str): Background shell job ID to wait for (optional if `pid` is given).
+        wait_seconds (float): Maximum seconds to wait (default 2 — this call
+            blocks the agent turn, so keep it short and poll again if needed).
+        poll_interval (float): Polling interval in seconds (default 0.5).
+    """
+    try:
+        limit = max(0.0, float(wait_seconds))
+    except (TypeError, ValueError):
+        limit = 2.0
+    try:
+        interval = max(0.05, float(poll_interval))
+    except (TypeError, ValueError):
+        interval = 0.5
+
+    started = time.time()
+
+    if job_id:
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+        if job is None:
+            return {"success": False, "error": f"Unknown job_id '{job_id}'."}
+        deadline = started + limit
+        while job.status == "running" and time.time() < deadline:
+            time.sleep(interval)
+        payload = _job_status_payload(job, include_tail=True)
+        payload["success"] = True
+        payload["waited_seconds"] = round(time.time() - started, 2)
+        payload["finished"] = job.status != "running"
+        return payload
+
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return {"success": False, "error": "Give a numeric `pid` or a `job_id`."}
+    if pid_int <= 0:
+        return {"success": False, "error": f"Invalid pid: {pid}"}
+
+    deadline = started + limit
+    while time.time() < deadline:
+        if not _is_pid_alive(pid_int):
+            return {
+                "success": True,
+                "pid": pid_int,
+                "finished": True,
+                "alive": False,
+                "waited_seconds": round(time.time() - started, 2),
+                "output": f"PID {pid_int} exited after {round(time.time() - started, 2)}s.",
+            }
+        time.sleep(interval)
+
+    return {
+        "success": True,
+        "pid": pid_int,
+        "finished": False,
+        "alive": _is_pid_alive(pid_int),
+        "waited_seconds": round(time.time() - started, 2),
+        "output": f"PID {pid_int} is still running after {round(time.time() - started, 2)}s.",
+    }
 
 
 def tool_cleanup_shell_jobs(keep_last: int = 8) -> Dict[str, Any]:

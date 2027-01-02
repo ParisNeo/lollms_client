@@ -60,7 +60,7 @@ result = discussion.chat(
 |---|---|---|
 | `stream` | `False` | stream tokens through `streaming_callback` |
 | `enforce_end_tag` | `False` | require `<done/>` from round 1 |
-| `dynamic_effort` | `False` | adapt `reasoning_effort` per round |
+| `dynamic_effort` | `False` | adapt `reasoning_effort` per round via `<effort level="..."/>` (token or 0–100 int) |
 | `verbose` | `False` | per-round telemetry (independent of `debug`) |
 | `list_available_models` | `False` | expose the model catalogue |
 | `remove_thinking_blocks` | `True` | strip `<think>` blocks from the saved message |

@@ -97,6 +97,13 @@ Useful `LollmsBindingProfile` fields: `is_default`, `video_enabled`,
 `image_token_cost`, `thinking_enabled`, `supported_reasoning_efforts`,
 `default_reasoning_effort`, `native_tools_enabled`.
 
+> **Unified 0–100 effort.** `reasoning_effort` (and the `<effort level="..."/>`
+> tag) accept either a token (`minimal`/`low`/`medium`/`high`/`max`) **or** a
+> single integer 0–100 — banded (`0`→`none`, `1–19`→`minimal`, `20–39`→`low`,
+> `40–69`→`medium`, `70–94`→`high`, `95–100`→`max`) and projected onto the
+> profile's `supported_reasoning_efforts`. Helpers: `LollmsLLMBinding.effort_score_to_string`,
+> `effort_string_to_score`, `coerce_effort_value`.
+
 Useful `LollmsModelProfile` fields: `is_default`, `vision_enabled`,
 `forced_context_size`, `routing_config`, `glm_image_embedding`,
 `native_tools_enabled`, `thinking_enabled`, `default_reasoning_effort`,

@@ -150,7 +150,7 @@ discussion.chat(
     context_compaction_threshold=0.85,
     context_compression_threshold=0.95,
     think=None,
-    reasoning_effort=None,       # "low" | "medium" | "high" | "max"
+    reasoning_effort=None,       # "minimal"|"low"|"medium"|"high"|"max" OR 0-100 int (banded)
     reasoning_summary=None,      # "auto" | "concise" | "detailed"
     shell_autonomy_level="safe",
     python_autonomy_level="safe",
@@ -161,6 +161,12 @@ discussion.chat(
 ```
 
 `max_reasoning_steps` still works as a deprecated alias of `max_nb_rounds`.
+
+**Effort is a unified 0–100 scale.** Pass `reasoning_effort=70` (or any int 0–100)
+instead of a token: `0`→`none`, `1–19`→`minimal`, `20–39`→`low`, `40–69`→`medium`,
+`70–94`→`high`, `95–100`→`max`, then projected onto the model's
+`supported_reasoning_efforts`. The `<effort level="..."/>` tag (with
+`dynamic_effort=True`) accepts a numeric level too (`<effort level="70"/>`).
 
 **`<done/>` is the only termination signal.** A round that produces prose
 without `<done/>` is treated as non-compliant: the loop injects a correction and

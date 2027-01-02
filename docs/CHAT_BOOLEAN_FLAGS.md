@@ -163,6 +163,11 @@ registry.
 ### `dynamic_effort: bool = False`
 
 **What it does**: Enables the `<effort level="..."/>` interception so the model
+can adjust its own reasoning effort between rounds. The level may be a token
+(`none`/`low`/`medium`/`high`/`max`) or a unified **0–100** integer
+(`0`→`none`, `1–19`→`minimal`, `20–39`→`low`, `40–69`→`medium`, `70–94`→`high`,
+`95–100`→`max`), which is banded and projected onto the model's
+`supported_reasoning_efforts`.
 can adapt its own reasoning effort between agentic rounds.
 
 **What to expect**:

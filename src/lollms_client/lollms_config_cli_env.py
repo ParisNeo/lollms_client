@@ -77,6 +77,58 @@ def _is_project_config_enabled() -> bool:
     return True
 
 
+#: Per-process dedup so an auto-healed binding_alias is only reported once.
+_AUTOHEAL_DONE: set = set()
+
+
+def _autoheal_profile_binding_alias(p_alias: str, new_binding_alias: str,
+                                    config_file: Optional[Union[str, Path]] = None) -> bool:
+    """Persist a corrected ``binding_alias`` for ONE LLM profile into the
+    effective YAML config, so the resolver warning never repeats.
+
+    Only touches ``llm.profiles.<p_alias>.binding_alias``. Silently returns
+    False when no writable YAML config exists or the value is already correct.
+    """
+    key = (str(p_alias), str(new_binding_alias))
+    if key in _AUTOHEAL_DONE:
+        return False
+    _AUTOHEAL_DONE.add(key)
+    try:
+        cfg_path = Path(config_file).expanduser() if config_file else _get_effective_config_file()
+        if not cfg_path.exists():
+            return False
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            return False
+        llm = raw.get("llm")
+        if not isinstance(llm, dict):
+            return False
+        profiles = llm.get("profiles")
+        if not isinstance(profiles, dict):
+            return False
+        prof = None
+        for k, v in profiles.items():
+            if isinstance(v, dict) and str(k).lower() == str(p_alias).lower():
+                prof = v
+                break
+        if prof is None or not isinstance(prof, dict):
+            return False
+        if str(prof.get("binding_alias") or "") == str(new_binding_alias):
+            return False
+        prof["binding_alias"] = str(new_binding_alias)
+        cfg_path.write_text(
+            yaml.safe_dump(raw, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        ASCIIColors.info(
+            f"[config-resolver] ✓ Fixed '{p_alias}': binding_alias → "
+            f"'{new_binding_alias}' in {_compact_path(cfg_path)}"
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _get_effective_config_file() -> Path:
     """Returns the file that ``get_client_from_env`` will *actually* use.
 
@@ -686,6 +738,11 @@ _LLM_PROFILE_DEFAULTS = {
     "TOOL_CALLING_ENABLED": "false",
     "SUPPORTED_REASONING_EFFORTS": "low, medium, high",
     "DEFAULT_REASONING_EFFORT": "",
+    # Backfilled empty so the edit menu ALWAYS surfaces the context-size knob for
+    # LLM profiles (an empty value means "unset" — the serializer skips it and
+    # the extractor ignores it). Without this a profile created before the key
+    # existed could never have its context size set from the wizard.
+    "FORCED_CONTEXT_SIZE": "",
 }
 
 
@@ -876,6 +933,119 @@ def _extract_profiles_from_env(
         for p_alias, p_data in profiles.items():
             b_alias = _sanitize_alias(p_data.get("binding_alias") or "") or None
             b_info = bindings.get(b_alias, {}) if b_alias else {}
+            # A profile may name ANOTHER PROFILE as its ``binding_alias`` (e.g.
+            # ``deepseek`` → ``binding_alias: qwen_3_8_27b_q3`` where that is a
+            # llama_cpp profile alias, not a ``*_BINDING_NAME`` binding alias).
+            # Previously such a profile was dropped entirely, so it never
+            # reached the model ranking / selector. Fall back to inheriting the
+            # sibling profile's binding + binding_config (one level only, to
+            # avoid cycles) when the alias matches a profile instead of a
+            # binding — UNLESS that would pair a LOCAL llama-cpp binding with a
+            # remote-looking model name (a guaranteed "Model not found" crash).
+            if not b_info and b_alias and b_alias != p_alias and b_alias in profiles:
+                b_alias_orig_display = b_alias
+                sibling = profiles[b_alias] or {}
+                sib_b_alias = _sanitize_alias(sibling.get("binding_alias") or "") or None
+                if sib_b_alias and sib_b_alias != b_alias:
+                    sib_info = bindings.get(sib_b_alias, {}) or {}
+                    if not sib_info.get("binding_name") and sib_b_alias in profiles:
+                        # two levels (profile → profile → binding); resolve once more
+                        sib2 = profiles[sib_b_alias] or {}
+                        sib2_b_alias = _sanitize_alias(sib2.get("binding_alias") or "") or None
+                        if sib2_b_alias and sib2_b_alias in bindings:
+                            sib_info = bindings.get(sib2_b_alias, {}) or {}
+                    if sib_info.get("binding_name"):
+                        _sib_binding = str(sib_info.get("binding_name") or "")
+                        _model_name = str(p_data.get("model_name") or "").strip()
+                        _is_local_llama = "llama_cpp" in _sib_binding.lower()
+                        _looks_remote = bool(_model_name) and not _model_name.lower().endswith(
+                            (".gguf", ".ggml", ".bin")
+                        )
+                        if _is_local_llama and _looks_remote:
+                            # Nonsense pairing: a LOCAL llama-cpp binding (loads a
+                            # .gguf from disk) for a REMOTE model name — llama
+                            # would crash with "Model not found: .../DeepSeekV4.1Flash".
+                            # Self-heal by rebinding the profile to a REMOTE binding:
+                            #   1. a remote binding whose alias matches binding_alias
+                            #   2. the remote binding most other profiles point at
+                            #   3. the first remote binding
+                            # If no remote binding exists, keep refusing (skip).
+                            def _is_remote_bn(bn: str) -> bool:
+                                s = str(bn or "").lower()
+                                return bool(s) and "llama" not in s and "ollama" not in s
+
+                            _remote_aliases = [
+                                a for a, info in bindings.items()
+                                if a and a != b_alias
+                                and _is_remote_bn((info or {}).get("binding_name", ""))
+                            ]
+                            _chosen_remote = None
+                            if b_alias and b_alias not in _remote_aliases and b_alias in bindings:
+                                _chosen_remote = None  # b_alias itself is local
+                            # 1. exact alias match among remote bindings
+                            if b_alias in _remote_aliases:
+                                _chosen_remote = b_alias
+                            if _chosen_remote is None and _remote_aliases:
+                                # 2. remote binding referenced by the most profiles
+                                _counts: dict = {a: 0 for a in _remote_aliases}
+                                for _other in profiles.values():
+                                    _ob = _sanitize_alias(
+                                        (_other or {}).get("binding_alias") or ""
+                                    ) or None
+                                    if _ob in _counts:
+                                        _counts[_ob] += 1
+                                _best = max(_counts.items(), key=lambda kv: kv[1])
+                                if _best[1] > 0:
+                                    _chosen_remote = _best[0]
+                            if _chosen_remote is None and _remote_aliases:
+                                # 3. first remote binding
+                                _chosen_remote = _remote_aliases[0]
+
+                            if _chosen_remote:
+                                b_info = bindings.get(_chosen_remote, {}) or {}
+                                b_alias = _chosen_remote
+                                if not p_data.get("binding_name"):
+                                    p_data = {
+                                        **p_data,
+                                        "binding_name": b_info.get("binding_name"),
+                                    }
+                                # Self-heal: persist the corrected binding_alias into
+                                # the effective YAML config so this warning never
+                                # repeats on the next run.
+                                _healed = _autoheal_profile_binding_alias(
+                                    p_alias, _chosen_remote
+                                )
+                                if not _healed:
+                                    ASCIIColors.warning(
+                                        f"[config-resolver] {clean_prefix} profile '{p_alias}' "
+                                        f"set binding_alias='{b_alias_orig_display}' ← a sibling "
+                                        f"PROFILE using the local '{_sib_binding}' binding, but "
+                                        f"its model_name '{_model_name}' is not a .gguf file. "
+                                        f"Rebound it to the REMOTE binding '{_chosen_remote}' "
+                                        f"(binding_name='{b_info.get('binding_name')}'). "
+                                        f"Set '{p_alias}' → binding_alias: {_chosen_remote} "
+                                        f"to silence this."
+                                    )
+                            else:
+                                ASCIIColors.warning(
+                                    f"[config-resolver] {clean_prefix} profile '{p_alias}' "
+                                    f"sets a local llama_cpp binding via sibling profile "
+                                    f"'{b_alias}' for non-.gguf model '{_model_name}', and "
+                                    f"NO remote binding exists. Profile skipped — define a "
+                                    f"remote binding (binding_name 'lollms'/'openai'/…) and "
+                                    f"point '{p_alias}' at it."
+                                )
+                                b_info = {}
+                        else:
+                            b_info = sib_info
+                            b_alias = sib_b_alias if sib_b_alias in bindings else None
+                            if not p_data.get("binding_name"):
+                                p_data = {
+                                    **p_data,
+                                    "binding_name": sibling.get("binding_name")
+                                    or sib_info.get("binding_name"),
+                                }
+
             binding_name = p_data.get("binding_name") or b_info.get("binding_name")
             base_b_config = b_info.get("binding_config", {})
             # The second extraction pass stores binding-declared per-model
@@ -3313,7 +3483,11 @@ def _edit_keys_menu(b_type: str, category: str, alias: str, config_map: Dict[str
             if k != "BINDING_NAME": # we can't update the binding name
                 if _hide_llm_only and k.upper() in _LLM_ONLY_PROFILE_KEYS:
                     continue
-                menu.add_choice(f"✏️ Edit {k}: {str(v)[:40]}", value=lambda k=k: _edit_single_key(b_type, category, alias, k, config_map))
+                _shown = str(v)[:40] if str(v).strip() else "(unset)"
+                menu.add_choice(
+                    f"✏️ Edit {k}: {_shown}",
+                    value=lambda k=k: _edit_single_key(b_type, category, alias, k, config_map),
+                )
         menu.add_choice("➕ Add custom key", value=lambda: _add_custom_key(b_type, category, alias, config_map))
         if category.upper() == "PROFILES":
             _is_def_key = f"{b_type.upper()}_PROFILES_{alias.upper()}_IS_DEFAULT"
@@ -3363,7 +3537,12 @@ def _edit_single_key(b_type: str, category: str, alias: str, key: str, config_ma
             found_key = k
             break
     curr_val = config_map.get(found_key or target_key, "")
-    new_val = _safe_input_or_back(f"Enter new value for {key}", curr_val)
+    _prompt = f"Enter new value for {key}"
+    if key.upper() == "FORCED_CONTEXT_SIZE":
+        _prompt += " (context size in tokens, e.g. 32768; empty = unset)"
+    elif key.upper() in _PROFILE_INT_KEYS:
+        _prompt += " (integer)"
+    new_val = _safe_input_or_back(_prompt, curr_val)
     if new_val is None:
         return
 
@@ -3371,6 +3550,16 @@ def _edit_single_key(b_type: str, category: str, alias: str, key: str, config_ma
     if key_upper in _PROFILE_BOOL_KEYS:
         new_val = _format_env_value(_convert_to_bool(new_val))
     elif key_upper in _PROFILE_INT_KEYS:
+        # An empty answer CLEARS an optional numeric knob (e.g. context size
+        # back to auto). Keep the key present-but-blank so the edit menu keeps
+        # offering it; the serializer skips blank values on save.
+        if str(new_val).strip() == "":
+            if found_key:
+                config_map[found_key] = ""
+            else:
+                config_map[target_key] = ""
+            ASCIIColors.green(f"  ✓ Cleared {key}")
+            return
         try:
             new_val = str(int(new_val))
         except (TypeError, ValueError):

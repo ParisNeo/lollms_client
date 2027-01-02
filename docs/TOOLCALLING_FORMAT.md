@@ -513,13 +513,19 @@ When `orchestrator_mode=True`, the persona is **structurally forbidden** from em
 ### Delegation grammar
 
 ```xml
-<delegate>
+<delegate effort="70">
 <task>
 Precise, self-contained instructions for the specialist.
 <context_files>
 data.csv
 analysis.py
 ```
+
+The optional `effort` attribute pins that worker's reasoning effort on the
+**unified 0–100 scale** (`0`→`none`, `1–19`→`minimal`, `20–39`→`low`,
+`40–69`→`medium`, `70–94`→`high`, `95–100`→`max`) or as a token
+(`effort="high"`). Omit it and the worker inherits the orchestrator's
+run-level effort.
 
 The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar. Its report returns as a single `[WORKER REPORT]` envelope containing **no executable grammar** — closing the report-injection mimicry vector.
 
@@ -546,7 +552,7 @@ The spawned Worker runs with `orchestrator_mode=False` and the full tool grammar
 │  <done/>                                                     │
 ├─────────────────────────────────────────────────────────────┤
 │  DELEGATION (orchestrator only)                              │
-│  <delegate><task>...</task><context_files>...</context_files></delegate> │
+│  <delegate effort="70"><task>...</task><context_files>...</context_files></delegate> │
 └─────────────────────────────────────────────────────────────┘
 ```
 

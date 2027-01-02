@@ -22,6 +22,7 @@ import inspect
 import json
 import os
 import re
+import threading
 import time
 import traceback
 import uuid
@@ -174,6 +175,34 @@ _ASSISTANT_MARKER_PREFIXES = (
     "[Assistant executed batched actions]",
     "[Assistant repeated its previous preamble",
 )
+
+#: Non-idempotent tools that legitimately repeat in the same turn: a file may be
+#: rewritten after a fix, a build re-run after an edit, etc. Deduping these by
+#: parameter signature (the "identical successful call blocked" guard) wrongly
+#: kills real work — the WHOLE-PAYLOAD signature is not a loop signal here, as
+#: the world on disk changed between calls. The *failure* loop guard still
+#: applies to them (repeating a verbatim failing call is a real loop).
+_NON_IDEMPOTENT_TOOLS = {
+    "tool_write_file",
+    "tool_create_file",
+    "tool_edit_file",
+    "tool_patch_file",
+    "tool_delete_file",
+    "tool_move_file",
+    "tool_execute_shell_command",
+    "tool_shell_session_execute",
+    "tool_execute_python_file",
+    "tool_execute_python_code",
+    "tool_create_skill",
+    "tool_update_skill",
+    "tool_computer_screenshot",
+    "tool_computer_click",
+    "tool_computer_type_text",
+    "tool_computer_key_press",
+    "tool_computer_move_mouse",
+    "tool_computer_scroll",
+    "tool_computer_drag",
+}
 
 _REPEATABLE_OBSERVATION_TOOLS = {
     "tool_computer_screenshot",
@@ -3028,6 +3057,8 @@ class LollmsPersonality:
         personality: Optional[Any] = None,
         security_profile: Optional[str] = None,
         secret_binding: Optional[Any] = None,
+        scratchpad_name: Optional[str] = None,
+        agent_role: Optional[str] = None,
     ):
         if personality is not None:
             if name == "assistant" and hasattr(personality, "name"):
@@ -3064,6 +3095,20 @@ class LollmsPersonality:
         resolved_client = lc or lollms_client
 
         self.name = name or "assistant"
+        #: When set, this agent writes to its OWN scratchpad file
+        #: (``scratchpad_<name>.md``) instead of the shared ``scratchpad.md``.
+        #: Used to isolate concurrent multi-agent workers so their notes never
+        #: clobber each other.
+        object.__setattr__(self, "_scratchpad_name", (scratchpad_name or "").strip() or None)
+        #: Roles for the round-banner: "main agent" vs "sub-agent". The
+        #: harness passes agent_role explicitly for workers/orchestrator; a
+        #: nested spawner depth also implies a sub-agent.
+        object.__setattr__(self, "_parent_depth", int(_parent_depth or 0))
+        object.__setattr__(
+            self,
+            "_agent_role_override",
+            (agent_role or "").strip().lower() or None,
+        )
         self.author = author or ""
         self.category = category or "general"
         self.description = description or ""
@@ -3213,6 +3258,10 @@ class LollmsPersonality:
         self.handbag_path = Path(handbag_path) if handbag_path else None
 
         # Skills initialization
+        # Any agent (CLI, GUI, harness worker, sub-agent) can load the
+        # lollms_client skill set: when the caller did not supply one, we
+        # auto-discover the default directories instead of ending up with no
+        # skills at all.
         if skills_manager:
             self.skills_manager = skills_manager
             if skills_dirs:
@@ -3221,11 +3270,27 @@ class LollmsPersonality:
         elif skills_dirs:
             self.skills_manager = SkillsManager(skills_dirs=skills_dirs, mode="loadable", max_visible_tokens=1200)
         else:
-            self.skills_manager = None
+            try:
+                from .skills_discovery import default_skill_dirs
+                _auto_dirs = default_skill_dirs(
+                    workspace_path=workspace_path,
+                )
+            except Exception:
+                _auto_dirs = []
+            self.skills_manager = (
+                SkillsManager(skills_dirs=_auto_dirs, mode="loadable", max_visible_tokens=1200)
+                if _auto_dirs else None
+            )
 
         # Do not pre-bake dynamic skills context into the immutable base system_prompt.
         # Skills context is rendered dynamically per turn in _build_system_prompt().
         self._skills_context_injected = False
+
+        # Mid-turn user steering: messages typed while a turn is running are
+        # enqueued here (thread-safe) and drained at the start of the next
+        # round by `chat()`. See `inject_user_message()`.
+        self._user_injection_lock = threading.Lock()
+        self._user_injection_queue: List[str] = []
 
         self.memory_manager = memory_manager
         self._workspace_path: Optional[Path] = None
@@ -3235,9 +3300,23 @@ class LollmsPersonality:
 
         self.max_tokens_per_turn = max_tokens_per_turn
 
-        # Capabilities
+        # Capabilities — accept a CapabilityFlags OR a plain dict (a security
+        # profile from lollms_client.security_profiles.get_security_profile()).
         if CapabilityFlags is not None:
-            self.capabilities = capabilities if capabilities is not None else CapabilityFlags()
+            if capabilities is None:
+                self.capabilities = CapabilityFlags()
+            elif isinstance(capabilities, dict):
+                try:
+                    self.capabilities = CapabilityFlags(**capabilities)
+                except TypeError:
+                    # Unknown keys in the dict — keep only the declared ones.
+                    import dataclasses as _dc
+                    _known = {f.name for f in _dc.fields(CapabilityFlags)}
+                    self.capabilities = CapabilityFlags(
+                        **{k: v for k, v in capabilities.items() if k in _known}
+                    )
+            else:
+                self.capabilities = capabilities
         else:
             self.capabilities = None
 
@@ -8047,6 +8126,43 @@ JSON:"""
         """Alias for list_skills_structured()."""
         return self.list_skills_structured(include_content=include_content)
 
+    # ── mid-turn user steering ────────────────────────────────────────────
+
+    def inject_user_message(self, text: str) -> None:
+        """Queue a user message to be delivered on the next round of `chat()`.
+
+        Safe to call from another thread while a turn is running (e.g. a REPL
+        reader thread). The message is drained at the start of the next round
+        and appended to the virtual history as an ordinary user turn, so the
+        model sees it immediately without aborting the current turn.
+        """
+        if not isinstance(text, str):
+            text = str(text)
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        lock = getattr(self, "_user_injection_lock", None)
+        queue = getattr(self, "_user_injection_queue", None)
+        if lock is None or queue is None:  # pragma: no cover - pre-init guard
+            self._user_injection_lock = threading.Lock()
+            self._user_injection_queue = []
+            lock, queue = self._user_injection_lock, self._user_injection_queue
+        with lock:
+            queue.append(cleaned)
+
+    def _drain_pending_user_injections(self) -> List[str]:
+        """Return and clear any queued user messages (thread-safe)."""
+        lock = getattr(self, "_user_injection_lock", None)
+        queue = getattr(self, "_user_injection_queue", None)
+        if lock is None or queue is None:
+            return []
+        with lock:
+            if not queue:
+                return []
+            pending = list(queue)
+            queue.clear()
+            return pending
+
     def _runtime_discovery_flags(self) -> Dict[str, Any]:
         """Resolve the EXACT discovery flags ``chat()`` would use by default.
 
@@ -8581,7 +8697,20 @@ JSON:"""
                         "tool_write_file", "tool_read_file", "tool_list_files",
                         "tool_find_files", "tool_grep_files"
                     }
-                    _SHELL_TOOL_NAMES = {"tool_execute_shell_command"}
+                    # Shell execution PLUS the process/job tools that make
+                    # background runs usable: poll a running job, read its
+                    # final result, list live jobs, kill one, tidy the registry.
+                    _SHELL_TOOL_NAMES = {
+                        "tool_execute_shell_command",
+                        "tool_poll_shell_job",
+                        "tool_get_shell_job_result",
+                        "tool_list_shell_jobs",
+                        "tool_kill_shell_job",
+                        "tool_cleanup_shell_jobs",
+                        "tool_list_processes",
+                        "tool_check_process",
+                        "tool_wait_for_process",
+                    }
                     _PY_EXEC_TOOL_NAMES = {"tool_execute_python_code", "tool_execute_python_file"}
                     _GIT_TOOL_NAMES = {
                         "tool_git_status", "tool_git_diff", "tool_git_commit",
@@ -9583,17 +9712,32 @@ JSON:"""
         return active_tools
 
     def _init_scratchpad(self):
-        """Initializes the persistent scratchpad file in the .lollms_code directory."""
+        """Initializes the persistent scratchpad file in the .lollms_code directory.
+
+        When ``scratchpad_name`` was set on this agent, the file is
+        ``scratchpad_<name>.md`` (a per-agent isolate). Otherwise the shared
+        ``scratchpad.md`` is used, preserving the single-agent default.
+        """
         if not self._resolved_workspace:
             object.__setattr__(self, '_scratchpad_path', None)
             return
 
         sandbox_dir = self._resolved_workspace / ".lollms/lollms_code"
         sandbox_dir.mkdir(parents=True, exist_ok=True)
-        scratch_path = sandbox_dir / "scratchpad.md"
+        raw_name = getattr(self, "_scratchpad_name", None)
+        if raw_name:
+            safe = "".join(c for c in raw_name if c.isalnum() or c in ("_", "-")).strip("_-")
+            filename = f"scratchpad_{safe}.md" if safe else "scratchpad.md"
+        else:
+            filename = "scratchpad.md"
+        scratch_path = sandbox_dir / filename
 
         if not scratch_path.exists():
-            scratch_path.write_text("# Agent Persistent Scratchpad\n\nUse this space to store critical state, file lists, and architectural decisions.\n", encoding="utf-8")
+            scratch_path.write_text(
+                f"# Agent Persistent Scratchpad ({self.name})\n\n"
+                "Use this space to store critical state, file lists, and architectural decisions.\n",
+                encoding="utf-8",
+            )
 
         object.__setattr__(self, '_scratchpad_path', scratch_path)
 
@@ -9625,6 +9769,39 @@ JSON:"""
             ASCIIColors.warning(f"[{self.name}] Failed to initialize user profile: {e}")
             object.__setattr__(self, '_user_profile_path', None)
             object.__setattr__(self, '_user_profile_content', "")
+
+    def _current_agent_identity(self) -> tuple:
+        """Returns (role_label, model_name) for the round banner.
+
+        role_label is "sub-agent" when this personality was created as a
+        nested worker/orchestrator (explicit override, spawner depth > 0, a
+        per-agent scratchpad name, or a "worker_N" name) — otherwise
+        "main agent". model_name is best-effort from the live LLM binding.
+        """
+        override = getattr(self, "_agent_role_override", None)
+        if override in ("main", "main agent"):
+            role_label = "main agent"
+        elif override in ("sub", "sub-agent", "worker"):
+            role_label = "sub-agent"
+        else:
+            is_sub = (
+                getattr(self, "_parent_depth", 0) > 0
+                or bool(getattr(self, "_scratchpad_name", None))
+                or str(getattr(self, "name", "")).lower().startswith("worker_")
+                or str(getattr(self, "name", "")).lower() == "orchestrator"
+            )
+            role_label = "sub-agent" if is_sub else "main agent"
+
+        model_name = ""
+        try:
+            llm = getattr(getattr(self, "_lollms_client", None), "llm", None)
+            model_name = ""
+            model_name = str(getattr(llm, "model_name", "") or "")
+        except Exception:
+            model_name = ""
+        if not model_name:
+            model_name = str((self.model_params or {}).get("model_name", "") or "")
+        return role_label, model_name or "?"
 
     def _build_scratchpad_context(self) -> str:
         """Reads the ephemeral scratchpad content for injection into the dynamic suffix."""
@@ -10245,7 +10422,7 @@ JSON:"""
                 "Your initial effort setting is DEACTIVATED (none).\n"
                 "When a task is simple, routine, or conversational, keep effort at 'none' for speed.\n"
                 "If you face complex logic, deep refactoring, difficult bugs, or architectural decisions, you can adjust your thinking effort for the NEXT round by emitting:\n"
-                "<effort level=\"none|low|medium|high\"/>\n"
+                "<effort level=\"none|low|medium|high\"/> or a numeric level 0-100, e.g. <effort level=\"70\"/>\n"
                 "- level=\"none\": Disable reasoning for fast execution, simple lookups, or final responses.\n"
                 "- level=\"low\": Light reasoning for moderate checks.\n"
                 "- level=\"medium\": Standard deep reasoning for non-trivial logic.\n"
@@ -11493,6 +11670,13 @@ JSON:"""
         failed_tool_signatures: Dict[str, int] = {}
         object.__setattr__(self, "_failed_tool_signatures", failed_tool_signatures)
         seen_context_signatures: set = set()
+        #: Signature of the call dispatched immediately before this one. Used to
+        #: block a *consecutive identical* re-emission (the model calling the same
+        #: shell command twice in a row → two duplicate builds). Reset whenever a
+        #: different call is dispatched, so a legitimate edit → build → build
+        #: cycle is unaffected.
+        _last_dispatched_sig: list = [""]
+
         final_response = ""
         workspace_changes: List[Dict[str, Any]] = []
         base_temperature = temperature
@@ -11536,18 +11720,41 @@ JSON:"""
             if getattr(self, 'debug_mode', False):
                 ASCIIColors.info(f"[{self.name}] 🐛 === ROUND {round_count}/{self._max_rounds} START ===")
 
+            # Nearing the end of the round budget → remind the model how many
+            # rounds are left so it can wrap up or emit <extend rounds="N"/>.
+            _rem_rounds = max(0, (self._max_rounds or 0) - round_count) if self._max_rounds else 0
+            _rounds_left_note = ""
+            if self._max_rounds and 0 <= _rem_rounds <= 2:
+                _rounds_left_note = (
+                    f"[SYSTEM NOTE: only {_rem_rounds} round(s) left in this budget. "
+                    "Wrap up your task, or emit `<extend rounds=\"N\"/>` together with a "
+                    "partial <report> to request more rounds.]\n"
+                )
+                # Inject it as a live system-user message so the MODEL actually
+                # sees the countdown (streaming alone only informs the UI).
+                try:
+                    virtual_history.append(SimpleNamespace(
+                        sender_type="user",
+                        content=_rounds_left_note.strip(),
+                    ))
+                except Exception:
+                    pass
             if event_mode.has_tags and streaming_callback:
                 try:
-                    round_tag = f'<round id="{round_count}"/>\n'
+                    round_tag = f'<round id="{round_count}"/>\n' + _rounds_left_note
                     streaming_callback(round_tag, MSG_TYPE.MSG_TYPE_CHUNK, {"was_processed": True, "round": round_count})
                 except Exception:
                     pass
 
             if streaming_callback and event_mode.has_callbacks and not event_mode.is_silent:
                 try:
+                    _role_lbl, _model_lbl = self._current_agent_identity()
                     streaming_callback("", MSG_TYPE.MSG_TYPE_ROUND_START, {
                         "round_id": round_count,
-                        "max_rounds": self._max_rounds
+                        "max_rounds": self._max_rounds,
+                        "agent_name": self.name,
+                        "agent_role": _role_lbl,
+                        "model_name": _model_lbl,
                     })
                 except Exception:
                     pass
@@ -11750,6 +11957,20 @@ JSON:"""
                     self.lollms_client.llm.reset_cancel()
                 except Exception:
                     pass
+
+            # MIDAUTH: drain any user messages typed while the turn was running.
+            # They were enqueued from another thread via `inject_user_message()`
+            # and are appended here as ordinary user turns so the model sees
+            # them on the very next round.
+            pending = self._drain_pending_user_injections()
+            if pending:
+                if virtual_history and virtual_history[-1].sender_type == "assistant":
+                    pass  # an assistant message is already represented; append below
+                for text in pending:
+                    virtual_history.append(SimpleNamespace(
+                        sender_type="user",
+                        content=text,
+                    ))
 
             messages = [{"role": "system", "content": stable_system_prompt}]
             messages.extend(base_conversation)
@@ -12206,8 +12427,14 @@ JSON:"""
                                     command_str = self._normalize_shell_command(tool_params.get("command", ""))
                                     context_aware_sig = f"{tool_name}::{command_str}"
                                 else:
+                                    # Whitespace collapse over the whole payload makes a
+                                    # re-indented edit look like a verbatim repeat. Collapse
+                                    # only small scalar base params; keep `content` VERBATIM.
+                                    _collapse_keys = {"file_name", "path", "file_path", "directory",
+                                                      "folder", "page_or_sheet", "pattern"}
                                     normalized_params = {
-                                        k: (re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else v)
+                                        k: (re.sub(r"\s+", " ", v).strip()
+                                            if isinstance(v, str) and k in _collapse_keys else v)
                                         for k, v in tool_params.items()
                                     }
                                     param_sig = json.dumps(normalized_params, sort_keys=True, default=str)
@@ -12221,17 +12448,36 @@ JSON:"""
                                         stripped_params.pop("max_chars", None)
                                     stripped_sig = f"{tool_name}::{json.dumps(stripped_params, sort_keys=True, default=str)}"
 
-                                    if tool_name not in _REPEATABLE_OBSERVATION_TOOLS and stripped_sig in successful_tool_signatures:
+                                    if (
+                                        tool_name not in _REPEATABLE_OBSERVATION_TOOLS
+                                        and tool_name not in _NON_IDEMPOTENT_TOOLS
+                                        and stripped_sig in successful_tool_signatures
+                                    ):
                                         action_reports.append(f"Repetitive call to '{tool_name}' with identical file/base parameters blocked. Output already in context. If you need a different page or sheet, change the page_or_sheet parameter.")
                                         continue
-
-                                if tool_name in _REPEATABLE_OBSERVATION_TOOLS:
+# Side-effecting tools legitimately repeat (edit → rebuild →
+                                # rebuild again); deduping them by signature is a false loop.
+                                if tool_name in _REPEATABLE_OBSERVATION_TOOLS or tool_name in _NON_IDEMPOTENT_TOOLS:
                                     pass
                                 elif context_aware_sig in successful_tool_signatures:
                                     action_reports.append(f"Repetitive call to '{tool_name}' with identical parameters blocked. Output already in context.")
                                     continue
 
+                                # CONSECUTIVE-DUPLICATE guard: the model sometimes emits the
+                                # same call twice in a row (two identical `cargo build`
+                                # jobs). Block the second and say so; any *different* call
+                                # in between resets the guard.
+                                if context_aware_sig == _last_dispatched_sig[0]:
+                                    action_reports.append(
+                                        f"Duplicate call to '{tool_name}' with identical parameters blocked — "
+                                        f"you already just dispatched this exact call. Its result is in context. "
+                                        f"Do something DIFFERENT next (read the result, or edit a file)."
+                                    )
+                                    continue
+                                _last_dispatched_sig[0] = context_aware_sig
+
                                 if file_name and tool_name in ("tool_read_document_content", "tool_inspect_document", "tool_grep_document"):
+
                                     file_tool_key = f"__file_consumed__::{tool_name}::{file_name}"
                                     if file_tool_key in successful_tool_signatures:
                                         action_reports.append(
@@ -12361,13 +12607,46 @@ JSON:"""
                                         f"You MUST now proceed directly to executing Phase 1 of the skill protocol (scan the workspace and emit `<artifact name=\"classes.md\">` and `<artifact name=\"mapping.md\">`).]"
                                     )
                                 elif tool_success and tool_name in ("tool_execute_python_file", "tool_execute_python_code", "tool_execute_shell_command"):
-                                    report_part = (
-                                        f"=== ✅ TOOL RESULT: {tool_name} ===\n"
-                                        f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
-                                        f"[SYSTEM DIRECTIVE: The execution completed successfully and its full output is above. "
-                                        f"The task is DONE. Do NOT call this tool again. "
-                                        f"Write your final summary to the user and emit `<done/>` on a new line NOW.]"
-                                    )
+                                    # A shell command that timed out of the foreground
+                                    # window is PROMOTED to a background job: its output
+                                    # has NOT been returned yet. Telling the model
+                                    # "the task is DONE" here makes small models stop
+                                    # and silently lose the build/test result.
+                                    _pending_job_id = ""
+                                    if isinstance(tool_res, dict) and (
+                                        tool_res.get("waiting_for_result")
+                                        or tool_res.get("auto_promoted")
+                                        or tool_res.get("mode") == "background"
+                                    ):
+                                        _still_running = str(tool_res.get("status") or "") == "running"
+                                        _pending_job_id = str(tool_res.get("job_id") or "")
+                                        if _still_running and _pending_job_id:
+                                            report_part = (
+                                                f"=== ⏳ TOOL RESULT: {tool_name} (RUNNING IN BACKGROUND) ===\n"
+                                                f"<tool_result name=\"{tool_name}\" status=\"PENDING\">\n{clean_result_str}\n</tool_result>\n\n"
+                                                f"[SYSTEM DIRECTIVE: This command did NOT finish in time — it is now "
+                                                f"background job '{_pending_job_id}'. Its output is NOT in your "
+                                                f"context yet. DO NOT report its result and DO NOT finish the task. "
+                                                f"Your NEXT action MUST be `tool_poll_shell_job(job_id=\"{_pending_job_id}\", "
+                                                f"wait_seconds=2)`, repeated until the status is completed/failed/killed, "
+                                                f"then read the output with `tool_get_shell_job_result(job_id=\"{_pending_job_id}\")`.]"
+                                            )
+                                        else:
+                                            # Already finished by the time we returned it.
+                                            report_part = (
+                                                f"=== ✅ TOOL RESULT: {tool_name} ===\n"
+                                                f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
+                                                f"[SYSTEM DIRECTIVE: The background job finished and its output is above. "
+                                                f"Read it before deciding your next step.]"
+                                            )
+                                    else:
+                                        report_part = (
+                                            f"=== ✅ TOOL RESULT: {tool_name} ===\n"
+                                            f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
+                                            f"[SYSTEM DIRECTIVE: The execution completed successfully and its full output is above. "
+                                            f"The task is DONE. Do NOT call this tool again. "
+                                            f"Write your final summary to the user and emit `<done/>` on a new line NOW.]"
+                                        )
                                 elif tool_success:
                                     report_part = f"=== ✅ TOOL RESULT: {tool_name} ===\n<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>"
                                 else:
@@ -13055,8 +13334,15 @@ JSON:"""
                                 # whitespace) before hashing the signature — a re-emitted call
                                 # with only cosmetic whitespace differences MUST be deduped
                                 # (small models re-emit near-identical prompts).
+                                # BUT: collapsing whitespace inside `content` / `command`
+                                # makes two DIFFERENT writes (a re-indent fix) look identical
+                                # and wrongly blocks distinct work. Keep those VERBATIM;
+                                # normalize only the small scalar base params.
+                                _collapse_keys = {"file_name", "path", "file_path", "directory",
+                                                  "folder", "page_or_sheet", "pattern"}
                                 normalized_params = {
-                                    k: (re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else v)
+                                    k: (re.sub(r"\s+", " ", v).strip()
+                                        if isinstance(v, str) and k in _collapse_keys else v)
                                     for k, v in tool_params.items()
                                 }
                                 param_sig = json.dumps(normalized_params, sort_keys=True, default=str)
@@ -13070,17 +13356,31 @@ JSON:"""
                                     stripped_params.pop("max_chars", None)
                                 stripped_sig = f"{tool_name}::{json.dumps(stripped_params, sort_keys=True, default=str)}"
 
-                                if tool_name not in _REPEATABLE_OBSERVATION_TOOLS and stripped_sig in successful_tool_signatures:
+                                if (
+                                    tool_name not in _REPEATABLE_OBSERVATION_TOOLS
+                                    and tool_name not in _NON_IDEMPOTENT_TOOLS
+                                    and stripped_sig in successful_tool_signatures
+                                ):
                                     action_reports.append(f"Repetitive call to '{tool_name}' with identical file/base parameters blocked. Output already in context. If you need a different page or sheet, change the page_or_sheet parameter.")
                                     continue
-
-                            if tool_name in _REPEATABLE_OBSERVATION_TOOLS:
+                            if tool_name in _REPEATABLE_OBSERVATION_TOOLS or tool_name in _NON_IDEMPOTENT_TOOLS:
                                 pass
                             elif context_aware_sig in successful_tool_signatures:
                                 action_reports.append(f"Repetitive call to '{tool_name}' with identical parameters blocked. Output already in context.")
                                 continue
 
+                            # CONSECUTIVE-DUPLICATE guard (mirror of the native path).
+                            if context_aware_sig == _last_dispatched_sig[0]:
+                                action_reports.append(
+                                    f"Duplicate call to '{tool_name}' with identical parameters blocked — "
+                                    f"you already just dispatched this exact call. Its result is in context. "
+                                    f"Do something DIFFERENT next (read the result, or edit a file)."
+                                )
+                                continue
+                            _last_dispatched_sig[0] = context_aware_sig
+
                             fail_count = failed_tool_signatures.get(context_aware_sig, 0)
+
                             if fail_count >= 2:
                                 action_reports.append(
                                     f"🛑 BLOCKED: Tool '{tool_name}' with identical parameters has already failed {fail_count} times in this turn. "
@@ -13191,13 +13491,41 @@ JSON:"""
                                         pass
 
                             if tool_success and tool_name in ("tool_execute_python_file", "tool_execute_python_code", "tool_execute_shell_command"):
-                                report_part = (
-                                    f"=== ✅ TOOL RESULT: {tool_name} ===\n"
-                                    f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
-                                    f"[SYSTEM DIRECTIVE: The execution completed successfully and its full output is above. "
-                                    f"The task is DONE. Do NOT call this tool again. "
-                                    f"Write your final summary to the user and emit `<done/>` on a new line NOW.]"
-                                )
+                                _pending_job_id2 = ""
+                                _still_running2 = False
+                                if isinstance(tool_res, dict) and (
+                                    tool_res.get("waiting_for_result")
+                                    or tool_res.get("auto_promoted")
+                                    or tool_res.get("mode") == "background"
+                                ):
+                                    _still_running2 = str(tool_res.get("status") or "") == "running"
+                                    _pending_job_id2 = str(tool_res.get("job_id") or "")
+                                if _still_running2 and _pending_job_id2:
+                                    report_part = (
+                                        f"=== ⏳ TOOL RESULT: {tool_name} (RUNNING IN BACKGROUND) ===\n"
+                                        f"<tool_result name=\"{tool_name}\" status=\"PENDING\">\n{clean_result_str}\n</tool_result>\n\n"
+                                        f"[SYSTEM DIRECTIVE: This command did NOT finish in time — it is now "
+                                        f"background job '{_pending_job_id2}'. Its output is NOT in your context yet. "
+                                        f"DO NOT report its result and DO NOT finish the task. Your NEXT action MUST be "
+                                        f"`tool_poll_shell_job(job_id=\"{_pending_job_id2}\", wait_seconds=2)`, repeated "
+                                        f"until the status is completed/failed/killed, then read the output with "
+                                        f"`tool_get_shell_job_result(job_id=\"{_pending_job_id2}\")`.]"
+                                    )
+                                elif _pending_job_id2:
+                                    report_part = (
+                                        f"=== ✅ TOOL RESULT: {tool_name} (background job finished) ===\n"
+                                        f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
+                                        f"[SYSTEM DIRECTIVE: The background job finished and its output is above. "
+                                        f"Read it before deciding your next step.]"
+                                    )
+                                else:
+                                    report_part = (
+                                        f"=== ✅ TOOL RESULT: {tool_name} ===\n"
+                                        f"<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>\n\n"
+                                        f"[SYSTEM DIRECTIVE: The execution completed successfully and its full output is above. "
+                                        f"The task is DONE. Do NOT call this tool again. "
+                                        f"Write your final summary to the user and emit `<done/>` on a new line NOW.]"
+                                    )
                             elif tool_success:
                                 report_part = f"=== ✅ TOOL RESULT: {tool_name} ===\n<tool_result name=\"{tool_name}\" status=\"SUCCESS\">\n{clean_result_str}\n</tool_result>"
                             else:

@@ -244,6 +244,20 @@ def ensure_sandbox_structure(prefs: GuiPrefs) -> None:
         seed_user_profile(prefs.workspace_path)
 
 
+def _multi_agent_enabled(prefs: Any) -> bool:
+    """True only when Multi-Agent Collaboration is explicitly enabled.
+
+    Single-agent is the DEFAULT: the preference defaults to False and the
+    ``LOLLMS_CODE_SINGLE_AGENT=1`` env kill-switch forces single-agent even if a
+    persisted preference left the mode switched on.
+    """
+    import os
+    forced = str(os.environ.get("LOLLMS_CODE_SINGLE_AGENT", "")).strip().lower()
+    if forced in ("1", "true", "yes", "on"):
+        return False
+    return bool(getattr(prefs, "enable_multi_agent_mode", False))
+
+
 def _to_bool(v: Any) -> bool:
     return v.lower().strip() in ("true", "1", "yes", "y") if isinstance(v, str) else bool(v)
 
@@ -280,7 +294,10 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
         tools_folders.append(str(ws_tools_dir.resolve()))
 
     host_tool_configs = {
-        "system_shell": {"autonomy_level": prefs.shell_autonomy_level},
+        "system_shell": {
+            "autonomy_level": prefs.shell_autonomy_level,
+            "shell": getattr(prefs, "shell_kind", "auto"),
+        },
         "execute_python": {"autonomy_level": getattr(prefs, "python_autonomy_level", prefs.shell_autonomy_level)},
         "execute_node": {"autonomy_level": getattr(prefs, "node_autonomy_level", prefs.shell_autonomy_level)},
     }
@@ -297,6 +314,7 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
             "tools_folders": tools_folders,
             "host_tool_configs": host_tool_configs,
             "enable_auto_model_selection": getattr(prefs, "enable_auto_model_selection", True),
+            "enable_auto_personality_select": getattr(prefs, "enable_auto_personality_select", False),
             "system_dir": str(lollms_system_dir),
             "cwd": str(lollms_system_dir),
         },
@@ -351,6 +369,12 @@ def create_client(env: EnvStore, prefs: GuiPrefs):
         except Exception:
             pass
 
+    if client.tools and _to_bool(getattr(prefs, "enable_auto_personality_select", False)):
+        try:
+            client.tools.mount_tool_library("personality_tools")
+        except Exception as _pers_err:
+            ASCIIColors.info(f"[AgentBridge] personality_tools not mounted: {_pers_err}")
+
     # ⚡ Enable fast token estimation (heuristic, no remote tokenizer HTTP calls)
     client.enable_fast_token_estimate()
 
@@ -397,6 +421,12 @@ def create_personality(prefs: GuiPrefs, client):
     ASCIIColors.info(f"[LOLLMS_DEBUG] create_personality from_handbag took {(_cp_time.time() - _pt0):.2f}s")
     personality.lollms_client = client
     personality.workspace_path = Path(prefs.workspace_path)
+    # Expose the live runtime so the personality-selection tools can list and
+    # switch personalities mid-session (same contract as the CLI).
+    try:
+        client._lollms_code_runtime = {"config": prefs, "personality": personality}
+    except Exception:
+        pass
     personality.system_prompt = (
         personality.system_prompt + "\n" + build_environment_context(prefs.workspace_path)
     )
@@ -1242,6 +1272,20 @@ class QueueStreamingCallback:
             is_delimiter_chunk = bool(re.match(r'^\s*[`>]{1,4}\s*$', chunk or ""))
             if is_internal_chunk or is_action_tag or is_tool_json or is_delimiter_chunk or (chunk and "<!-- status:" in chunk):
                 return True
+            # Chunk-safe safety net: never surface a raw <tool …>…</tool> block
+            # as prose (it can carry a full file payload). State lives on the
+            # queue-bridge instance so partial tags spanning chunks are held.
+            try:
+                _flt = getattr(self, "_tool_block_filter", None)
+                if _flt is None:
+                    from lollms_client.lollms_agentic.harness import ReportStreamFilter
+                    _flt = ReportStreamFilter()
+                    self._tool_block_filter = _flt
+                chunk = _flt.feed(chunk or "")
+            except Exception:
+                pass
+            if not chunk:
+                return True
             self.q.put(AgentEvent("chunk", text=chunk, was_processed=False))
         elif msg_type == MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK:
             self.q.put(AgentEvent("thought", text=chunk))
@@ -1578,6 +1622,69 @@ def run_agent_turn_in_thread(
             # always emit the end tag. Drop any caller override so no chat_kwargs
             # path can silently turn it off.
             chat_kwargs.pop("enforce_end_tag", None)
+
+            # ── Multi-Agent Collaboration Mode ──
+            # When enabled, the prompt is routed by the harness agent: direct
+            # answer, a single specialized worker, or an orchestrator delegating
+            # to ranked models. The regular chat call is only the fallback /
+            # direct-answer path (the harness forwards these exact kwargs).
+            if _multi_agent_enabled(prefs):
+                try:
+                    from lollms_client.lollms_agentic.harness import build_harness
+                    object.__setattr__(prefs, "_ma_chat_kwargs", {
+                        "max_reasoning_steps": prefs.max_reasoning_steps,
+                        "temperature": prefs.temperature,
+                        "n_predict": prefs.max_tokens_per_turn,
+                        "context_compaction_threshold": getattr(prefs, "context_compaction_threshold", 0.85),
+                        "enable_artefacts": True,
+                        "use_internal_history": use_history,
+                        "enable_shell": getattr(prefs, "enable_shell_execution", True),
+                        "enable_python_exec": True,
+                        "enable_workspace_tools": True,
+                        "allow_computer_use": getattr(prefs, "allow_computer_use", False) or getattr(prefs, "enable_computer_use", False),
+                        "enforce_end_tag": True,
+                        "event_mode": EventMode.FULL_CALLBACK_MODE,
+                        "shell_autonomy_level": getattr(prefs, "shell_autonomy_level", "safe"),
+                        "python_autonomy_level": getattr(prefs, "shell_autonomy_level", "safe"),
+                        "auto_approve_python": getattr(prefs, "auto_approve_python", False),
+                        "confirm_handler": gui_confirm_handler,
+                        "debug": prefs.debug,
+                        "debug_export": prefs.debug,
+                        "reasoning_effort": getattr(prefs, "reasoning_effort", None),
+                        "dynamic_effort": getattr(prefs, "dynamic_effort", False),
+                        "enable_toolsmith": the_enable_toolsmith,
+                        "enable_skillmaker": the_enable_skillmaker,
+                    })
+                    object.__setattr__(prefs, "_ma_worker_chat_kwargs", {
+                        "temperature": prefs.temperature,
+                        "enable_shell": getattr(prefs, "enable_shell_execution", True),
+                        "enable_python_exec": True,
+                        "enable_workspace_tools": True,
+                        "event_mode": EventMode.FULL_CALLBACK_MODE,
+                        "shell_autonomy_level": getattr(prefs, "shell_autonomy_level", "safe"),
+                        "python_autonomy_level": getattr(prefs, "shell_autonomy_level", "safe"),
+                        "confirm_handler": gui_confirm_handler,
+                        "debug": prefs.debug,
+                    })
+                    _ranking_path = (prefs.ma_ranking_config_path or None) \
+                        if getattr(prefs, "ma_ranking_config_path", "") else None
+                    _harness = build_harness(
+                        personality, client, prefs,
+                        callback=callback, event_queue=event_queue,
+                        ranking_path=_ranking_path,
+                    )
+                    if _harness is not None:
+                        result = _harness.run(prompt)
+                        event_queue.put(AgentEvent("done", result=result))
+                        return
+                except Exception as _ma_err:
+                    import traceback as _tb
+                    _tb.print_exc()
+                    ASCIIColors.warning(
+                        f"[AgentBridge] Multi-agent harness failed ({_ma_err}) — "
+                        "falling back to the standard agent loop."
+                    )
+
             result = personality.chat(
                 prompt=prompt,
                 lollms_client=client,

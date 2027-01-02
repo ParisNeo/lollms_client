@@ -6,6 +6,15 @@ This document is the canonical reference for the two-layer model that powers eve
 
 ## 1. Overview
 
+> **Definition — an agent.** In LoLLMs, an **agent is a personality attached to a
+> specific model.** The `LollmsPersonality` (SOUL.md, skills, toolsets, memory,
+> security profile) is the *behaviour and context* layer; the LLM binding + model
+> profile of the `LollmsClient` is the *reasoning engine*. The same personality
+> attached to a different model is a **different agent** — different latency,
+> different tool-calling reliability, different failure modes. A raw model
+> without a personality is not an agent, and a personality without a bound
+> model cannot act.
+
 LoLLMS agents are built from two cooperating layers:
 
 ```

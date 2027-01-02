@@ -44,6 +44,11 @@ from lollms_client.lollms_personality.lollms_personality import (
 )
 from lollms_client.lollms_personality.skill import Skill
 from lollms_client.lollms_personality.handbag import Handbag
+from lollms_client.security_profiles import (
+    get_security_profile,
+    list_security_profiles,
+    apply_security_profile,
+)
 from lollms_client.lollms_utilities import PromptReshaper
 from lollms_client.lollms_tools_binding import LollmsToolBinding, LollmsTOOLBindingManager
 from lollms_client.lollms_llm_binding import LollmsLLMBinding, LollmsLLMBindingManager
@@ -213,6 +218,9 @@ __all__ = [
     "list_bindings",
     "get_binding_desc",
     "CapabilityFlags",
+    "get_security_profile",
+    "list_security_profiles",
+    "apply_security_profile",
     "SkillsManager",
     "SubAgentSpawner",
     "ModelSwitcher",
